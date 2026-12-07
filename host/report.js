@@ -70,6 +70,27 @@ const WORDS = Object.freeze([
 const OPTION_KEYS = Object.freeze(['un', 'deux', 'trois', 'quatre', 'cinq', 'six']);
 const LEAK_RE = /(?:bearer\s+\S+|[0-9a-f]{32,})/i;
 
+/**
+ * Credentials a voice must not read. One list for every command and every title.
+ * A hit is removed before `spoken`, `items`, `next_decision`, or `decide` is built.
+ * Long hex and long base64 stay here with the prefixed forms. A shorter SHA stays
+ * with the other identifiers, so `deadbeef1` is still only a partial command.
+ */
+const SECRET_PATTERNS = Object.freeze([
+  /[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@[^\s]+/gi,
+  /\b(?:password|passwd|pwd|token|secret|api[_-]?key|authorization)\s*[=:]\s*\S+/gi,
+  /\bbearer\b(?:\s+\S+)?|\bbasic\s+\S+/gi,
+  /\b(?:github_pat_|ghp_|gho_|ghu_|ghs_|ghr_)[A-Za-z0-9_]{16,}\b/g,
+  /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}\b/g,
+  /\bxai-[A-Za-z0-9_-]{16,}\b/g,
+  /\bglpat-[A-Za-z0-9_-]{16,}\b/g,
+  /\bxox[abpr]-[A-Za-z0-9-]{10,}\b/g,
+  /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
+  /\beyJ[A-Za-z0-9_-]{2,}={0,2}\.[A-Za-z0-9_-]{2,}={0,2}\.[A-Za-z0-9_-]{2,}={0,2}/g,
+  /\b[0-9a-f]{32,}\b/gi,
+  /\b[A-Za-z0-9+/]{32,}={0,2}\b/g,
+]);
+
 const RANK = Object.freeze({
   question: 0,
   series_plan: 0,
@@ -202,18 +223,44 @@ function dropLeadingUnderscore(value) {
 
 /**
  * Removes paths, URLs, ids, secrets, issue numbers, and branch tokens.
+ * Commands and titles both pass through here, so a credential is masked once.
  * A plain word pair and a leading underscore are left for the cosmetic pass.
  * @param {string} value
  */
 function stripRemoved(value) {
-  const stripped = mapSlashTokens(stripPaths(value)
+  const stripped = mapSlashTokens(stripPaths(maskSecrets(value))
     .replace(/https?:\/\/\S+/gi, ' ')
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, ' '), false)
-    .replace(/\bbearer\b(?:\s+\S+)?/gi, ' ')
     .replace(/\b[0-9a-f]{7,40}\b/gi, ' ')
     .replace(/\bRefs\s*#\d+\b|\(#\d+\)|#\d+/gi, ' ')
     .replace(/\[redacted\]/gi, ' ');
   return stripPaths(stripped);
+}
+
+/**
+ * @param {string} value
+ */
+function maskSecrets(value) {
+  let out = value;
+  for (const pattern of SECRET_PATTERNS) {
+    pattern.lastIndex = 0;
+    out = out.replace(pattern, ' ');
+  }
+  return out;
+}
+
+/**
+ * @param {string} value
+ */
+function containsSecret(value) {
+  for (const pattern of SECRET_PATTERNS) {
+    pattern.lastIndex = 0;
+    if (pattern.test(value)) {
+      pattern.lastIndex = 0;
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -240,7 +287,7 @@ function stripIdentifiers(value) {
 function preparePhrase(cleaned) {
   let text = cleaned.replace(/\s+/g, ' ').trim();
   text = text.replace(/^(?:\d{1,3}\.\s+)+/, '').replace(/^[:\s./-]+/, '').trim();
-  if (!text || !/[\p{L}\p{N}]/u.test(text) || LEAK_RE.test(text)) return '';
+  if (!text || !/[\p{L}\p{N}]/u.test(text) || LEAK_RE.test(text) || containsSecret(text)) return '';
   return text;
 }
 
@@ -266,7 +313,7 @@ export function speakable(value, max = 80) {
 
 /**
  * A short command a voice can read, and whether that reading dropped or cut something.
- * `partial` is true when a path, a token, a branch, or the length cap removed
+ * `partial` is true when a path, a token, a credential, a branch, or the length cap removed
  * part of the command, or when nothing speakable remains. A leading underscore
  * and a plain pair (`client/serveur`) are not partial: the name stays.
  * `text` is empty when the command cannot be read at all.
@@ -299,7 +346,8 @@ export function spokenLeak(text) {
     || /#\d+/.test(text)
     || /\bRefs\s*#\d+\b/i.test(text)
     || /(^|[\s«"(])_[A-Za-z][A-Za-z0-9_]*/.test(text)
-    || /(^|\s)\d{1,3}\.\s/.test(text);
+    || /(^|\s)\d{1,3}\.\s/.test(text)
+    || containsSecret(text);
 }
 
 /**
@@ -532,8 +580,10 @@ function pilotAction(project, message) {
  * @param {Record<string, unknown>[]} input.tasks
  * @param {Record<string, unknown>[]} input.cards
  * @param {{ slug: string, number: number, title: string, ready: boolean }[]} input.pulls
+ * @param {{ scope: string, slug: string | null }} [input.filter] Omitted means every scope.
  */
 export function buildItems(input) {
+  const scopeFilter = input.filter ?? { scope: 'global', slug: null };
   const projects = new Map(input.projects.map((project) => [project.slug, project]));
   /** @type {Record<string, number>} */
   const used = {};
@@ -541,6 +591,8 @@ export function buildItems(input) {
   const items = [];
 
   /**
+   * Counts one in-scope row. Call only after `inScope`, so another scope
+   * cannot fill the cap and hide a row this briefing asked for.
    * @param {string} kind
    */
   function room(kind) {
@@ -564,9 +616,11 @@ export function buildItems(input) {
     const kind = card.type === 'series_plan' || card.type === 'approval' || card.type === 'question'
       ? card.type
       : '';
-    if (!kind || !room(kind)) continue;
+    if (!kind) continue;
     const slug = projectOfAgent(typeof card.agent === 'string' ? card.agent : null);
     const where = placeOf(project(slug));
+    if (!inScope(scopeFilter, where)) continue;
+    if (!room(kind)) continue;
     const voice = kind === 'approval' ? approvalVoice(card) : null;
     const options = decisionOptions(card, voice ? voice.whole : false);
     const questions = Array.isArray(card.questions) ? card.questions.filter(isPlain) : [];
@@ -603,9 +657,11 @@ export function buildItems(input) {
     if (status === 'failed' && fresh) kind = 'mission_failed';
     else if (status === 'running') kind = 'mission_running';
     else if ((status === 'completed' || status === 'terminated') && fresh) kind = 'mission_done';
-    if (!kind || !room(kind)) continue;
+    if (!kind) continue;
     const slug = projectOfAgent(typeof mission.agent_name === 'string' ? mission.agent_name : null);
     const where = placeOf(project(slug));
+    if (!inScope(scopeFilter, where)) continue;
+    if (!room(kind)) continue;
     const title = speakable(mission.title, 80);
     /** @type {ReturnType<typeof option>[]} */
     let options = [];
@@ -625,9 +681,11 @@ export function buildItems(input) {
     if (!isPlain(task) || typeof task.id !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(task.id)) continue;
     const status = typeof task.status === 'string' ? task.status : '';
     const kind = status === 'BLOCKED' ? 'task_blocked' : status === 'IN_PROGRESS' ? 'task_active' : status === 'PENDING' ? 'task_pending' : '';
-    if (!kind || !room(kind)) continue;
+    if (!kind) continue;
     const slug = typeof task.project === 'string' && isProject(task.project) ? task.project : null;
     const where = placeOf(project(slug));
+    if (!inScope(scopeFilter, where)) continue;
+    if (!room(kind)) continue;
     const title = speakable(task.title, 80);
     /** @type {ReturnType<typeof option>[]} */
     let options = [];
@@ -645,8 +703,9 @@ export function buildItems(input) {
   for (const pull of input.pulls) {
     if (!pull || !isProject(pull.slug) || !Number.isInteger(pull.number) || pull.number < 1) continue;
     const kind = pull.ready ? 'pr_ready' : 'pr_review';
-    if (!room(kind)) continue;
     const where = placeOf(project(pull.slug));
+    if (!inScope(scopeFilter, where)) continue;
+    if (!room(kind)) continue;
     const title = speakable(pull.title, 80);
     const why = pull.ready ? 'Une demande de fusion est prête.' : 'Une demande attend une revue.';
     const message = pull.ready
@@ -1265,11 +1324,11 @@ export function createVocalReport(options) {
     const filter = parseScope(args);
     const sinceMs = sinceFor(args, clock);
     const snapshot = await gather(clock, sinceMs, readGithub);
-    const built = buildItems({ ...snapshot, now: clock, sinceMs });
+    const built = buildItems({ ...snapshot, now: clock, sinceMs, filter });
     const rows = listed.all();
     const stored = Array.isArray(rows) ? rows : [];
-    // Scope first, then the cap. A project briefing must not lose its own
-    // points to higher-ranked work from another project.
+    // Scope first, then the caps. Kind caps inside buildItems ignore other
+    // scopes. This slice is the same rule for the 24 places.
     const scoped = built.filter((entry) => inScope(filter, entry)).slice(0, ITEM_CAP);
     const assigned = assignHandles(scoped, stored, clock);
     for (const entry of assigned) {

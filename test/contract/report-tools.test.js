@@ -749,6 +749,104 @@ test('a scoped briefing keeps its own points past higher-ranked work elsewhere',
   assert.equal(desk.items.some((item) => item.project === 'gamma'), false);
 });
 
+test('a scoped briefing keeps its question past twenty older questions from other scopes', async (t) => {
+  const stack = await openStack(t, {
+    github: async () => ({ pulls: [], unavailable: false }),
+  });
+  for (let index = 1; index <= 20; index += 1) {
+    const id = `d1000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`;
+    const card = questionCard(id, 'beta.coder', `Ailleurs ${index}`, ['oui', 'non']);
+    card.created_at = index;
+    stack.daemon.permissions.set(card.id, card);
+  }
+  const own = questionCard('d2000000-0000-4000-8000-000000000021', 'alpha.coder', 'Question du projet', ['oui', 'non']);
+  own.created_at = 10_000;
+  stack.daemon.permissions.set(own.id, own);
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  assert.equal(report.items.some((item) => item.kind === 'question' && item.title_spoken === 'Question du projet'), true);
+  assert.equal(report.spoken.includes('Question du projet'), true);
+  assert.equal(report.items.some((item) => item.project === 'beta'), false);
+  assert.equal(report.items.some((item) => String(item.title_spoken).startsWith('Ailleurs')), false);
+});
+
+test('a recognized secret is masked before it is spoken or listed', async (t) => {
+  const cases = secretCases();
+  for (const entry of cases) {
+    const read = speakCommand(`npm test ${entry.secret}`);
+    assert.equal(read.partial, true, entry.name);
+    assert.equal(read.text, 'npm test', entry.name);
+    assert.equal(read.text.includes(entry.needle), false, entry.name);
+    const title = speakable(`Livrer ${entry.secret} maintenant`);
+    assert.equal(title, 'Livrer maintenant', entry.name);
+    assert.equal(title.includes(entry.needle), false, entry.name);
+  }
+  const stack = await openStack(t, {
+    github: async () => ({ pulls: [], unavailable: false }),
+  });
+  const made = [];
+  for (let offset = 0; offset < cases.length; offset += 8) {
+    const chunk = cases.slice(offset, offset + 8);
+    for (const id of made) {
+      stack.daemon.permissions.delete(id);
+      stack.daemon.missions.delete(id);
+      stack.daemon.tasks.delete(id);
+    }
+    made.length = 0;
+    chunk.forEach((entry, index) => {
+      const n = offset + index + 1;
+      const cardId = `e1000000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`;
+      const card = approvalCard(cardId, 'beta.reviewer');
+      card.input.command = `npm test ${entry.secret}`;
+      card.created_at = n;
+      stack.daemon.permissions.set(cardId, card);
+      made.push(cardId);
+      const id = `leakmiss${n}`;
+      stack.daemon.missions.set(id, {
+        id,
+        agent_name: 'beta.coder',
+        status: 'failed',
+        title: `Livrer ${entry.secret} maintenant`,
+        started_at: Date.now(),
+        ended_at: Date.now(),
+        running: false,
+      });
+      made.push(id);
+    });
+    const report = await callOk(stack, 'activity_report', { scope: 'global' });
+    const rendered = `${report.spoken}\n${JSON.stringify(report.items)}`;
+    for (const entry of chunk) {
+      assert.equal(rendered.includes(entry.needle), false, entry.name);
+      assert.equal(rendered.includes(entry.secret), false, entry.name);
+    }
+    assert.equal(spokenLeak(report.spoken), false);
+    const approvals = report.items.filter((item) => item.kind === 'approval');
+    assert.equal(approvals.length, chunk.length);
+    for (const item of approvals) {
+      assert.equal(item.actions.some((action) => action.arguments?.behavior === 'allow'), false);
+      assert.equal(item.actions.some((action) => action.arguments?.behavior === 'deny'), true);
+    }
+    const titled = report.items.filter((item) => item.title_spoken === 'Livrer maintenant');
+    assert.equal(titled.length, chunk.length);
+    let step = await callOk(stack, 'next_decision', {});
+    for (let index = 0; index < chunk.length; index += 1) {
+      const shown = `${step.spoken}\n${JSON.stringify(step.options)}`;
+      for (const entry of chunk) {
+        assert.equal(shown.includes(entry.needle), false, entry.name);
+        assert.equal(shown.includes(entry.secret), false, entry.name);
+      }
+      assert.deepEqual(step.options.map((option) => option.key), ['deux', 'passer']);
+      const decided = await callOk(stack, 'decide', { handle: step.handle, choice: 'deux' });
+      const decidedText = JSON.stringify(decided);
+      for (const entry of chunk) {
+        assert.equal(decidedText.includes(entry.needle), false, entry.name);
+        assert.equal(decidedText.includes(entry.secret), false, entry.name);
+      }
+      step = decided.next;
+    }
+    assert.equal(step.options.length, 0);
+  }
+});
+
 test('an unread task list is said aloud and returned in the data', async (t) => {
   const stack = await openStack(t, {
     github: async () => ({ pulls: [], unavailable: false }),
@@ -1163,6 +1261,60 @@ function assertAction(action, cards) {
     assert.equal(args.status, 'PENDING');
     assert.equal(args.reason, undefined);
   }
+}
+
+/**
+ * One runtime value per recognized credential shape. Nothing here is a real secret.
+ * @returns {{ name: string, needle: string, secret: string }[]}
+ */
+function secretCases() {
+  const needleFor = (name) => {
+    const stem = `q${cases.length}q${name}`.replace(/[^a-z0-9]/gi, 'q');
+    return stem.padEnd(28, 'q');
+  };
+  /** @type {{ name: string, needle: string, secret: string }[]} */
+  const cases = [];
+  const add = (name, secret, needle = needleFor(name)) => {
+    cases.push({ name, needle, secret });
+  };
+  for (const prefix of ['ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_']) {
+    const needle = needleFor(prefix);
+    add(prefix, `${prefix}${needle}_${needle}`, needle);
+  }
+  for (const prefix of ['sk-', 'sk-ant-', 'sk-proj-', 'xai-', 'glpat-']) {
+    const needle = needleFor(prefix);
+    add(prefix, `${prefix}${needle}`, needle);
+  }
+  for (const prefix of ['xoxa-', 'xoxb-', 'xoxp-', 'xoxr-']) {
+    const needle = needleFor(prefix);
+    add(prefix, `${prefix}${needle}-${needle}`, needle);
+  }
+  const akia = 'Z9'.repeat(8);
+  add('AKIA', `AKIA${akia}`, akia);
+  const asia = 'Y8'.repeat(8);
+  add('ASIA', `ASIA${asia}`, asia);
+  const jwtNeedle = needleFor('jwt');
+  add('jwt', `eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1c2VyIn0.${jwtNeedle}`, jwtNeedle);
+  const bearerNeedle = needleFor('bearer');
+  add('bearer', `Bearer ${bearerNeedle}`, bearerNeedle);
+  const basicNeedle = needleFor('basic');
+  add('basic', `Basic ${basicNeedle}`, basicNeedle);
+  add('password', `Password=${needleFor('password')}`);
+  add('passwd', `PASSWD=${needleFor('passwd')}`);
+  add('pwd', `Pwd:${needleFor('pwd')}`);
+  add('token', `TOKEN=${needleFor('token')}`);
+  add('secret', `Secret:${needleFor('secret')}`);
+  add('api_key', `API_KEY=${needleFor('api_key')}`);
+  add('api-key', `Api-Key=${needleFor('api-key')}`);
+  add('apikey', `ApiKey=${needleFor('apikey')}`);
+  add('authorization', `Authorization: ${needleFor('authorization')}`);
+  const urlNeedle = needleFor('userinfo');
+  add('userinfo', `postgres://app:${urlNeedle}@db.internal/app`, urlNeedle);
+  const hex = 'cd'.repeat(24);
+  add('hex', hex, hex);
+  const b64 = `Qn${'m9'.repeat(18)}+/zw`;
+  add('base64', b64, b64);
+  return cases;
 }
 
 /**
