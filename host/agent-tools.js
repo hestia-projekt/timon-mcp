@@ -9,6 +9,7 @@
  * and counts against the spawn window. Kind `msg` does not.
  */
 import { MESSAGE_MAX_CHARS } from '../lib/constants.js';
+import { READ_ONLY_ANNOTATIONS, writeAnnotations } from '../lib/mcp/tools.js';
 import { AGENT_NAME_MAX, AGENT_PATH, AGENT_READ_MAX, MESSAGE_KIND_NAMES, NAMED_AGENT, PROJECT_NAME } from './names.js';
 
 const namedAgent = { type: 'string', maxLength: AGENT_NAME_MAX, pattern: NAMED_AGENT.source };
@@ -36,8 +37,9 @@ function schema(description, properties, required) {
 export const ROSTER_TOOLS = [
   {
     name: 'list_projects',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Lists projects on this Timon: slug, name, and status. Absolute paths are not returned. At most 100. No query is sent to the daemon.',
+      'Lists projects on this Timon: slug, name, and status. Does not create or edit a project. Absolute paths are not returned. At most 100. No query is sent to the daemon.',
       { limit },
     ),
     /**
@@ -51,8 +53,9 @@ export const ROSTER_TOOLS = [
   },
   {
     name: 'list_agents',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Lists agents on this Timon, including an ephemeral `_eph-…`: name, role, project, and whether the agent is an orchestrator. Optional project filters after the read. The system prompt, privileged config, MCP servers, secrets, and skills are not returned. At most 100. No query is sent.',
+      'Lists agents on this Timon, including an ephemeral `_eph-…`: name, role, project, and whether the agent is an orchestrator. Use `get_agent` for one agent. Does not create or edit an agent. Optional project filters after the read. The system prompt, privileged config, MCP servers, secrets, and skills are not returned. At most 100. No query is sent.',
       { project: projectName, limit },
     ),
     /**
@@ -66,8 +69,9 @@ export const ROSTER_TOOLS = [
   },
   {
     name: 'get_agent',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Reads one agent by a path-safe display name, including an ephemeral `_eph-…`: name, role, project, orchestrator, reports_to, and ephemeral. `.`, `..`, a percent-encoding, and the route words active, spawn, ephemeral, and main are refused. The system prompt, privileged config, MCP servers, secrets, and skills are not returned.',
+      'Reads one agent by a path-safe display name, including an ephemeral `_eph-…`. Use `list_agents` for the index. Returns name, role, project, orchestrator, reports_to, and ephemeral. `.`, `..`, a percent-encoding, and the route words active, spawn, ephemeral, and main are refused. The system prompt, privileged config, MCP servers, secrets, and skills are not returned.',
       { agent: readAgent },
       ['agent'],
     ),
@@ -81,8 +85,9 @@ export const ROSTER_TOOLS = [
   },
   {
     name: 'send_agent',
+    annotations: writeAnnotations(),
     ...schema(
-      'Sends a direct message to an agent that already exists (`_main` or `<project>.<role>`). The host sets from_mission and from_agent; those fields are not parameters. kind is msg (default, does not wake, does not count against the host spawn window) or request (wakes the recipient and counts against the window). The message is at most 20,000 characters and must not be a work return. No agent, file, skill, MCP server, or project is written.',
+      'Sends a message to an agent inbox. This is not a mission: use `ask_main` or `launch_mission` to start one, and `send_mission` to continue one. The agent must already exist (`_main` or `<project>.<role>`). The host sets from_mission and from_agent; those fields are not parameters. kind is msg (default, does not wake, does not count against the host spawn window) or request (wakes the recipient and counts against the window). The message is at most 20,000 characters and must not be a work return. No agent, file, skill, MCP server, or project is written.',
       {
         agent: namedAgent,
         message: { type: 'string', minLength: 1, maxLength: MESSAGE_MAX_CHARS },

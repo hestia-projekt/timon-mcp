@@ -20,6 +20,7 @@ test('every published tool sets the three MCP hints', async (t) => {
     assert.equal(typeof tool.annotations.readOnlyHint, 'boolean', tool.name);
     assert.equal(typeof tool.annotations.destructiveHint, 'boolean', tool.name);
     assert.equal(typeof tool.annotations.idempotentHint, 'boolean', tool.name);
+    assert.equal(tool.annotations.openWorldHint, true, tool.name);
   }
   const kill = tools.find((tool) => tool.name === 'kill_mission');
   assert.equal(kill.annotations.destructiveHint, true);

@@ -22,7 +22,14 @@ import {
 import { acceptsJson, foreignOrigin, header } from '../lib/mcp/origin.js';
 import { publishedTool } from '../lib/mcp/annotations.js';
 import { noteInternalFailure } from '../lib/mcp/note.js';
-import { TOOLS, explainToolError, toolError, validateInput } from '../lib/mcp/tools.js';
+import {
+  READ_ONLY_ANNOTATIONS,
+  TOOLS,
+  explainToolError,
+  toolError,
+  validateInput,
+  writeAnnotations,
+} from '../lib/mcp/tools.js';
 import { assertAlertConfigured, noteLaunchFromResult, parseAlert, resolveSubscriber, withUpdates } from '../lib/mcp/watch.js';
 import { installLaunchAlerts } from './watch-tools.js';
 import { AUTOMATION_TOOLS } from './automation-tools.js';
@@ -60,8 +67,9 @@ const message = { type: 'string', minLength: 1, maxLength: MESSAGE_MAX_CHARS };
 export const MISSION_TOOLS = [
   {
     name: 'list_all_missions',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Lists every mission on this Timon, not only the ones this host started. Filters: project, agent (a display name, including an ephemeral `_eph-…`; `.`, `..`, and the route words active, spawn, ephemeral, and main are refused), and status (running, completed, failed, terminated). The prompt is not returned.',
+      'Lists every mission on this Timon, including missions this plugin did not start. Use `list_missions` for only those this plugin started. Filters: project, agent (a display name, including an ephemeral `_eph-…`; `.`, `..`, and the route words active, spawn, ephemeral, and main are refused), and status (running, completed, failed, terminated). The prompt is not returned.',
       {
         project: { type: 'string', pattern: PROJECT_NAME.source },
         agent: readAgent,
@@ -80,8 +88,9 @@ export const MISSION_TOOLS = [
   },
   {
     name: 'get_mission_state',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Reads the state of one mission: status, liveness, turn, parent, and task. The prompt, the transcript, overrides, the owner, and the working directory are not returned.',
+      'Reads the state of any one mission: status, liveness, turn, parent, and task. No assistant text. Use `get_reply` or `wait` for the last assistant text of a mission this plugin started. The prompt, the transcript, overrides, the owner, and the working directory are not returned.',
       { mission_id: missionId },
       ['mission_id'],
     ),
@@ -95,8 +104,9 @@ export const MISSION_TOOLS = [
   },
   {
     name: 'get_mission_message',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Reads one message of a mission by event id. The text is cut at 20,000 characters. This is not the whole transcript.',
+      'Reads one message of any mission by event id. The text is cut at 20,000 characters. This is not the last reply: use `get_reply` or `wait` for that, and it is not the whole transcript.',
       {
         mission_id: missionId,
         event_id: { type: 'integer', minimum: 1, maximum: 999_999_999_999_999 },
@@ -113,8 +123,9 @@ export const MISSION_TOOLS = [
   },
   {
     name: 'send_mission',
+    annotations: writeAnnotations(),
     ...schema(
-      'Sends a follow-up to a mission. The call counts against the host spawn window. No override is accepted.',
+      'Sends a follow-up on any mission id, including one this plugin did not start. Use `ask_main` with `mission_id` for a follow-up on the pilot mission you just started, and `steer_mission` when that turn is still running. The call counts against the host spawn window. No override is accepted.',
       { mission_id: missionId, message },
       ['mission_id', 'message'],
     ),
@@ -129,8 +140,9 @@ export const MISSION_TOOLS = [
   },
   {
     name: 'steer_mission',
+    annotations: writeAnnotations(),
     ...schema(
-      'Redirects the turn that is running. The call counts against the host spawn window. No override is accepted.',
+      'Redirects the turn that is already running. Use `send_mission` when the turn is finished and you want a new one. The call counts against the host spawn window. No override is accepted.',
       { mission_id: missionId, message },
       ['mission_id', 'message'],
     ),
@@ -145,8 +157,9 @@ export const MISSION_TOOLS = [
   },
   {
     name: 'interrupt_mission',
+    annotations: writeAnnotations({ idempotent: true }),
     ...schema(
-      'Interrupts the turn of a mission. Does not count against the host spawn window.',
+      'Interrupts the current turn and does not end the mission. Use `stop_mission` to end it. Does not count against the host spawn window.',
       { mission_id: missionId },
       ['mission_id'],
     ),
@@ -161,8 +174,9 @@ export const MISSION_TOOLS = [
   },
   {
     name: 'stop_mission',
+    annotations: writeAnnotations({ destructive: true, idempotent: true }),
     ...schema(
-      'Stops one mission. The call counts against the host spawn window.',
+      'Stops one mission. Use `interrupt_mission` to pause the turn without ending the mission, and `stop_scope` to stop every mission of one agent or one project. The call counts against the host spawn window.',
       { mission_id: missionId },
       ['mission_id'],
     ),
@@ -177,8 +191,9 @@ export const MISSION_TOOLS = [
   },
   {
     name: 'stop_scope',
+    annotations: writeAnnotations({ destructive: true, idempotent: true }),
     ...schema(
-      'Stops one agent (a display name, including an ephemeral `_eph-…`) or one project. Pass exactly one of agent or project. `.`, `..`, and the route words active, spawn, ephemeral, and main are refused. The call counts against the host spawn window.',
+      'Stops every mission of one agent (a display name, including an ephemeral `_eph-…`) or one project. Use `stop_mission` for a single mission id. Pass exactly one of agent or project. `.`, `..`, and the route words active, spawn, ephemeral, and main are refused. The call counts against the host spawn window.',
       {
         agent: readAgent,
         project: { type: 'string', pattern: PROJECT_NAME.source },
@@ -194,8 +209,9 @@ export const MISSION_TOOLS = [
   },
   {
     name: 'launch_mission',
+    annotations: writeAnnotations(),
     ...schema(
-      'Starts a mission on an agent that already exists: `_main`, or `<project>.<role>`. The host does not create the agent. Backend, model, skills, MCP servers, and permission are not parameters. The call counts against the host spawn window.',
+      'Starts a mission on an agent that already exists: `_main`, or `<project>.<role>`, including a role other than main. Use `ask_main` when the target is the pilot and you want the reply through `get_reply` and `wait`. The host does not create the agent. Backend, model, skills, MCP servers, and permission are not parameters. The call counts against the host spawn window.',
       { agent: namedAgent, message },
       ['agent', 'message'],
     ),
@@ -265,7 +281,7 @@ async function handle(req, res, next, ctx) {
   }
   try {
     if (target.kind === 'list') {
-      res.status(200).json(rpcResult(target.message.id, { tools: publicTools() }));
+      res.status(200).json(rpcResult(target.message.id, { tools: publishedHostTools() }));
       return;
     }
     const validated = validateInput(target.tool.inputSchema, target.arguments);
@@ -370,8 +386,16 @@ function sameSecret(left, right) {
   return timingSafeEqual(a, b);
 }
 
-function publicTools() {
-  return TOOLS.concat(HOST_TOOLS).map((tool) => publishedTool(tool));
+/**
+ * Tools the standalone host publishes. The six plugin tools use
+ * `hostDescription` when they have one, so a pointer to a host tool is said
+ * only on this list.
+ */
+export function publishedHostTools() {
+  return TOOLS.map((tool) => publishedTool({
+    ...tool,
+    description: tool.hostDescription || tool.description,
+  })).concat(HOST_TOOLS.map((tool) => publishedTool(tool)));
 }
 
 /**

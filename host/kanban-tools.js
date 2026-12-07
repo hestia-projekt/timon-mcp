@@ -9,6 +9,7 @@
  * `blocked_reason` is the reason stored for `BLOCKED`. Delete is `delete_task`.
  */
 import { MESSAGE_MAX_CHARS } from '../lib/constants.js';
+import { READ_ONLY_ANNOTATIONS, writeAnnotations } from '../lib/mcp/tools.js';
 import { AGENT_NAME_MAX, AGENT_PATH, AGENT_READ_MAX, MISSION_ID, NAMED_AGENT, PROJECT_NAME, TASK_STATUS_NAMES, TASK_TYPE_NAMES } from './names.js';
 
 const taskId = { type: 'string', minLength: 1, maxLength: 200, pattern: MISSION_ID.source };
@@ -43,8 +44,9 @@ function schema(description, properties, required) {
 export const KANBAN_TOOLS = [
   {
     name: 'list_all_tasks',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Lists tasks on this Timon. Filters: project, agent (a display name, including an ephemeral `_eph-…`; `.`, `..`, and the route words active, spawn, ephemeral, and main are refused), status (PENDING, IN_PROGRESS, DONE, BLOCKED), and type (code, review, merge, research, doc, chore). Release 0.1.8 has no limit, project, agent, type, or pagination on GET /api/tasks: only status is sent, and project, agent, and type are applied after the body is read. A body past 8 MiB fails with too_large; pass status, or read one task with get_task. The description, the comment, overrides, and paths are not returned.',
+      'Lists every task on this Timon, not only the tasks this plugin created (`list_tasks`). Use `get_task` to read one task with its description. Filters: project, agent (a display name, including an ephemeral `_eph-…`; `.`, `..`, and the route words active, spawn, ephemeral, and main are refused), status (PENDING, IN_PROGRESS, DONE, BLOCKED), and type (code, review, merge, research, doc, chore). Release 0.1.8 has no limit, project, agent, type, or pagination on GET /api/tasks: only status is sent, and project, agent, and type are applied after the body is read. A body past 8 MiB fails with too_large; pass status, or read one task with get_task. The description, the comment, overrides, and paths are not returned.',
       {
         project: projectName,
         agent: readAgent,
@@ -64,8 +66,9 @@ export const KANBAN_TOOLS = [
   },
   {
     name: 'get_task',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Reads one task: title, description, status, agent, project, type, priority, dependencies, base, blocked reason, and done comment. Overrides, attachments, and paths are not returned.',
+      'Reads one task, including its description: title, status, agent, project, type, priority, dependencies, base, blocked reason, and done comment. Use `list_all_tasks` for the index without descriptions. Overrides, attachments, and paths are not returned.',
       { task_id: taskId },
       ['task_id'],
     ),
@@ -79,8 +82,9 @@ export const KANBAN_TOOLS = [
   },
   {
     name: 'add_task',
+    annotations: writeAnnotations(),
     ...schema(
-      'Creates a task of type code, review, merge, research, doc, or chore, on a project that already exists, assigned to an agent that already exists (`_main` or `<project>.<role>`). The host does not create the project or the agent. Optional base is a git ref. Optional deps is a list of task ids. Priority is an integer from -1000 to 1000. Backend, model, permission, skills, MCP servers, tools, and fallback are not parameters. The call counts against the host spawn window.',
+      'Creates a task of any type (code, review, merge, research, doc, or chore) on a project that already exists, assigned to an agent that already exists (`_main` or `<project>.<role>`). Use `create_task` when you only want a chore for `<project>.main`. The host does not create the project or the agent. Optional base is a git ref. Optional deps is a list of task ids. Priority is an integer from -1000 to 1000. Backend, model, permission, skills, MCP servers, tools, and fallback are not parameters. The call counts against the host spawn window.',
       {
         project: projectName,
         title: { type: 'string', minLength: 1, maxLength: 500 },
@@ -103,8 +107,9 @@ export const KANBAN_TOOLS = [
   },
   {
     name: 'update_task',
+    annotations: writeAnnotations({ idempotent: true }),
     ...schema(
-      'Changes the title, description, priority, dependencies, or agent of one task. At least one of those fields. Does not change the status and does not count against the host spawn window. No override is accepted.',
+      'Changes the title, description, priority, dependencies, or agent of one task. Does not change the status: use `move_task` for that. At least one field. Does not count against the host spawn window. No override is accepted.',
       {
         task_id: taskId,
         title: { type: 'string', minLength: 1, maxLength: 500 },
@@ -128,8 +133,9 @@ export const KANBAN_TOOLS = [
   },
   {
     name: 'move_task',
+    annotations: writeAnnotations({ idempotent: true }),
     ...schema(
-      'Sets the status of one task. BLOCKED requires reason (stored as blocked_reason). Optional comment is sent as done_comment in the same request. Release 0.1.8 stores that field only when the status value changes. Does not count against the host spawn window.',
+      'Changes the status of one task. Use `update_task` to change the title or the description without moving it. BLOCKED requires reason (stored as blocked_reason). Optional comment is sent as done_comment in the same request. Release 0.1.8 stores that field only when the status value changes. Does not count against the host spawn window.',
       {
         task_id: taskId,
         status: { type: 'string', enum: [...TASK_STATUS_NAMES] },
