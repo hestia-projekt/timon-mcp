@@ -19,6 +19,9 @@ import { createPilotFacade } from './pilot.js';
 import { mountMissionTools } from './mission-tools.js';
 import { createPendingWatcher } from './pending.js';
 import { createResponse, createRouter } from './router.js';
+import { readWatchInterval } from '../lib/mcp/watch.js';
+import { readWatchWebhookEvents, resolveTelegramConfig } from '../lib/mcp/watch-deliver.js';
+import { bindWatchSource } from './watch.js';
 import { readPendingInterval, resolveWebhookConfig, webhookSecretNeedles } from './webhook.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -95,7 +98,10 @@ const SETTING_KEYS = [
 export async function startStandalone(options = {}) {
   const env = options.env ?? process.env;
   const pendingIntervalMs = readPendingInterval(env.TIMON_MCP_PENDING_INTERVAL_MS);
+  const watchIntervalMs = readWatchInterval(env.TIMON_MCP_WATCH_INTERVAL_MS, pendingIntervalMs);
   const webhook = resolveWebhookConfig(env);
+  const telegram = resolveTelegramConfig(env);
+  const watchWebhookEvents = readWatchWebhookEvents(env.TIMON_MCP_WATCH_WEBHOOK_EVENTS);
   const trustProxy = env.TIMON_MCP_TRUST_PROXY === '1';
   const now = typeof options.now === 'function' ? options.now : Date.now;
   const quota = createSpawnQuota(env, now);
@@ -178,6 +184,7 @@ export async function startStandalone(options = {}) {
       },
     },
     events: {
+      forwards: false,
       /**
        * @param {unknown} kind
        * @param {unknown} handler
@@ -282,6 +289,15 @@ export async function startStandalone(options = {}) {
     socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
   });
 
+  bindWatchSource(ctx, client);
+  ctx.watchAutoPoll = options.watchPoll !== false;
+  ctx.watchIntervalMs = watchIntervalMs;
+  ctx.watchTelegram = telegram;
+  ctx.watchWebhook = webhook;
+  ctx.watchWebhookEvents = watchWebhookEvents;
+  ctx.watchSleep = typeof options.sleep === 'function' ? options.sleep : undefined;
+  ctx.watchNow = typeof options.now === 'function' ? options.now : undefined;
+
   try {
     apply(ctx);
   } catch {
@@ -336,6 +352,7 @@ export async function startStandalone(options = {}) {
     pendingIntervalMs,
     pollPending() { return pending.poll(); },
     settlePending() { return pending.idle(); },
+    pollWatch() { return ctx.watchEngine ? ctx.watchEngine.poll() : Promise.resolve(); },
     bodyBytesRetained() { return retained.bytes; },
     socketTimeoutMs: server.timeout,
   };

@@ -338,7 +338,7 @@ test('the authorization-code flow lists tools and rotates the refresh token', as
     secrets.push(access, refresh);
     const listed = await mcp(opened, `Bearer ${access}`);
     assert.equal(listed.response.status, 200);
-    assert.equal(listed.json.result.tools.length, 6);
+    assert.equal(listed.json.result.tools.length, 14);
 
     const rotated = await token(opened, {
       grant_type: 'refresh_token',
@@ -439,7 +439,7 @@ test('the static bearer is read from the vault and ignored when it is absent', a
   });
   const accepted = await mcp(opened, `bEaReR ${token}`);
   assert.equal(accepted.response.status, 200);
-  assert.equal(accepted.json.result.tools.length, 6);
+  assert.equal(accepted.json.result.tools.length, 14);
 
   const prefix = await mcp(opened, `Bearer ${token.slice(0, 12)}`);
   assert.equal(prefix.response.status, 401);

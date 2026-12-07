@@ -53,6 +53,7 @@ export async function openStack(t, options = {}) {
       now: options.now,
       sleep: options.sleep,
       pendingPoll: options.pendingPoll === true,
+      watchPoll: options.watchPoll === true,
       recordReads: options.recordReads === true,
     });
   } catch (err) {
