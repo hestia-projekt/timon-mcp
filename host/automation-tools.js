@@ -4,9 +4,10 @@
  * does not gain `pipelines:read`, `pipelines:run`, `workflows:read`,
  * `workflows:run`, or `routines:read`: this host does not call `ctx.pipelines`.
  *
- * There is no create, update, delete, publish, or enable. A run sends the
- * caller's input object and nothing else, and it counts against the host
- * spawn window.
+ * This file does not create, update, delete, publish, or enable a pipeline,
+ * a workflow, or a routine. Routine create and update are separate tools.
+ * A run sends the caller's input object and nothing else, and it counts
+ * against the host spawn window.
  */
 import { AUTOMATION_ID, PROJECT_NAME } from './names.js';
 

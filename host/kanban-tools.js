@@ -6,7 +6,7 @@
  * `done_comment` is the comment field `PUT /api/tasks/:id` accepts in release
  * 0.1.8. That release stores it only when the same request changes the status,
  * so a comment is a field of `move_task` and not its own tool.
- * `blocked_reason` is the reason stored for `BLOCKED`. There is no delete.
+ * `blocked_reason` is the reason stored for `BLOCKED`. Delete is `delete_task`.
  */
 import { MESSAGE_MAX_CHARS } from '../lib/constants.js';
 import { AGENT_NAME_MAX, AGENT_PATH, AGENT_READ_MAX, MISSION_ID, NAMED_AGENT, PROJECT_NAME, TASK_STATUS_NAMES, TASK_TYPE_NAMES } from './names.js';

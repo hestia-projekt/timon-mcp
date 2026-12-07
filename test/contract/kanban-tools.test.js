@@ -200,7 +200,6 @@ test('task routes, queries, encoded paths, and override fields never reach the d
   });
 
   const refused = [
-    ['DELETE', `/api/tasks/${FOREIGN}`],
     ['GET', '/api/tasks/ab%2fcd'],
     ['GET', '/api/tasks/%2e%2e/missions'],
     ['GET', '/api/tasks/../missions'],
@@ -259,6 +258,10 @@ test('task routes, queries, encoded paths, and override fields never reach the d
   );
   await assert.rejects(
     () => client.request('DELETE', `/api/tasks/${FOREIGN}`, { force: true }),
+    (err) => err.code === 'route_denied',
+  );
+  await assert.rejects(
+    () => client.request('DELETE', `/api/tasks/${FOREIGN}`, undefined, { chain: '1' }),
     (err) => err.code === 'route_denied',
   );
   assert.equal(stack.daemon.requests.length, 0);
