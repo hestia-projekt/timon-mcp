@@ -107,9 +107,11 @@ const CARD_SEGMENT = CARD_ID.source.slice(1, -1);
 
 /**
  * Couples the host is allowed to call. `:id` is one mission id.
- * `GET /api/missions/:id` always asks `view=status`: the chat view would
- * return the transcript. The list's query keys are the only ones accepted,
- * and only when passed as `query`, never as a string glued to the path.
+ * `GET /api/missions/:id` asks `view=status` unless the caller passes
+ * `tail` of `3`, `8` or `24`. The host tries `8`, then `24`, then `3`.
+ * `view=raw`, `before`, and any other query are refused.
+ * The list's query keys are the only ones accepted, and only when passed as
+ * `query`, never as a string glued to the path.
  */
 export const DAEMON_ROUTES = Object.freeze([
   Object.freeze({
@@ -128,7 +130,7 @@ export const DAEMON_ROUTES = Object.freeze([
     name: 'missions.get',
     method: 'GET',
     path: '/api/missions/:id',
-    fixedQuery: 'view=status',
+    // No `fixedQuery`: `missionGetQuery` forces `view=status`, or `tail`.
   }),
   Object.freeze({
     name: 'missions.message',
@@ -509,7 +511,13 @@ export function createDaemonClient(options) {
       let text = '';
       try {
         const cap = readCap(route);
-        text = await readCappedText(response, cap.bytes, cap.overflow);
+        // A tail that does not fit is a body error, so the facade can try a
+        // shorter page. A timeout or an unreachable daemon stays
+        // `DaemonCallError` and must not be cached as an oversized tail.
+        const overflow = route.name === 'missions.get' && isPlain(query) && typeof query.tail === 'string'
+          ? new DaemonBodyError()
+          : cap.overflow;
+        text = await readCappedText(response, cap.bytes, overflow);
       } catch (err) {
         if (err instanceof DaemonCallError || err instanceof DaemonBodyError) throw err;
         throw new DaemonCallError();
@@ -530,13 +538,32 @@ export function createDaemonClient(options) {
 }
 
 /**
- * @param {{ fixedQuery?: string, query?: readonly string[] }} route
+ * Status poll, or one short chat tail. Anything else, including no view and
+ * no tail, would download the transcript. An omitted query is the status poll.
+ * @param {string} method
+ * @param {string} path
+ * @param {unknown} query
+ */
+function missionGetQuery(method, path, query) {
+  if (query === undefined) return '?view=status';
+  if (!isPlain(query)) throw new DaemonRouteError(method, path);
+  const keys = Object.keys(query);
+  if (keys.length === 1 && keys[0] === 'view' && query.view === 'status') return '?view=status';
+  if (keys.length === 1 && keys[0] === 'tail' && (query.tail === '3' || query.tail === '8' || query.tail === '24')) {
+    return `?tail=${query.tail}`;
+  }
+  throw new DaemonRouteError(method, path);
+}
+
+/**
+ * @param {{ fixedQuery?: string, query?: readonly string[], name?: string }} route
  * @param {string} method
  * @param {string} path
  * @param {unknown} query
  * @returns {string}
  */
 function queryString(route, method, path, query) {
+  if (route.name === 'missions.get') return missionGetQuery(method, path, query);
   if (route.fixedQuery) {
     if (query !== undefined) throw new DaemonRouteError(method, path);
     return `?${route.fixedQuery}`;

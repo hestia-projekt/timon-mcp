@@ -35,6 +35,8 @@
       "missions:spawn",
       "missions:read",
       "missions:control",
+      "missions:transcript",
+      "events:subscribe",
       "kanban:read",
       "kanban:write",
       "settings",
