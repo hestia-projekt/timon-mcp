@@ -16,6 +16,7 @@ const TEXT_MAX = MESSAGE_MAX_CHARS;
 const SPAN_PAYLOAD_MAX = 2000;
 const SNIPPET_MAX = 500;
 const HIT_MAX = 100;
+const TODO_LIST_MAX = 200;
 const TRACE_MISSIONS_MAX = 50;
 const TRACE_TASKS_MAX = 100;
 const TRACE_MESSAGES_MAX = 50;
@@ -784,9 +785,12 @@ function projectAggregates(value) {
 function projectTodos(json) {
   const row = json && typeof json === 'object' ? /** @type {Record<string, unknown>} */ (json) : {};
   const items = Array.isArray(row.items) ? row.items : [];
+  const projected = items.map(projectTodo).filter(Boolean);
   return {
-    items: items.slice(0, 200).map(projectTodo).filter(Boolean),
+    items: projected.slice(0, TODO_LIST_MAX),
     open: stamp(row.open),
+    total: projected.length,
+    truncated: projected.length > TODO_LIST_MAX,
   };
 }
 

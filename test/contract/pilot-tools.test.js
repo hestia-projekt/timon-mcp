@@ -443,6 +443,33 @@ test('an oversized trigger payload or a forbidden header does not take a slot', 
   assert.equal(named.daemon.requests.length - beforeNamed, 2);
 });
 
+test('a todo list past 200 ideas says so, and a short list does not', async (t) => {
+  const stack = await openStack(t);
+  const items = [];
+  for (let id = 1; id <= 200; id += 1) {
+    items.push({ id, text: `open ${id}`, status: 'open', project: 'alpha' });
+  }
+  items.push({ id: 201, text: 'done later', status: 'done', project: 'alpha' });
+  stack.daemon.setTodoList({ open: 200, items });
+  const listed = await call(stack, 'list_project_todos', {});
+  const body = listed.body.result.structuredContent;
+  assert.equal(listed.body.result.isError, false);
+  assert.equal(body.items.length, 200);
+  assert.equal(body.open, 200);
+  assert.equal(body.items.some((item) => item.id === 201), false);
+  assert.equal(body.truncated, true);
+  assert.equal(body.total, 201);
+
+  stack.daemon.setTodoList(null);
+  const short = await call(stack, 'list_project_todos', { status: 'open' });
+  const one = short.body.result.structuredContent;
+  assert.equal(one.items.length, 1);
+  assert.equal(one.items[0].text, 'park this');
+  assert.equal(one.open, 1);
+  assert.equal(one.truncated, false);
+  assert.equal(one.total, 1);
+});
+
 /**
  * @param {Awaited<ReturnType<typeof openStack>>} stack
  */

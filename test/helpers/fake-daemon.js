@@ -44,6 +44,8 @@ export async function startFakeDaemon(options) {
   /** @type {unknown} */
   let taskListOverride = null;
   /** @type {unknown} */
+  let todoListOverride = null;
+  /** @type {unknown} */
   let pipelinesListOverride = null;
   /** @type {unknown} */
   let workflowGetOverride = null;
@@ -167,6 +169,10 @@ export async function startFakeDaemon(options) {
       return;
     }
     const method = req.method || 'GET';
+    if (method === 'GET' && url.pathname === '/api/project-todo' && todoListOverride !== null) {
+      send(res, 200, todoListOverride);
+      return;
+    }
     if (servePilot(method, url, bodyText, res, { tasks, routines, missions })) return;
     if (method === 'POST' && url.pathname === '/api/missions') {
       const body = parseBody(bodyText);
@@ -510,6 +516,12 @@ export async function startFakeDaemon(options) {
      * @param {unknown} body
      */
     setTaskList(body) { taskListOverride = body; },
+    /**
+     * Body of `GET /api/project-todo`, instead of the built-in idea.
+     * `null` restores that idea.
+     * @param {unknown} body
+     */
+    setTodoList(body) { todoListOverride = body; },
     /**
      * Body of the next `GET /api/pipelines`, instead of the stored rows.
      * `null` restores the stored rows.

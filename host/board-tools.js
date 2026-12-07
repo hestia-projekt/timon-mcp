@@ -60,7 +60,7 @@ export const BOARD_TOOLS = [
     name: 'list_project_todos',
     annotations: READ,
     ...schema(
-      'Lists project ideas. Optional status (open, done, promoted, all), project, urgency (critical, bug, minor, idea), and progress (todo, analyzed, partial, to_test, done). Notes are cut. Does not count against the window.',
+      'Lists project ideas. Optional status (open, done, promoted, all), project, urgency (critical, bug, minor, idea), and progress (todo, analyzed, partial, to_test, done). Notes are cut. At most 200 ideas are returned. total counts the ideas accepted before that cap. truncated is true when some were left out. open is the daemon open count, not total. Does not count against the window.',
       {
         status: { type: 'string', pattern: TODO_STATUS.source },
         project: projectName,
