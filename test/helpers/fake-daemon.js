@@ -89,6 +89,8 @@ export async function startFakeDaemon(options) {
   let accountUser = fakeAccountUser();
   /** @type {{ status: number, body?: unknown } | null} */
   let nextResolve = null;
+  /** Promise that holds `POST /api/permissions/:id/resolve` so two decides can overlap. */
+  let resolveHold = null;
 
   if (options.foreignId) {
     missions.set(options.foreignId, missionRow(options.foreignId, '_main', echoToken ? token : null));
@@ -507,6 +509,8 @@ export async function startFakeDaemon(options) {
       return;
     }
     if (method === 'POST' && url.pathname.startsWith('/api/permissions/') && url.pathname.endsWith('/resolve')) {
+      const hold = resolveHold;
+      if (hold) await hold;
       const id = url.pathname.slice('/api/permissions/'.length, -'/resolve'.length);
       if (!CARD_ID.test(id)) {
         send(res, 500, { error: 'unexpected route' });
@@ -668,6 +672,12 @@ export async function startFakeDaemon(options) {
      * @param {{ status: number, body?: unknown } | null} next
      */
     setNextResolve(next) { nextResolve = next; },
+    /**
+     * Holds every later resolve until the promise settles. `null` stops holding.
+     * The request is already recorded when the wait starts.
+     * @param {Promise<void> | null} promise
+     */
+    holdResolves(promise) { resolveHold = promise; },
     close() {
       return new Promise((resolve) => {
         server.close(() => resolve());

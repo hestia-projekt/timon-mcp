@@ -9,8 +9,9 @@
  * Handles (`point-1`) are remembered in sqlite for a short session so the
  * same object keeps the same marker across `activity_report`,
  * `next_decision`, and `decide`. The period (`since`) is stored with the
- * marker, so `decide` reloads the briefing that issued it. The object key
- * itself never leaves sqlite.
+ * marker, so `decide` reloads the briefing that issued it. `decide` claims
+ * that marker before the action and releases the claim if the action throws.
+ * The object key itself never leaves sqlite.
  */
 import { spawn } from 'node:child_process';
 import { stat } from 'node:fs/promises';
@@ -36,6 +37,9 @@ export const GITHUB_PARALLEL = 4;
 export const GITHUB_BUDGET_MS = 10_000;
 
 export const GITHUB_SENTENCE = 'Les revues GitHub ne sont pas joignables pour le moment.';
+
+/** Spoken when several project origins are not recognized GitHub URLs. One project names itself. */
+export const UNRECOGNIZED_MANY = 'Des dépôts ne sont pas reconnus : leurs demandes de fusion sont absentes du bilan.';
 
 /** Spoken when an approval command and its tool name cannot be read aloud. */
 export const UNREADABLE_COMMAND = 'commande non lisible à la voix';
@@ -947,13 +951,15 @@ export function createGithubPulls(now = Date.now, deps = {}) {
   const parallel = deps.parallel ?? GITHUB_PARALLEL;
   /** @type {Map<string, { at: number, pulls: object[], error: boolean }>} */
   const cache = new Map();
-  /** @type {Map<string, { at: number, repo: string | null }>} */
+  /** @type {Map<string, { at: number, repo: string | null, unrecognized: boolean }>} */
   const origins = new Map();
   return async function pulls(projects) {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), budgetMs);
     /** @type {object[]} */
     const found = [];
+    /** @type {{ slug: string }[]} */
+    const unrecognized = [];
     let failed = false;
     /** @type {Map<string, Promise<{ pulls: object[], error: boolean, timedOut: boolean }>>} */
     const reading = new Map();
@@ -971,8 +977,12 @@ export function createGithubPulls(now = Date.now, deps = {}) {
             failed = true;
             return;
           }
-          known = { at: now(), repo: looked.repo };
+          known = { at: now(), repo: looked.repo, unrecognized: looked.unrecognized === true };
           if (cwd) origins.set(cwd, known);
+        }
+        if (known.unrecognized) {
+          if (project && typeof project.slug === 'string' && project.slug) unrecognized.push({ slug: project.slug });
+          return;
         }
         if (!known.repo) return;
         const hit = cache.get(known.repo);
@@ -1004,7 +1014,8 @@ export function createGithubPulls(now = Date.now, deps = {}) {
       clearTimeout(timer);
     }
     if (ac.signal.aborted) failed = true;
-    return { pulls: found, unavailable: failed };
+    unrecognized.sort((a, b) => a.slug.localeCompare(b.slug));
+    return { pulls: found, unavailable: failed, unrecognized };
   };
 }
 
@@ -1032,32 +1043,39 @@ async function mapLimit(items, limit, fn) {
  * @param {string | null} cwd
  * @param {typeof runCommand} run
  * @param {AbortSignal} signal
- * @returns {Promise<{ repo: string | null, timedOut: boolean }>}
+ * @returns {Promise<{ repo: string | null, timedOut: boolean, unrecognized: boolean }>}
  */
 async function repoOf(cwd, run, signal) {
+  const none = (timedOut) => ({ repo: null, timedOut, unrecognized: false });
   if (typeof cwd !== 'string' || !cwd.startsWith('/') || cwd.includes('\0') || cwd.includes('..')) {
-    return { repo: null, timedOut: false };
+    return none(false);
   }
   try {
     const info = await stat(cwd);
-    if (!info.isDirectory()) return { repo: null, timedOut: false };
+    if (!info.isDirectory()) return none(false);
   } catch {
-    return { repo: null, timedOut: false };
+    return none(false);
   }
-  if (signal.aborted) return { repo: null, timedOut: true };
+  if (signal.aborted) return none(true);
   const remote = await run('git', ['-C', cwd, 'remote', 'get-url', 'origin'], 4000, signal);
-  if (remote.timedOut) return { repo: null, timedOut: true };
-  if (remote.code !== 0) return { repo: null, timedOut: false };
-  return { repo: githubRepo(remote.out.trim()), timedOut: false };
+  if (remote.timedOut) return none(true);
+  if (remote.code !== 0) return none(false);
+  const repo = githubRepo(remote.out.trim());
+  return { repo, timedOut: false, unrecognized: repo === null };
 }
 
 /**
+ * `owner/repo` when the origin is GitHub. Null for any other remote.
+ * `ssh://git@github.com/owner/repo.git` and `ssh://git@github.com:22/owner/repo` count.
  * @param {string} url
+ * @returns {string | null}
  */
-function githubRepo(url) {
+export function githubRepo(url) {
   const https = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(url);
   if (https) return `${https[1]}/${https[2]}`;
-  const ssh = /^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(url);
+  const scp = /^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(url);
+  if (scp) return `${scp[1]}/${scp[2]}`;
+  const ssh = /^ssh:\/\/git@github\.com(?::\d+)?\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(url);
   if (ssh) return `${ssh[1]}/${ssh[2]}`;
   return null;
 }
@@ -1213,7 +1231,13 @@ export function createVocalReport(options) {
         ELSE excluded.updated_at
       END
   `);
-  const consume = options.sql.prepare('UPDATE host_report_handles SET consumed = 1, updated_at = ? WHERE object_key = ?');
+  // One row, and only while it is still free. A second decide matches nothing.
+  const claim = options.sql.prepare(
+    'UPDATE host_report_handles SET consumed = 1, updated_at = ? WHERE object_key = ? AND consumed = 0',
+  );
+  const release = options.sql.prepare(
+    'UPDATE host_report_handles SET consumed = 0 WHERE object_key = ? AND consumed = 1',
+  );
   const defer = options.sql.prepare('UPDATE host_report_handles SET deferred_at = ? WHERE object_key = ? AND consumed = 0');
   /** Pulls from the last briefing that actually called GitHub. Decisions reuse this. */
   let pullMemory = { at: 0, pulls: /** @type {object[]} */ ([]) };
@@ -1253,7 +1277,8 @@ export function createVocalReport(options) {
       save.run(entry.object_key, entry.handle, prev && Number(prev.consumed) === 1 ? 1 : 0, clock, sinceMs);
     }
     const visible = assigned.filter((entry) => !entry.consumed);
-    return { visible, note: snapshot.note, omissions: snapshot.omissions };
+    const unrecognized = scopeUnrecognized(snapshot.unrecognized, snapshot.projects, filter);
+    return { visible, note: snapshot.note, omissions: snapshot.omissions, unrecognized, projects: snapshot.projects };
   }
 
   /**
@@ -1287,6 +1312,7 @@ export function createVocalReport(options) {
       cards,
       pulls,
       note,
+      unrecognized: pullResult ? pullResult.unrecognized : [],
       sinceMs,
       now: clock,
     };
@@ -1297,13 +1323,18 @@ export function createVocalReport(options) {
      * @param {Record<string, unknown>} args
      */
     async activity(args) {
-      const { visible, note, omissions } = await load(args);
-      const spoken = renderSpoken(visible, note, omissions.map((row) => row.spoken));
+      const { visible, note, omissions, unrecognized, projects } = await load(args);
+      const spoken = renderSpoken(
+        visible,
+        joinNotes(note, unrecognizedNote(unrecognized, projects)),
+        omissions.map((row) => row.spoken),
+      );
       return {
         spoken,
         items: visible.map(publicItem),
         counts: counts(visible),
         omissions,
+        unrecognized,
       };
     },
     /**
@@ -1344,8 +1375,15 @@ export function createVocalReport(options) {
       if (!tool) throw new PluginMissionError('invalid', 'unknown action');
       const validated = validateInput(tool.inputSchema, filled);
       if (!validated.ok) throw new PluginMissionError('invalid', validated.message);
-      const result = await tool.run(options.ctx, validated.value, caller);
-      consume.run(now(), entry.object_key);
+      const claimed = claim.run(now(), entry.object_key);
+      if (!claimed || Number(claimed.changes) !== 1) throw new PluginMissionError('invalid', 'unknown handle');
+      let result;
+      try {
+        result = await tool.run(options.ctx, validated.value, caller);
+      } catch (err) {
+        release.run(entry.object_key);
+        throw err;
+      }
       const again = await load(args, false);
       const rest = queue(again.visible);
       const next = rest.length === 0
@@ -1462,9 +1500,76 @@ async function loadPulls(github, projects, log) {
     return {
       pulls: Array.isArray(result?.pulls) ? result.pulls : [],
       unavailable: result?.unavailable === true,
+      unrecognized: listedUnrecognized(result?.unrecognized),
     };
   } catch {
     log('report github unavailable');
-    return { pulls: [], unavailable: true };
+    return { pulls: [], unavailable: true, unrecognized: [] };
   }
+}
+
+/**
+ * Slugs the reader reported. Anything else is dropped.
+ * @param {unknown} value
+ * @returns {{ slug: string }[]}
+ */
+function listedUnrecognized(value) {
+  if (!Array.isArray(value)) return [];
+  /** @type {{ slug: string }[]} */
+  const out = [];
+  const seen = new Set();
+  for (const row of value) {
+    if (!isPlain(row) || typeof row.slug !== 'string' || !row.slug || seen.has(row.slug)) continue;
+    seen.add(row.slug);
+    out.push({ slug: row.slug });
+  }
+  return out;
+}
+
+/**
+ * Origins outside the briefing's scope are not mentioned.
+ * @param {{ slug: string }[]} rows
+ * @param {{ slug: string, name: string, workspace: string | null }[]} projects
+ * @param {ReturnType<typeof parseScope>} filter
+ */
+function scopeUnrecognized(rows, projects, filter) {
+  const known = new Map((Array.isArray(projects) ? projects : []).map((project) => [project.slug, project]));
+  /** @type {{ slug: string }[]} */
+  const out = [];
+  const seen = new Set();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || seen.has(row.slug)) continue;
+    const project = known.get(row.slug);
+    if (!project) continue;
+    if (!inScope(filter, { project: project.slug, workspace: project.workspace })) continue;
+    seen.add(row.slug);
+    out.push({ slug: project.slug });
+  }
+  out.sort((a, b) => a.slug.localeCompare(b.slug));
+  return out;
+}
+
+/**
+ * @param {{ slug: string }[]} rows
+ * @param {{ slug: string, name: string }[]} projects
+ * @returns {string | null}
+ */
+function unrecognizedNote(rows, projects) {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  if (rows.length === 1) {
+    const project = Array.isArray(projects) ? projects.find((item) => item.slug === rows[0].slug) : undefined;
+    const name = project && project.name ? project.name : 'ce projet';
+    return `Le dépôt du projet ${name} n'est pas reconnu : ses demandes de fusion sont absentes du bilan.`;
+  }
+  return UNRECOGNIZED_MANY;
+}
+
+/**
+ * @param {string | null} left
+ * @param {string | null} right
+ * @returns {string | null}
+ */
+function joinNotes(left, right) {
+  if (left && right) return `${left} ${right}`;
+  return left || right || null;
 }

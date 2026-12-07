@@ -23,7 +23,9 @@ import {
   REPORT_TTL_MS,
   TASK_UNREAD,
   UNREADABLE_COMMAND,
+  UNRECOGNIZED_MANY,
   createGithubPulls,
+  githubRepo,
   parseGhPulls,
   parseSince,
   renderSpoken,
@@ -882,6 +884,160 @@ test('github reads stop at the global budget and keep what arrived', async () =>
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('githubRepo accepts ssh URLs and an unknown origin is reported', async () => {
+  assert.equal(githubRepo('https://github.com/acme/repo.git'), 'acme/repo');
+  assert.equal(githubRepo('https://github.com/acme/repo'), 'acme/repo');
+  assert.equal(githubRepo('git@github.com:acme/repo.git'), 'acme/repo');
+  assert.equal(githubRepo('ssh://git@github.com/acme/repo.git'), 'acme/repo');
+  assert.equal(githubRepo('ssh://git@github.com/acme/repo'), 'acme/repo');
+  assert.equal(githubRepo('ssh://git@github.com:22/acme/repo.git'), 'acme/repo');
+  assert.equal(githubRepo('ssh://git@github.com:22/acme/repo'), 'acme/repo');
+  assert.equal(githubRepo('ssh://git@gitlab.com/acme/repo.git'), null);
+  assert.equal(githubRepo('git@gitlab.com:acme/repo.git'), null);
+  assert.equal(githubRepo('https://gitlab.com/acme/repo.git'), null);
+  assert.equal(githubRepo('ssh://git@github.com:/acme/repo.git'), null);
+
+  const root = mkdtempSync(join(tmpdir(), 'report-ssh-'));
+  const leaves = ['alpha', 'beta', 'gamma', 'plain'];
+  for (const leaf of leaves) mkdirSync(join(root, leaf));
+  const urls = {
+    alpha: 'ssh://git@github.com/acme/alpha.git',
+    beta: 'ssh://git@github.com:22/acme/beta',
+    gamma: 'git@gitlab.com:acme/gamma.git',
+  };
+  try {
+    const gitCalls = [];
+    const ghRepos = [];
+    const pulls = createGithubPulls(() => 1_700_000_000_000, {
+      run(cmd, args) {
+        if (cmd === 'git') {
+          const cwd = args[args.indexOf('-C') + 1];
+          gitCalls.push(cwd);
+          const leaf = String(cwd).split('/').pop();
+          if (leaf === 'plain') return Promise.resolve({ code: 1, out: '', timedOut: false });
+          return Promise.resolve({ code: 0, out: `${urls[leaf]}\n`, timedOut: false });
+        }
+        const repo = args[args.indexOf('--repo') + 1];
+        ghRepos.push(repo);
+        return Promise.resolve({
+          code: 0,
+          out: JSON.stringify([{
+            number: repo.endsWith('/alpha') ? 3 : 4,
+            title: 'Ouverte',
+            isDraft: false,
+            reviewDecision: '',
+            mergeStateStatus: 'CLEAN',
+            statusCheckRollup: [],
+          }]),
+          timedOut: false,
+        });
+      },
+    });
+    const projects = leaves.map((leaf) => ({ slug: leaf, cwd: join(root, leaf) }));
+    const result = await pulls(projects);
+    assert.deepEqual(result.unrecognized, [{ slug: 'gamma' }]);
+    assert.equal(result.unavailable, false);
+    assert.deepEqual(result.pulls.map((pull) => pull.slug).sort(), ['alpha', 'beta']);
+    assert.deepEqual([...ghRepos].sort(), ['acme/alpha', 'acme/beta']);
+    assert.equal(JSON.stringify(result).includes('gitlab'), false);
+    assert.equal(JSON.stringify(result).includes('ssh://'), false);
+    const again = await pulls(projects);
+    assert.deepEqual(again.unrecognized, [{ slug: 'gamma' }]);
+    assert.equal(gitCalls.length, leaves.length);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('an unrecognized origin is said once, with the project slug', async (t) => {
+  let unrecognized = [{ slug: 'alpha' }, { slug: 'missing' }, { slug: 'alpha' }];
+  let pulls = [{ slug: 'beta', number: 4, title: 'Relire', ready: false }];
+  const stack = await openStack(t, {
+    github: async () => ({ pulls, unavailable: false, unrecognized }),
+  });
+  const report = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.equal(
+    report.spoken.includes('Le dépôt du projet Alpha n\'est pas reconnu : ses demandes de fusion sont absentes du bilan.'),
+    true,
+  );
+  assert.deepEqual(report.unrecognized, [{ slug: 'alpha' }]);
+  assert.equal(report.items.some((item) => item.kind === 'pr_review'), true);
+  assert.equal(spokenLeak(report.spoken), false);
+  const elsewhere = await callOk(stack, 'activity_report', { scope: 'project', slug: 'beta' });
+  assert.equal(elsewhere.spoken.includes('n\'est pas reconnu'), false);
+  assert.equal(elsewhere.spoken.includes(UNRECOGNIZED_MANY), false);
+  assert.deepEqual(elsewhere.unrecognized, []);
+  const home = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  assert.equal(home.spoken.includes('Le dépôt du projet Alpha n\'est pas reconnu'), true);
+  assert.deepEqual(home.unrecognized, [{ slug: 'alpha' }]);
+  assert.equal(home.items.some((item) => item.kind === 'pr_review'), false);
+  unrecognized = [{ slug: 'beta' }, { slug: 'alpha' }];
+  pulls = [];
+  const plural = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.equal(plural.spoken.includes(UNRECOGNIZED_MANY), true);
+  assert.equal(plural.spoken.includes('Le dépôt du projet'), false);
+  assert.deepEqual(plural.unrecognized, [{ slug: 'alpha' }, { slug: 'beta' }]);
+  assert.equal(spokenLeak(plural.spoken), false);
+});
+
+test('two concurrent decide calls run the target tool once', async (t) => {
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  const card = questionCard(QUESTION_ID, 'alpha.coder', 'Faut-il livrer ?', ['oui', 'non']);
+  stack.daemon.permissions.set(card.id, card);
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  const item = report.items.find((row) => row.title_spoken === 'Faut-il livrer ?');
+  assert.ok(item);
+  let releaseHold;
+  const gate = new Promise((resolve) => { releaseHold = resolve; });
+  stack.daemon.holdResolves(gate);
+  const resolvePath = `/api/permissions/${QUESTION_ID}/resolve`;
+  const posts = () => stack.daemon.requests.filter((req) => req.method === 'POST' && req.path === resolvePath);
+  const first = call(stack, 'decide', { handle: item.handle, choice: 'un', scope: 'project', slug: 'alpha' });
+  const started = Date.now();
+  while (posts().length === 0) {
+    if (Date.now() - started > 4000) break;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  assert.equal(posts().length, 1);
+  const secondPromise = call(stack, 'decide', { handle: item.handle, choice: 'un', scope: 'project', slug: 'alpha' });
+  let second;
+  try {
+    second = await Promise.race([
+      secondPromise,
+      new Promise((resolve) => setTimeout(() => resolve(null), 4000)),
+    ]);
+    assert.ok(second, 'the second decide waited on the tool');
+    assert.equal(second.body.result.isError, true);
+    assert.match(second.body.result.content[0].text, /unknown handle/);
+    assert.equal(posts().length, 1);
+  } finally {
+    releaseHold();
+  }
+  const done = await first;
+  assert.equal(done.body.result.isError, false, done.text);
+  assert.equal(done.body.result.structuredContent.spoken, 'C\'est répondu.');
+  assert.equal(posts().length, 1);
+});
+
+test('a failed decide releases the marker', async (t) => {
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  const card = questionCard(QUESTION_ID, 'alpha.coder', 'Faut-il livrer ?', ['oui', 'non']);
+  stack.daemon.permissions.set(card.id, card);
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  const item = report.items.find((row) => row.title_spoken === 'Faut-il livrer ?');
+  assert.ok(item);
+  stack.daemon.setNextResolve({ status: 500, body: { error: 'failed' } });
+  const failed = await call(stack, 'decide', { handle: item.handle, choice: 'un', scope: 'project', slug: 'alpha' });
+  assert.equal(failed.body.result.isError, true);
+  assert.match(failed.body.result.content[0].text, /daemon refused the decision/);
+  const row = stack.host.ctx.sql.prepare('SELECT consumed FROM host_report_handles WHERE handle = ?').get(item.handle);
+  assert.equal(Number(row.consumed), 0);
+  const retried = await callOk(stack, 'decide', { handle: item.handle, choice: 'un', scope: 'project', slug: 'alpha' });
+  assert.equal(retried.spoken, 'C\'est répondu.');
+  const posts = stack.daemon.requests.filter((req) => req.method === 'POST' && req.path === `/api/permissions/${QUESTION_ID}/resolve`);
+  assert.equal(posts.length, 2);
 });
 
 test('the daemon plugin does not mount the vocal tools', async (t) => {
