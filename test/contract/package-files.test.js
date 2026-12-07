@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -35,8 +36,6 @@ test('published files contain no machine absolute path', () => {
   }
   const readme = join(root, 'README.md');
   assert.ok(published.includes(readme), 'the published README must be scanned');
-  const notes = join(root, 'deploy', 'OPERATOR-NOTES.md');
-  assert.equal(published.includes(notes), false);
   const needles = ['/home/', '/Users/', 'C:\\Users', '/etc/'];
   const texts = published.filter((file) => /\.(js|md|sql)$/.test(file));
   assert.ok(texts.includes(readme));
@@ -49,7 +48,29 @@ test('published files contain no machine absolute path', () => {
   const readmeText = readFileSync(readme, 'utf8');
   assert.equal(readmeText.includes('hestia-projekt.com'), false);
   assert.equal(readmeText.includes('ambactos-surface'), false);
-  assert.match(readFileSync(notes, 'utf8'), /\/etc\/nginx\//);
+  assert.equal(readmeText.includes('OPERATOR-NOTES.md'), false);
+  assert.match(readmeText, /https:\/\/mcp\.example\/mcp/);
+});
+
+test('tracked files outside test/ contain no machine absolute path', () => {
+  const root = fileURLToPath(new URL('../..', import.meta.url));
+  const listed = execFileSync('git', ['-C', root, 'ls-files', '-z'], { encoding: 'utf8' });
+  const tracked = listed.split('\0').filter(Boolean);
+  // test/ is the fixture exception: fake-pilot.js and mcp.test.js plant
+  // `/home/secret` so the host is proved to drop it, and this file names
+  // the needles. Every other tracked path is scanned.
+  const outside = tracked.filter((rel) => rel !== 'test' && !rel.startsWith('test/'));
+  assert.ok(outside.includes('README.md'));
+  assert.ok(outside.includes('AGENTS.md'));
+  assert.equal(outside.includes('deploy/OPERATOR-NOTES.md'), false);
+  assert.ok(tracked.some((rel) => rel.startsWith('test/')), 'the fixture exception must exist');
+  const needles = ['/home/', '/Users/', 'C:\\Users', '/etc/'];
+  for (const rel of outside) {
+    const text = readFileSync(join(root, rel), 'utf8');
+    for (const needle of needles) {
+      assert.equal(text.includes(needle), false, `${rel} contains ${needle}`);
+    }
+  }
 });
 
 test('lib has no machine absolute path and no sdk import', () => {

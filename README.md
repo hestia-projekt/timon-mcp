@@ -189,7 +189,7 @@ Clients use one public URL, the `resource` setting. Fictitious host: `https://mc
 
 The reverse proxy must send `/mcp`, `/.well-known/oauth-*`, and `/oauth/*` to the standalone host. Until it does, `/mcp` is the daemon plugin and lists six tools. `/pilote/mcp` already reaches the standalone host, which lists all 58 tools, but its `401` points at the same `resource_metadata` document, whose `resource` is `/mcp`. Claude requires that field to equal the URL the user enters. An OAuth client pointed at `/pilote/mcp` therefore does not stay on the full list.
 
-The sheet URL for every client below is that public URL. Claude, ChatGPT, and Grok connect to it only: the standalone host, the full list, and OAuth. The plugin loaded in the daemon is not a client target. This repository does not edit the proxy. Paths for one deployment are in `deploy/OPERATOR-NOTES.md`, which is not in the package `files` list.
+The sheet URL for every client below is that public URL. Claude, ChatGPT, and Grok connect to it only: the standalone host, the full list, and OAuth. The plugin loaded in the daemon is not a client target. This repository does not edit the proxy.
 
 Consent must use the same store as the process that serves `/mcp`. Tokens already issued by the daemon are not in the host database: each OAuth client registers and consents again. The standalone host already serves OAuth on the loopback, because it calls `apply()`. With `public_url`, `issuer`, and `resource` set, its protected-resource and authorization-server documents answer 200. The public well-known URLs answer from whichever process the proxy sends those paths to.
 
