@@ -8,6 +8,7 @@
  * The roster does not call `ctx.agents`.
  */
 import { APPROVAL_MESSAGE, MESSAGE_MAX_CHARS, PLUGIN_ID, PROJECT_PATTERN } from '../lib/constants.js';
+import { assistantTextFromEvents } from '../lib/mcp/assistant-text.js';
 import { TASK_LIST_TOO_LARGE } from './daemon.js';
 import {
   DaemonBodyError,
@@ -33,6 +34,9 @@ import {
 } from './names.js';
 
 const PROJECT = new RegExp(PROJECT_PATTERN);
+/** Mission ids whose chat page did not fit in the read cap. Tail 24 is skipped for these. */
+const OVERSIZED_TAIL_MAX = 200;
+const oversizedTails = new Set();
 const LIST_STATUS = new Set(['running', 'completed', 'failed', 'terminated']);
 const LIST_FILTERS = new Set(['project', 'agent', 'status', 'limit']);
 const TASK_LIST_FILTERS = new Set(['project', 'agent', 'status', 'type', 'limit']);
@@ -311,6 +315,35 @@ export function createMissionFacade(deps) {
         throw missionHttpError(result.status, result.json);
       }
       return projectStop(result.json);
+    },
+
+    /**
+     * Assistant text of the last turn. Tail 8 first: a page of 24 events
+     * often exceeds the read cap, and the last turn usually fits in 8.
+     * An empty page of 8 is followed by 24, unless that page already
+     * overflowed for this id. Overflow then tries 3. The events themselves
+     * are not returned. An id this host did not create is null, before any
+     * request.
+     * @param {unknown} missionId
+     * @returns {Promise<string | null>}
+     */
+    async assistantText(missionId) {
+      if (!isOwned(owned, missionId)) return null;
+      const id = /** @type {string} */ (missionId);
+      const short = await readChatTail(client, id, '8');
+      if (short.missing) return null;
+      if (short.text) return short.text;
+      if (short.overflow) rememberOversizedTail(id);
+      if (!short.overflow && !oversizedTails.has(id)) {
+        const wide = await readChatTail(client, id, '24');
+        if (wide.missing) return null;
+        if (wide.overflow) rememberOversizedTail(id);
+        else return wide.text;
+      }
+      const tiny = await readChatTail(client, id, '3');
+      if (tiny.missing) return null;
+      if (tiny.overflow) throw tiny.overflow;
+      return tiny.text;
     },
 
     /**
@@ -1114,6 +1147,46 @@ function refuseKeys(record, allowed, reject) {
 }
 
 /**
+ * One chat page. `missing` is a 404. `overflow` is a body past the read cap.
+ * A timeout or an unreachable daemon is rethrown and is not cached.
+ * A non-200 body is unreadable.
+ * @param {{ request: Function }} client
+ * @param {string} id
+ * @param {string} tail
+ * @returns {Promise<{ missing?: boolean, text: string | null, overflow?: Error }>}
+ */
+async function readChatTail(client, id, tail) {
+  /** @type {{ status: number, json: unknown }} */
+  let result;
+  try {
+    result = await client.request('GET', `/api/missions/${id}`, undefined, { tail });
+  } catch (err) {
+    if (err instanceof DaemonBodyError) return { text: null, overflow: err };
+    throw err;
+  }
+  if (result.status === 404) return { missing: true, text: null };
+  if (result.status !== 200 || !isPlain(result.json)) {
+    const refused = new Error('transcript unreadable');
+    refused.name = 'Error';
+    throw refused;
+  }
+  const events = /** @type {{ events?: unknown }} */ (result.json).events;
+  return { text: assistantTextFromEvents(Array.isArray(events) ? events : []) };
+}
+
+/**
+ * @param {string} id
+ */
+function rememberOversizedTail(id) {
+  if (oversizedTails.has(id)) return;
+  if (oversizedTails.size >= OVERSIZED_TAIL_MAX) {
+    const oldest = oversizedTails.values().next().value;
+    oversizedTails.delete(oldest);
+  }
+  oversizedTails.add(id);
+}
+
+/**
  * @param {{ get: Function }} owned
  * @param {unknown} id
  */
@@ -1245,6 +1318,8 @@ function boundedLimit(value, fallback, invalid) {
 
 /**
  * Light fields only. The prompt, the transcript and the overrides stay out.
+ * Turn flags are booleans the status view already returns. They let `wait`
+ * stop when the turn is over and the process is still running.
  * @param {Record<string, unknown>} json
  */
 function pickMission(json) {
@@ -1258,6 +1333,11 @@ function pickMission(json) {
     started_at: json.started_at ?? null,
     ended_at: json.ended_at ?? null,
   };
+  if (typeof json.turn_complete === 'boolean') mission.turn_complete = json.turn_complete;
+  if (typeof json.turn_active === 'boolean') mission.turn_active = json.turn_active;
+  if (typeof json.liveness === 'string' && /^[a-z_]{1,40}$/.test(json.liveness)) {
+    mission.liveness = json.liveness;
+  }
   if (typeof json.last_message === 'string') mission.last_message = json.last_message;
   if (Array.isArray(json.messages)) mission.messages = json.messages;
   return mission;

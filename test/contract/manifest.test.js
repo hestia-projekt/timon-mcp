@@ -50,6 +50,8 @@ test('manifest permissions, secrets, settings and public routes are exactly the 
     'missions:spawn',
     'missions:read',
     'missions:control',
+    'missions:transcript',
+    'events:subscribe',
     'kanban:read',
     'kanban:write',
     'settings',
@@ -120,6 +122,8 @@ test('forbidden permission blacklist rejects configuration rights', () => {
     assert.equal(isForbiddenPermission(permission), true, permission);
   }
   assert.equal(isForbiddenPermission('missions:read'), false);
+  assert.equal(isForbiddenPermission('missions:transcript'), false);
+  assert.equal(isForbiddenPermission('events:subscribe'), false);
   assert.equal(isForbiddenPermission('kanban:read'), false);
   assert.equal(isForbiddenPermission('settings'), false);
   assert.equal(isForbiddenPermission('secrets:read'), false);
