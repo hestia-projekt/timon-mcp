@@ -84,7 +84,11 @@ WWW-Authenticate: Bearer resource_metadata="https://mcp.example/.well-known/oaut
 
 A token that is present but unusable, unknown, expired, or for another audience adds `, error="invalid_token"`. The JSON body stays `{ "error": "unauthorized", "message": "…" }`. The token is not in it. A token in the query string is ignored. The `Bearer` scheme is case-insensitive. Past 512 characters, the presented value is refused.
 
-The access token is opaque and lasts 15 minutes. The refresh token lasts 30 days, rotates on every use, and can be revoked. Registration and the token response advertise `scope` `mcp offline_access`. ChatGPT and Claude request `offline_access` only when the authorization-server metadata lists it. Without that scope they drop the session when the access token expires. The refresh token is issued on every successful code exchange. Presenting a refresh token that has already rotated revokes its whole family, including the token that replaced it and the access tokens of that family that are still in flight. Until that reuse, the previous access token stays valid until it expires. The authorization code is removed on first presentation, even when the PKCE verifier is wrong.
+The access token is opaque and lasts 15 minutes. The refresh token lasts 30 days, rotates on every use, and can be revoked. Registration advertises the scopes a client may request: `mcp offline_access`. The authorization request stores the scope it sent, on the consent row and then on the authorization code. An omitted scope grants `mcp` only. A token other than `mcp` or `offline_access`, or a list that does not include `mcp`, is `invalid_scope`. The token response `scope` is exactly the granted set, written `mcp` or `mcp offline_access`. A refresh token is present only when that set includes `offline_access`.
+
+Claude and ChatGPT both send `offline_access` against this server, so the refresh token does not disappear for them. Claude requests it when authorization-server metadata lists it in `scopes_supported` (Claude Help Center, custom connectors, checked 2026-12-07). Claude Code requests it even when the server does not advertise it. ChatGPT requests the OIDC scopes that metadata advertises, and a connector whose discovery document omits `offline_access` does not ask for it. This server lists it, on the authorization server and on the protected resource. A client that sends only `mcp` receives `mcp` and no refresh token.
+
+On the token request, an omitted `scope` keeps the scope stored on the code. A `scope` that adds a value the code does not hold is `invalid_scope`. The authorization code is removed on first presentation, including that refusal and a wrong PKCE verifier. Presenting a refresh token that has already rotated revokes its whole family, including the token that replaced it and the access tokens of that family that are still in flight. Until that reuse, the previous access token stays valid until it expires. A refresh request that asks for a scope the grant does not hold is `invalid_scope` and does not rotate the token.
 
 `redirect_uri` must be `https`, or `http` limited to `localhost` and `127.0.0.1` (local CLIs). `http://localhost.evil.com` is refused. The URI is bound to the registered client, by exact comparison of the registered string. Dynamic clients are capped at 128. When that cap is reached, the same transaction removes clients created more than 24 hours ago that hold no live row: no unrevoked token still before `expires_at`, no code, no consent request. The count is taken again afterwards. Registration answers `403` only when the cap still holds.
 
@@ -217,7 +221,7 @@ A static bearer is the other Claude option (no sign-in, request header `Authoriz
 | --- | --- |
 | URL | `https://mcp.example/mcp` |
 | Transport | Streamable HTTP. ChatGPT also accepts SSE. This server answers `application/json` and accepts `Accept: application/json, text/event-stream`. |
-| Authentication | OAuth, same discovery, dynamic registration, and PKCE `S256` as Claude. `offline_access` is advertised so the session survives the 15-minute access token. |
+| Authentication | OAuth, same discovery, dynamic registration, and PKCE `S256` as Claude. `offline_access` is advertised, ChatGPT requests it, and the refresh token is issued when that authorization asked for it. The session then survives the 15-minute access token. |
 | Where | chatgpt.com on the web, Plugins. Not the phone app. |
 
 OpenAI's help article "Connecting custom MCP servers in ChatGPT" (checked 2026-12-07) says developer mode is no longer required, and `search` and `fetch` are no longer required. Full write tools are on Business, Enterprise, and Edu. Pro can connect with read and fetch permissions. Deep research uses read tools only.
@@ -272,7 +276,7 @@ A header that is not a `${VAR}` reference is stored in clear in `~/.grok/config.
 
 ## Tools
 
-The list is closed. Another name returns an `isError` result, `unknown tool`, with no facade call. Every schema has `additionalProperties: false`. Paired descriptions start with when to use the tool, so a model can tell `ask_main` from `launch_mission`, `list_missions` from `list_all_missions`, `create_task` from `add_task`, and `answer_question` from `resolve_approval`. `annotations.readOnlyHint` is true on a read and false on a write. `openWorldHint` is true on every tool.
+The list is closed. Another name returns an `isError` result, `unknown tool`, with no facade call. Every schema has `additionalProperties: false`. Inside the daemon the six tool descriptions name only those six tools. On the standalone host the same tools also name the host tool to use instead, so a model can tell `ask_main` from `launch_mission`, `list_missions` from `list_all_missions`, `create_task` from `add_task`, and `answer_question` from `resolve_approval`. `annotations.readOnlyHint` is true on a read and false on a write. `openWorldHint` is true on every tool.
 
 | Tool | Role |
 | --- | --- |

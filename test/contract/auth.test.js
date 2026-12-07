@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { authenticate } from '../../lib/auth/index.js';
 import { BEARER_SECRET, DEFAULT_IDENTITY_HEADER, MAX_DCR_CLIENTS, STALE_CLIENT_MS } from '../../lib/constants.js';
@@ -320,7 +322,123 @@ test('PKCE S256, redirect binding and single-use codes', async (t) => {
   assert.equal(recovered.json.token_type, 'Bearer');
   assert.equal(recovered.json.expires_in, 900);
   assert.equal(recovered.json.scope, 'mcp offline_access');
+  assert.equal(typeof recovered.json.refresh_token, 'string');
   assert.equal(recovered.response.headers.get('cache-control'), 'no-store');
+});
+
+test('the token scope is the scope the authorization stored on the code', async (t) => {
+  const address = email();
+  const opened = await open(t, { settings: settings({ email_allowlist: address }) });
+
+  const offline = await login(opened, address, 'offline_access mcp');
+  const issued = await exchange(opened, offline);
+  assert.equal(issued.response.status, 200);
+  assert.equal(issued.json.scope, 'mcp offline_access');
+  assert.equal(typeof issued.json.refresh_token, 'string');
+  const stored = opened.ctx.sql.prepare(
+    "SELECT scope FROM oauth_tokens WHERE kind = 'refresh'",
+  ).all();
+  assert.equal(stored.some((row) => row.scope === 'mcp offline_access'), true);
+
+  const only = await login(opened, address, 'mcp');
+  const codeScope = opened.ctx.sql.prepare('SELECT scope FROM oauth_codes').get();
+  assert.equal(codeScope.scope, 'mcp');
+  const narrow = await exchange(opened, only);
+  assert.equal(narrow.response.status, 200);
+  assert.equal(narrow.json.scope, 'mcp');
+  assert.equal(Object.hasOwn(narrow.json, 'refresh_token'), false);
+  assert.equal(Number(opened.ctx.sql.prepare(
+    "SELECT COUNT(*) AS n FROM oauth_tokens WHERE kind = 'refresh' AND scope = 'mcp'",
+  ).get().n), 0);
+  assert.equal((await mcp(opened, `Bearer ${narrow.json.access_token}`)).response.status, 200);
+
+  const omitted = await login(opened, address, null);
+  const omittedTokens = await exchange(opened, omitted);
+  assert.equal(omittedTokens.json.scope, 'mcp');
+  assert.equal(Object.hasOwn(omittedTokens.json, 'refresh_token'), false);
+
+  const spaced = await login(opened, address, ' mcp   offline_access ');
+  const spacedTokens = await exchange(opened, spaced);
+  assert.equal(spacedTokens.json.scope, 'mcp offline_access');
+  assert.equal(typeof spacedTokens.json.refresh_token, 'string');
+
+  const registered = await registerClient(opened, [REDIRECT]);
+  const { challenge } = pair();
+  const unknown = await authorize(opened, registered.json.client_id, challenge, address, { scope: 'mcp admin' });
+  assert.equal(unknown.response.status, 302);
+  assert.equal(new URL(unknown.response.headers.get('location')).searchParams.get('error'), 'invalid_scope');
+  assert.equal(count(opened, 'oauth_requests'), 0);
+  const bare = await authorize(opened, registered.json.client_id, challenge, address, { scope: 'offline_access' });
+  assert.equal(new URL(bare.response.headers.get('location')).searchParams.get('error'), 'invalid_scope');
+  assert.equal(count(opened, 'oauth_codes'), 0);
+
+  const wider = await login(opened, address, 'mcp');
+  const refused = await exchange(opened, wider, { scope: 'mcp offline_access' });
+  assert.equal(refused.response.status, 400);
+  assert.equal(refused.json.error, 'invalid_scope');
+  assert.equal(count(opened, 'oauth_codes'), 0);
+  assert.equal((await exchange(opened, wider)).json.error, 'invalid_grant');
+
+  const both = await login(opened, address, 'mcp offline_access');
+  const subset = await exchange(opened, both, { scope: 'mcp' });
+  assert.equal(subset.response.status, 200);
+  assert.equal(subset.json.scope, 'mcp');
+  assert.equal(Object.hasOwn(subset.json, 'refresh_token'), false);
+
+  const rotating = await login(opened, address);
+  const first = await exchange(opened, rotating);
+  const kept = await token(opened, {
+    grant_type: 'refresh_token',
+    refresh_token: first.json.refresh_token,
+    client_id: rotating.clientId,
+    resource: RESOURCE,
+    scope: 'mcp admin',
+  });
+  assert.equal(kept.json.error, 'invalid_scope');
+  const again = await token(opened, {
+    grant_type: 'refresh_token',
+    refresh_token: first.json.refresh_token,
+    client_id: rotating.clientId,
+    resource: RESOURCE,
+  });
+  assert.equal(again.response.status, 200);
+  assert.equal(again.json.scope, 'mcp offline_access');
+  assert.equal(typeof again.json.refresh_token, 'string');
+  const dropped = await token(opened, {
+    grant_type: 'refresh_token',
+    refresh_token: again.json.refresh_token,
+    client_id: rotating.clientId,
+    resource: RESOURCE,
+    scope: 'mcp',
+  });
+  assert.equal(dropped.response.status, 200);
+  assert.equal(dropped.json.scope, 'mcp');
+  assert.equal(Object.hasOwn(dropped.json, 'refresh_token'), false);
+  assert.equal((await mcp(opened, `Bearer ${dropped.json.access_token}`)).response.status, 200);
+});
+
+test('the scope migration fills rows that predate the column', () => {
+  const db = new DatabaseSync(':memory:');
+  const root = new URL('../../migrations/', import.meta.url);
+  db.exec(readFileSync(new URL('001-oauth.sql', root), 'utf8'));
+  db.prepare(
+    `INSERT INTO oauth_codes
+      (code_hash, client_id, redirect_uri, code_challenge, resource, subject, expires_at)
+     VALUES ('hash', 'client', 'https://client.example/cb', 'challenge', 'https://mcp.example/mcp', 'subject', 1)`,
+  ).run();
+  db.prepare(
+    `INSERT INTO oauth_tokens
+      (token_hash, kind, client_id, resource, subject, family_id, expires_at, revoked_at, created_at)
+     VALUES ('token', 'refresh', 'client', 'https://mcp.example/mcp', 'subject', 'family', 2, NULL, 1)`,
+  ).run();
+  db.exec(readFileSync(new URL('002-oauth-scope.sql', root), 'utf8'));
+  assert.equal(db.prepare('SELECT scope FROM oauth_codes').get().scope, 'mcp offline_access');
+  assert.equal(db.prepare('SELECT scope FROM oauth_tokens').get().scope, 'mcp offline_access');
+  for (const table of ['oauth_requests', 'oauth_codes', 'oauth_tokens']) {
+    const names = db.prepare(`PRAGMA table_info(${table})`).all().map((column) => column.name);
+    assert.equal(names.includes('scope'), true, table);
+  }
+  db.close();
 });
 
 test('the authorization-code flow lists tools and rotates the refresh token', async (t) => {
@@ -629,11 +747,14 @@ function approve(opened, html, address, decision = 'approve') {
  * @param {{ baseUrl: string, ctx: { sql: { prepare: Function } } }} opened
  * @param {string} address
  */
-async function login(opened, address) {
+async function login(opened, address, scope = 'mcp offline_access') {
   const registered = await registerClient(opened, [REDIRECT]);
   assert.equal(registered.response.status, 201);
   const { verifier, challenge } = pair();
-  const page = await authorize(opened, registered.json.client_id, challenge, address);
+  /** @type {Record<string, string>} */
+  const over = {};
+  if (scope != null) over.scope = scope;
+  const page = await authorize(opened, registered.json.client_id, challenge, address, over);
   assert.equal(page.response.status, 200);
   const approved = await approve(opened, page.text, address);
   assert.equal(approved.response.status, 302);

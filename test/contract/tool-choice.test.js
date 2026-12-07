@@ -7,7 +7,9 @@ import { KANBAN_TOOLS } from '../../host/kanban-tools.js';
 import { MISSION_TOOLS } from '../../host/mission-tools.js';
 import { PENDING_TOOLS } from '../../host/pending-tools.js';
 import { PILOT_TOOLS } from '../../host/pilot-tools.js';
+import { publishedHostTools } from '../../host/mission-tools.js';
 import { publishedTool } from '../../lib/mcp/annotations.js';
+import { publishedPluginTools } from '../../lib/mcp/index.js';
 import { TOOLS } from '../../lib/mcp/tools.js';
 
 const ALL = [
@@ -53,7 +55,7 @@ test('every tool tells a model when to use it and whether it writes', () => {
     assert.equal(listed.annotations.destructiveHint, DESTRUCTIVE.has(tool.name), tool.name);
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
   }
-  const text = Object.fromEntries(ALL.map((tool) => [tool.name, tool.description]));
+  const text = Object.fromEntries(publishedHostTools().map((tool) => [tool.name, tool.description]));
   assert.match(text.ask_main, /launch_mission/);
   assert.match(text.ask_main, /send_agent/);
   assert.match(text.launch_mission, /ask_main/);
@@ -77,4 +79,30 @@ test('every tool tells a model when to use it and whether it writes', () => {
   assert.match(text.run_workflow, /run_pipeline/);
   assert.equal(text.stop_mission.includes('stop_scope'), true);
   assert.equal(text.move_task.includes('update_task'), true);
+});
+
+test('a description names only a tool that same mode publishes', () => {
+  const modes = [
+    ['plugin', publishedPluginTools()],
+    ['host', publishedHostTools()],
+  ];
+  const known = new Set(modes.flatMap(([, tools]) => tools.map((tool) => tool.name)));
+  assert.equal(modes[0][1].length, 6);
+  assert.equal(modes[1][1].length, 58);
+  for (const [mode, tools] of modes) {
+    const published = new Set(tools.map((tool) => tool.name));
+    for (const tool of tools) {
+      for (const name of known) {
+        const mentioned = new RegExp(`(^|[^A-Za-z0-9_])${name}([^A-Za-z0-9_]|$)`).test(tool.description);
+        assert.equal(mentioned && !published.has(name), false, `${mode} ${tool.name} mentions ${name}`);
+      }
+    }
+  }
+  const plugin = Object.fromEntries(modes[0][1].map((tool) => [tool.name, tool.description]));
+  assert.equal(plugin.ask_main.includes('launch_mission'), false);
+  assert.equal(plugin.ask_main.includes('send_agent'), false);
+  assert.equal(plugin.get_reply.includes('get_mission_state'), false);
+  assert.equal(plugin.list_missions.includes('list_all_missions'), false);
+  assert.equal(plugin.list_tasks.includes('get_task'), false);
+  assert.equal(plugin.create_task.includes('add_task'), false);
 });

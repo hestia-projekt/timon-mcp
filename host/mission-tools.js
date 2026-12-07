@@ -278,7 +278,7 @@ async function handle(req, res, next, ctx) {
   }
   try {
     if (target.kind === 'list') {
-      res.status(200).json(rpcResult(target.message.id, { tools: publicTools() }));
+      res.status(200).json(rpcResult(target.message.id, { tools: publishedHostTools() }));
       return;
     }
     const validated = validateInput(target.tool.inputSchema, target.arguments);
@@ -363,8 +363,16 @@ function sameSecret(left, right) {
   return timingSafeEqual(a, b);
 }
 
-function publicTools() {
-  return TOOLS.concat(HOST_TOOLS).map((tool) => publishedTool(tool));
+/**
+ * Tools the standalone host publishes. The six plugin tools use
+ * `hostDescription` when they have one, so a pointer to a host tool is said
+ * only on this list.
+ */
+export function publishedHostTools() {
+  return TOOLS.map((tool) => publishedTool({
+    ...tool,
+    description: tool.hostDescription || tool.description,
+  })).concat(HOST_TOOLS.map((tool) => publishedTool(tool)));
 }
 
 /**
