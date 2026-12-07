@@ -20,8 +20,14 @@ export function bindWatchSource(ctx, client) {
   ctx.watchSource = async function watchSource(hint) {
     /** @type {{ tasks: unknown[], missions: unknown[] }} */
     const out = { tasks: [], missions: [] };
-    if (hint.tasks) out.tasks = await ctx.kanban.listAll({ limit: 100 });
-    if (hint.missions) out.missions = await ctx.missions.listAll({ limit: 100 });
+    if (hint.tasks) {
+      out.tasks = await ctx.kanban.listAll({ limit: 100 });
+      await appendMissing(out.tasks, hint.taskIds, (id) => ctx.kanban.read(id));
+    }
+    if (hint.missions) {
+      out.missions = await ctx.missions.listAll({ limit: 100 });
+      await appendMissing(out.missions, hint.missionIds, (id) => ctx.missions.detail(id));
+    }
     return out;
   };
 
@@ -61,4 +67,28 @@ export function bindWatchSource(ctx, client) {
     }
     return rows;
   };
+}
+
+/**
+ * Reads a directly watched id that the capped list left out.
+ * One failure does not drop the rows already collected.
+ * @param {unknown[]} rows
+ * @param {unknown} ids
+ * @param {(id: string) => Promise<unknown>} read
+ */
+async function appendMissing(rows, ids, read) {
+  if (!Array.isArray(ids)) return;
+  const have = new Set(rows.map((row) => row && /** @type {{ id?: unknown }} */ (row).id));
+  for (const id of ids) {
+    if (typeof id !== 'string' || have.has(id)) continue;
+    try {
+      const row = await read(id);
+      if (row && typeof row === 'object') {
+        rows.push(row);
+        have.add(id);
+      }
+    } catch {
+      /* the next pass tries this id again */
+    }
+  }
 }

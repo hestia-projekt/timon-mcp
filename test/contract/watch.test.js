@@ -103,6 +103,35 @@ test('DONE and BLOCKED are spoken once, and the next call carries them once', as
   assert.deepEqual(again.body.result.structuredContent.events, []);
 });
 
+test('a direct watch is read when the board list is past the cap', async (t) => {
+  const stack = await openStack(t);
+  for (let i = 0; i < 100; i += 1) {
+    await daemonSend(stack, 'POST', '/api/tasks', {
+      title: `Filler ${i}`,
+      description: 'filler',
+      agent_name: 'alpha.coder',
+      type: 'chore',
+      project: 'alpha',
+    });
+  }
+  const created = await call(stack, 'add_task', {
+    project: 'alpha',
+    title: 'Past the cap',
+    agent: 'alpha.coder',
+    type: 'chore',
+  });
+  assert.equal(created.body.result.isError, false);
+  const taskId = created.body.result.structuredContent.id;
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, { status: 'DONE' });
+  await stack.host.pollWatch();
+  const updates = await call(stack, 'get_updates', {});
+  const events = updates.body.result.structuredContent.events;
+  assert.equal(events.length, 1);
+  assert.equal(events[0].spoken, 'la tâche Past the cap est terminée');
+  assert.equal(events[0].data.status, 'DONE');
+  assert.equal(events[0].data.id, taskId);
+});
+
 test('one subscriber does not receive another subscriber events', async (t) => {
   const stack = await openStack(t);
   const created = await call(stack, 'add_task', {
