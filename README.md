@@ -63,7 +63,7 @@ The plugin is both the protected resource and the authorization server (MCP auth
 | Method | Path | Role |
 | --- | --- | --- |
 | `GET` | `/oauth/protected-resource` | Protected-resource metadata (RFC 9728). `resource` is the public address of the MCP endpoint. `authorization_servers` contains the issuer. |
-| `GET` | `/oauth/authorization-server` | Authorization-server metadata (RFC 8414). PKCE `S256` only, grants `authorization_code` and `refresh_token`, client authentication `none`, `registration_endpoint` advertised. |
+| `GET` | `/oauth/authorization-server` | Authorization-server metadata (RFC 8414). PKCE `S256` only, grants `authorization_code` and `refresh_token`, client authentication `none`, `registration_endpoint` advertised. `scopes_supported` is `mcp` and `offline_access`. |
 | `POST` | `/oauth/register` | Dynamic client registration (RFC 7591). Public clients only. No `client_secret`. |
 | `GET` | `/oauth/authorize` | Consent page, self-contained HTML, server-side CSRF token. |
 | `POST` | `/oauth/authorize` | Decision. An approval issues a single-use code, at most 60 seconds. |
@@ -84,7 +84,11 @@ WWW-Authenticate: Bearer resource_metadata="https://mcp.example/.well-known/oaut
 
 A token that is present but unusable, unknown, expired, or for another audience adds `, error="invalid_token"`. The JSON body stays `{ "error": "unauthorized", "message": "…" }`. The token is not in it. A token in the query string is ignored. The `Bearer` scheme is case-insensitive. Past 512 characters, the presented value is refused.
 
-The access token is opaque and lasts 15 minutes. The refresh token lasts 30 days, rotates on every use, and can be revoked. Presenting a refresh token that has already rotated revokes its whole family, including the token that replaced it and the access tokens of that family that are still in flight. Until that reuse, the previous access token stays valid until it expires. The authorization code is removed on first presentation, even when the PKCE verifier is wrong.
+The access token is opaque and lasts 15 minutes. The refresh token lasts 30 days, rotates on every use, and can be revoked. Registration advertises the scopes a client may request: `mcp offline_access`. The authorization request stores the scope it sent, on the consent row and then on the authorization code. An omitted scope grants `mcp` only. A token other than `mcp` or `offline_access`, or a list that does not include `mcp`, is `invalid_scope`. The token response `scope` is exactly the granted set, written `mcp` or `mcp offline_access`. A refresh token is present only when that set includes `offline_access`.
+
+Claude and ChatGPT both send `offline_access` against this server, so the refresh token does not disappear for them. Claude requests it when authorization-server metadata lists it in `scopes_supported` (Claude Help Center, custom connectors, checked 2026-12-07). Claude Code requests it even when the server does not advertise it. ChatGPT requests the OIDC scopes that metadata advertises, and a connector whose discovery document omits `offline_access` does not ask for it. This server lists it, on the authorization server and on the protected resource. A client that sends only `mcp` receives `mcp` and no refresh token.
+
+On the token request, an omitted `scope` keeps the scope stored on the code. A `scope` that adds a value the code does not hold is `invalid_scope`. The authorization code is removed on first presentation, including that refusal and a wrong PKCE verifier. Presenting a refresh token that has already rotated revokes its whole family, including the token that replaced it and the access tokens of that family that are still in flight. Until that reuse, the previous access token stays valid until it expires. A refresh request that asks for a scope the grant does not hold is `invalid_scope` and does not rotate the token.
 
 `redirect_uri` must be `https`, or `http` limited to `localhost` and `127.0.0.1` (local CLIs). `http://localhost.evil.com` is refused. The URI is bound to the registered client, by exact comparison of the registered string. Dynamic clients are capped at 128. When that cap is reached, the same transaction removes clients created more than 24 hours ago that hold no live row: no unrevoked token still before `expires_at`, no code, no consent request. The count is taken again afterwards. Registration answers `403` only when the cap still holds.
 
@@ -175,27 +179,104 @@ The daemon compares `Origin` with `Host`. `proxy_set_header Host $host;` forward
 
 OAuth clients start from the `401` and from `resource_metadata`, register a public client, then run the authorization-code flow with PKCE S256. The operator fills in the three URLs and the allowlist, and places the authentication proxy in front of `/oauth/authorize`. No token value belongs in the repository.
 
-CLIs on the host use the static token. Same shape, fictitious URL:
+The server speaks protocol revisions `2025-06-18` and `2025-03-26`. A client that offers a later revision, including `2025-11-25`, receives `2025-06-18` in the `initialize` result. `2025-11-25` is not claimed: this server does not return tool-input failures as tool execution errors, and it does not validate tool schemas as JSON Schema 2020-12.
+
+Each tool carries `annotations`. A read sets `readOnlyHint: true`. ChatGPT treats a tool without that hint as a write and asks before it runs. `openWorldHint` is true on every tool. `search` and `fetch` are not tools of this server. OpenAI's help article on custom MCP servers (checked 2026-12-07) says they are no longer required.
+
+### One public URL for the full tool list
+
+Clients use one public URL, the `resource` setting. Fictitious host: `https://mcp.example/mcp`. The plugin does not hard-code a host. The daemon plugin and the standalone host both answer OAuth from that setting.
+
+The reverse proxy must send `/mcp`, `/.well-known/oauth-*`, and `/oauth/*` to the standalone host. Until it does, `/mcp` is the daemon plugin and lists six tools. `/pilote/mcp` already reaches the standalone host, which lists all 58 tools, but its `401` points at the same `resource_metadata` document, whose `resource` is `/mcp`. Claude requires that field to equal the URL the user enters. An OAuth client pointed at `/pilote/mcp` therefore does not stay on the full list.
+
+The sheet URL for every client below is that public URL. Claude, ChatGPT, and Grok connect to it only: the standalone host, the full list, and OAuth. The plugin loaded in the daemon is not a client target. This repository does not edit the proxy.
+
+Consent must use the same store as the process that serves `/mcp`. Tokens already issued by the daemon are not in the host database: each OAuth client registers and consents again. The standalone host already serves OAuth on the loopback, because it calls `apply()`. With `public_url`, `issuer`, and `resource` set, its protected-resource and authorization-server documents answer 200. The public well-known URLs answer from whichever process the proxy sends those paths to.
+
+### claude.ai
+
+| | |
+| --- | --- |
+| URL | `https://mcp.example/mcp` |
+| Transport | Streamable HTTP, one JSON-RPC message per POST, response `application/json` |
+| Authentication | OAuth 2.1. Discovery from the `401` `resource_metadata`, dynamic client registration, PKCE `S256` only. Choose automatic registration, not a client-id metadata document: this server does not advertise `client_id_metadata_document_supported`. |
+| Redirect | `https://claude.ai/api/mcp/auth_callback` |
+
+Claude's connector page (checked 2026-12-07) requires the protected-resource `resource` to equal the URL you paste, a `401` whose `WWW-Authenticate` carries `resource_metadata`, and `code_challenge_method=S256`. Those three already hold for `/mcp` once the proxy sends that path to the standalone host. The consent page is behind the authentication proxy: the account needs the right `timon`, then the person approves the form.
+
+Steps, in claude.ai. This repository cannot click them:
+
+1. Open Settings, then Connectors (on a Team or Enterprise plan: Organization settings, Connectors).
+2. Add a custom connector. If Claude asks for a type, choose Web.
+3. Paste `https://mcp.example/mcp`. Do this after the proxy sends `/mcp` and the OAuth routes to the standalone host. Before that, the same URL lists six tools.
+4. Sign-in method: OAuth. OAuth client: automatic registration (dynamic client registration). Leave the client secret empty.
+5. Claude opens the authentication proxy, then the consent page. Approve. The address must be on `email_allowlist`.
+6. Back in the connector, confirm the tool list. A read has `readOnlyHint: true`. A write does not.
+
+A static bearer is the other Claude option (no sign-in, request header `Authorization`). Use it only for a client that cannot complete OAuth. The value is the vault secret, not a string to put in this file.
+
+### ChatGPT
+
+| | |
+| --- | --- |
+| URL | `https://mcp.example/mcp` |
+| Transport | Streamable HTTP. ChatGPT also accepts SSE. This server answers `application/json` and accepts `Accept: application/json, text/event-stream`. |
+| Authentication | OAuth, same discovery, dynamic registration, and PKCE `S256` as Claude. `offline_access` is advertised, ChatGPT requests it, and the refresh token is issued when that authorization asked for it. The session then survives the 15-minute access token. |
+| Where | chatgpt.com on the web, Plugins. Not the phone app. |
+
+OpenAI's help article "Connecting custom MCP servers in ChatGPT" (checked 2026-12-07) says developer mode is no longer required, and `search` and `fetch` are no longer required. Full write tools are on Business, Enterprise, and Edu. Pro can connect with read and fetch permissions. Deep research uses read tools only.
+
+Steps. This repository cannot click them:
+
+1. Open Plugins. Select the plus button, then Add custom MCP server.
+2. Name it. Under Connection, paste `https://mcp.example/mcp` after the proxy sends that path to the standalone host.
+3. Authentication: OAuth. Acknowledge the risk warning. Create as a plugin.
+4. Complete the authentication proxy login and the consent page when ChatGPT asks.
+5. Install the plugin. In a new chat, type `@` and select it.
+6. A tool without `readOnlyHint` asks for confirmation before it runs.
+
+### Grok
+
+The xAI remote-MCP tool (docs.grok.com, checked 2026-12-07) takes `server_url`, `server_label`, and an optional `authorization` token that the API places in the `Authorization` header. Streaming HTTP and SSE are the transports. The API does not run the OAuth dance: the caller passes a token. Grok on the web and the Grok CLI do run OAuth (dynamic registration and PKCE) or a static header. Paste the public URL after the proxy sends that path to the standalone host. Before that, the same path lists the six plugin tools, which is not the Grok target.
+
+| | |
+| --- | --- |
+| URL | `https://mcp.example/mcp` |
+| API authentication | `authorization` set to the static bearer. This server accepts `Authorization: Bearer <token>` and ignores a token in the query string. |
+| CLI authentication | OAuth. A static header is the fallback, and OAuth is the one to use. |
+
+API shape, on `POST https://api.x.ai/v1/responses`. `server_url` below is the fictitious host: paste the sheet URL. The API key is the caller's xAI key, not a value of this repository. No key was present in this environment, so this call was not made:
 
 ```json
 {
-  "mcpServers": {
-    "timon": {
-      "type": "http",
-      "url": "https://mcp.example/mcp",
-      "headers": {
-        "Authorization": "Bearer <TIMON_MCP_BEARER_TOKEN>"
-      }
-    }
-  }
+  "model": "grok-4.7",
+  "input": [{ "role": "user", "content": "List the Timon projects." }],
+  "tools": [{
+    "type": "mcp",
+    "server_url": "https://mcp.example/mcp",
+    "server_label": "timon",
+    "server_description": "Mandate the Timon pilot and operate the dev activity. Does not change agents, MCP servers, skills, or secrets.",
+    "authorization": "<TIMON_MCP_BEARER_TOKEN>"
+  }]
 }
 ```
 
-`<TIMON_MCP_BEARER_TOKEN>` names the vault secret. It is not a value to paste.
+If the API writes that value into the header without a scheme, the server answers 401. Send the header yourself when the client allows `headers` / `extra_headers`: `Authorization: Bearer <TIMON_MCP_BEARER_TOKEN>`.
+
+Grok CLI. The URL below is the fictitious host: paste the public URL. Omit `--header` to use the CLI's OAuth flow. OAuth is the authentication to use.
+
+`grok mcp add --help` takes `--header` and stores that text. Checked against Grok 1.0.70: a double-quoted `${TIMON_MCP_BEARER_TOKEN}` expands in the shell before Grok sees the argument, so the bearer is written into the config and is visible in the process arguments. Single quotes leave the reference. Grok stores it verbatim and expands `${TIMON_MCP_BEARER_TOKEN}` from the environment when it loads the config. It does not read that name from a file. The shell history keeps the reference, not the bearer:
+
+```bash
+grok mcp add --transport http timon https://mcp.example/mcp \
+  --header 'Authorization: Bearer ${TIMON_MCP_BEARER_TOKEN}'
+```
+
+A header that is not a `${VAR}` reference is stored in clear in `~/.grok/config.toml` (`--scope user`) or `./.grok/config.toml` (`--scope project`). To keep the bearer out of that file, set `bearer_token_env_var` on the server entry to the name of an environment variable. The settings reference (checked 2026-12-07) documents that key: Grok injects `Authorization: Bearer` from the variable. That key is not a flag of `grok mcp add` (Grok 1.0.70). The installed CLI stores it on the server entry. The `${VAR}` form in the header above is the other documented path, expanded when Grok loads the config. The same `Authorization` header is the shape a local CLI (Claude Code, Codex, Cursor) puts in its MCP config. A fictitious host in that file stays `https://mcp.example/mcp`.
 
 ## Tools
 
-The list is closed. Another name returns an `isError` result, `unknown tool`, with no facade call. Every schema has `additionalProperties: false`.
+The list is closed. Another name returns an `isError` result, `unknown tool`, with no facade call. Every schema has `additionalProperties: false`. Inside the daemon the six tool descriptions name only those six tools. On the standalone host the same tools also name the host tool to use instead, so a model can tell `ask_main` from `launch_mission`, `list_missions` from `list_all_missions`, `create_task` from `add_task`, and `answer_question` from `resolve_approval`. `annotations.readOnlyHint` is true on a read and false on a write. `openWorldHint` is true on every tool.
 
 | Tool | Role |
 | --- | --- |
