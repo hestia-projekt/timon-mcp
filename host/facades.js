@@ -76,13 +76,16 @@ const OVERRIDE_EXACT = new Set([
 
 /**
  * One sliding window for every call that launches or relaunches an agent,
- * and for the two stops (`DELETE /api/missions/:id`, `POST /api/stop`).
+ * and for the stops (`DELETE /api/missions/:id` from `stop_mission` and
+ * `kill_mission`, and `POST /api/stop`).
  * A direct message of kind `request` takes a slot: release 0.1.8 wakes the
  * recipient (`callsForTurn`). A `msg` does not. Reads, the transcript, and
  * `interrupt` do not take a slot.
  * The daemon token is a super-administrator, so the plugin spawn policy
  * does not apply here. Past the ceiling the facade throws `PluginPolicyError`
- * with rule `spawn`, before any network call.
+ * with rule `spawn`, before any network call. `test_trigger` with execute
+ * true is the exception: it reads `GET /api/triggers` before taking the slot,
+ * and takes none when that trigger cannot be run.
  * @param {NodeJS.ProcessEnv} env
  * @param {() => number} [now]
  */

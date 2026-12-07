@@ -86,10 +86,18 @@ test('pilot reads drop prompts, paths, and secrets', async (t) => {
   }]);
 
   const triggers = await call(stack, 'list_triggers', { source: 'schedule' });
-  assert.equal(triggers.body.result.structuredContent.triggers[0].enabled, false);
-  assert.deepEqual(triggers.body.result.structuredContent.triggers[0].actions, [{ type: 'todo' }]);
+  const listed = triggers.body.result.structuredContent.triggers;
+  const nightly = listed.find((row) => row.id === '11111111-1111-4111-8111-111111111111');
+  const clean = listed.find((row) => row.id === '33333333-3333-4333-8333-333333333333');
+  assert.equal(nightly.enabled, false);
+  assert.deepEqual(nightly.actions, [{ type: 'todo' }]);
+  assert.equal(nightly.other_actions, true);
+  assert.deepEqual(clean.actions, [{ type: 'notify' }]);
+  assert.equal(clean.other_actions, false);
+  assert.equal(listed.some((row) => row.source === 'webhook'), false);
   assert.equal(triggers.text.includes('trigger-secret'), false);
   assert.equal(triggers.text.includes('outbound'), false);
+  assert.equal(triggers.text.includes('script'), false);
 });
 
 test('pilot writes stay on the allowlist and do not echo secrets', async (t) => {
@@ -181,6 +189,7 @@ test('pilot writes stay on the allowlist and do not echo secrets', async (t) => 
 
   const updated = await call(stack, 'update_routine', { routine_id: routineId, enabled: false });
   assert.equal(updated.body.result.structuredContent.routine.enabled, false);
+  assert.equal(Object.hasOwn(updated.body.result.structuredContent, 'needs_activation'), false);
   assert.equal(updated.text.includes('SECRET ROUTINE PROMPT'), false);
 });
 
@@ -239,6 +248,13 @@ test('method, query, and body outside the pilot allowlist are refused before fet
     ['POST', '/api/routines', { name: 'N', agent_name: '_main', prompt: 'p', cron_expr: '0 1 * * *', enabled: true }],
     ['PUT', '/api/routines/routine-1', {}],
     ['PUT', '/api/routines/routine-1', { input: {} }],
+    ['PUT', '/api/routines/routine-1', { enabled: true }],
+    ['PUT', '/api/routines/routine-1', { prompt: 'wake', enabled: true }],
+    ['PUT', '/api/routines/routine-1', { prompt: 'wake' }],
+    ['PUT', '/api/routines/routine-1', { agent_name: '_main' }],
+    ['PUT', '/api/routines/routine-1', { cron_expr: '0 1 * * *' }],
+    ['PUT', '/api/routines/routine-1', { task_type: 'chore' }],
+    ['PUT', '/api/routines/routine-1', { project: 'alpha' }],
     ['POST', '/api/triggers', { source: 'webhook', name: 'H', enabled: false, config: { auth: 'none' }, actions: [{ type: 'notify', title: 'x' }] }],
     ['POST', '/api/triggers', { source: 'schedule', name: 'N', enabled: true, config: { cron: '0 1 * * *' }, actions: [{ type: 'todo', text: 'x' }] }],
     ['POST', '/api/triggers', { source: 'schedule', name: 'N', enabled: false, secret: 'abcdefghijklmnop', config: { cron: '0 1 * * *' }, actions: [{ type: 'todo', text: 'x' }] }],
@@ -286,7 +302,7 @@ test('method, query, and body outside the pilot allowlist are refused before fet
   assert.equal(deleted.status, 404);
 });
 
-test('fork, summarize, promote, an executed trigger test, and enabling a routine take a slot', async (t) => {
+test('kill shares the stop quota with fork; a search and a parked idea do not', async (t) => {
   const stack = await openStack(t, {
     foreignId: MISSION,
     foreignTaskId: TASK,
@@ -298,11 +314,14 @@ test('fork, summarize, promote, an executed trigger test, and enabling a routine
   assert.equal(killed.body.result.isError, false);
   const forked = await call(stack, 'fork_mission', { mission_id: MISSION, agent: '_main' });
   assert.equal(forked.body.result.isError, false);
+  const before = stack.daemon.requests.length;
   const summarized = await call(stack, 'summarize_mission', { mission_id: MISSION });
-  assert.equal(summarized.body.result.isError, false);
+  assert.equal(summarized.body.result.isError, true);
+  assert.equal(summarized.body.result.content[0].text, APPROVAL_MESSAGE);
   const blocked = await call(stack, 'promote_project_todo', { todo_id: '12', agent: '_main' });
   assert.equal(blocked.body.result.isError, true);
   assert.equal(blocked.body.result.content[0].text, APPROVAL_MESSAGE);
+  assert.equal(stack.daemon.requests.length, before);
   const parked = await call(stack, 'add_project_todo', { text: 'still free' });
   assert.equal(parked.body.result.isError, false);
 });
@@ -311,6 +330,7 @@ test('a dry trigger test and a routine stored switched off do not take a slot', 
   const stack = await openStack(t, { env: { TIMON_MCP_SPAWN_MAX: '1' } });
   const dry = await call(stack, 'test_trigger', { trigger_id: '11111111-1111-4111-8111-111111111111' });
   assert.equal(dry.body.result.structuredContent.executed, false);
+  const dryPosts = testPosts(stack);
   const created = await call(stack, 'create_trigger', {
     source: 'event',
     name: 'On done',
@@ -325,14 +345,71 @@ test('a dry trigger test and a routine stored switched off do not take a slot', 
     cron_expr: '0 5 * * *',
   });
   assert.equal(routine.body.result.isError, false);
-  const off = await call(stack, 'update_routine', { routine_id: routine.body.result.structuredContent.routine.id, name: 'Later still' });
+  const routineId = routine.body.result.structuredContent.routine.id;
+  const off = await call(stack, 'update_routine', { routine_id: routineId, name: 'Later still' });
   assert.equal(off.body.result.isError, false);
-  const ran = await call(stack, 'test_trigger', { trigger_id: '11111111-1111-4111-8111-111111111111', execute: true });
+  assert.deepEqual(JSON.parse(stack.daemon.requests.at(-1).bodyText), { name: 'Later still' });
+  assert.equal(Object.hasOwn(off.body.result.structuredContent, 'needs_activation'), false);
+
+  const changed = await call(stack, 'update_routine', { routine_id: routineId, prompt: 'wait more' });
+  assert.equal(changed.body.result.isError, false);
+  assert.equal(changed.body.result.structuredContent.needs_activation, true);
+  assert.deepEqual(JSON.parse(stack.daemon.requests.at(-1).bodyText), { prompt: 'wait more', enabled: false });
+
+  const beforeEnable = stack.daemon.requests.length;
+  const enabled = await call(stack, 'update_routine', { routine_id: routineId, enabled: true });
+  assert.equal(enabled.body.result.isError, true);
+  assert.equal(enabled.body.result.content[0].text, 'a person switches a routine on in the Triggers page');
+  const withPrompt = await call(stack, 'update_routine', { routine_id: routineId, prompt: 'wake', enabled: true });
+  assert.equal(withPrompt.body.result.isError, true);
+  assert.equal(withPrompt.body.result.content[0].text, 'a person switches a routine on in the Triggers page');
+  assert.equal(stack.daemon.requests.length, beforeEnable);
+
+  const scripted = await call(stack, 'test_trigger', { trigger_id: '11111111-1111-4111-8111-111111111111', execute: true });
+  assert.equal(scripted.body.result.isError, true);
+  assert.equal(scripted.body.result.content[0].text, 'only a schedule or event trigger whose every action is todo, task, or notify can be run');
+  assert.equal(stack.daemon.requests.at(-1).method, 'GET');
+  assert.equal(stack.daemon.requests.at(-1).path, '/api/triggers');
+  assert.equal(testPosts(stack), dryPosts);
+
+  const hooked = await call(stack, 'test_trigger', { trigger_id: '44444444-4444-4444-8444-444444444444', execute: true });
+  assert.equal(hooked.body.result.isError, true);
+  assert.equal(hooked.body.result.content[0].text, 'only a schedule or event trigger whose every action is todo, task, or notify can be run');
+  assert.equal(stack.daemon.requests.at(-1).method, 'GET');
+  assert.equal(testPosts(stack), dryPosts);
+
+  const missing = await call(stack, 'test_trigger', { trigger_id: '55555555-5555-4555-8555-555555555555', execute: true });
+  assert.equal(missing.body.result.isError, true);
+  assert.equal(missing.body.result.content[0].text, 'trigger not found');
+  assert.equal(stack.daemon.requests.at(-1).method, 'GET');
+  assert.equal(testPosts(stack), dryPosts);
+
+  const ran = await call(stack, 'test_trigger', { trigger_id: '33333333-3333-4333-8333-333333333333', execute: true });
   assert.equal(ran.body.result.structuredContent.executed, true);
-  const again = await call(stack, 'update_routine', { routine_id: routine.body.result.structuredContent.routine.id, enabled: true });
+  assert.equal(stack.daemon.requests.at(-1).method, 'POST');
+  assert.equal(stack.daemon.requests.at(-1).path, '/api/triggers/33333333-3333-4333-8333-333333333333/test');
+  assert.equal(testPosts(stack), dryPosts + 1);
+
+  const still = await call(stack, 'update_routine', { routine_id: routineId, agent_name: '_main' });
+  assert.equal(still.body.result.isError, false);
+  assert.equal(still.body.result.structuredContent.needs_activation, true);
+  assert.equal(JSON.parse(stack.daemon.requests.at(-1).bodyText).enabled, false);
+
+  const beforeAgain = stack.daemon.requests.length;
+  const again = await call(stack, 'test_trigger', { trigger_id: '33333333-3333-4333-8333-333333333333', execute: true });
   assert.equal(again.body.result.isError, true);
   assert.equal(again.body.result.content[0].text, APPROVAL_MESSAGE);
+  assert.equal(stack.daemon.requests.length, beforeAgain + 1);
+  assert.equal(stack.daemon.requests.at(-1).method, 'GET');
+  assert.equal(testPosts(stack), dryPosts + 1);
 });
+
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ */
+function testPosts(stack) {
+  return stack.daemon.requests.filter((row) => row.method === 'POST' && row.path.endsWith('/test')).length;
+}
 
 /**
  * @param {Awaited<ReturnType<typeof openStack>>} stack

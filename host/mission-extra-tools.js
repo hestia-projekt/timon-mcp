@@ -38,7 +38,7 @@ export const MISSION_EXTRA_TOOLS = [
     name: 'kill_mission',
     annotations: DESTROY,
     ...schema(
-      'Stops one mission and finalizes it when the row is still running. Same daemon route as stop_mission. Does not count against the host spawn window. The id is any mission, not only one this host started.',
+      'Stops one mission and finalizes it when the row is still running. Same daemon route as stop_mission, and it counts against the host spawn window the same way. The id is any mission, not only one this host started.',
       { mission_id: missionId },
       ['mission_id'],
     ),

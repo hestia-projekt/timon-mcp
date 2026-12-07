@@ -203,6 +203,20 @@ export function servePilot(method, url, bodyText, res, store) {
         secret: 'trigger-secret',
         outbound_secret: 'outbound',
         actions: [{ type: 'todo', text: 'ping' }, { type: 'script', command: 'rm' }],
+      }, {
+        id: '33333333-3333-4333-8333-333333333333',
+        name: 'Clean',
+        source: 'schedule',
+        enabled: 0,
+        actions: [{ type: 'notify', title: 'ok' }],
+      }, {
+        id: '44444444-4444-4444-8444-444444444444',
+        name: 'Hook',
+        source: 'webhook',
+        enabled: 0,
+        slug: 'hook',
+        secret: 'trigger-secret',
+        actions: [{ type: 'notify', title: 'x' }],
       }],
     });
     return true;

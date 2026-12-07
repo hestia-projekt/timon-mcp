@@ -1,7 +1,7 @@
 /**
  * Create and update a routine. The list and the read stay in
  * `host/automation-tools.js`. A created routine is stored switched off.
- * There is no enable tool: `enabled` is a field of the update.
+ * `enabled` true is refused. A person switches a routine on in the Triggers page.
  */
 import { MESSAGE_MAX_CHARS } from '../lib/constants.js';
 import { AGENT_NAME_MAX, AUTOMATION_ID, NAMED_AGENT, PROJECT_NAME, TASK_TYPE_NAMES } from './names.js';
@@ -59,7 +59,7 @@ export const ROUTINE_WRITE_TOOLS = [
     name: 'update_routine',
     annotations: IDEMPOTENT_WRITE,
     ...schema(
-      'Updates one routine. At least one of name, agent_name, prompt, cron_expr, task_type, project, or enabled. enabled true counts against the host spawn window. Switching it off does not. The prompt is not returned.',
+      'Updates one routine. At least one of name, agent_name, prompt, cron_expr, task_type, project, or enabled. enabled true is refused: a person switches a routine on in the Triggers page. enabled false switches it off. Changing agent_name, prompt, cron_expr, task_type, or project stores the routine switched off and returns needs_activation. A rename, or enabled false alone, leaves the switch as sent. Does not count against the host spawn window. The prompt is not returned.',
       {
         routine_id: routineId,
         name: label,

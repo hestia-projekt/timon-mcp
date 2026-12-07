@@ -276,7 +276,17 @@ function assertRoutineCreate(body, fail) {
 }
 
 /**
- * At least one field. `enabled` may be true: that is the call that takes a slot.
+ * Fields that change what an enabled routine does on each tick. A rename is
+ * not one of them. The daemon token is a super-administrator, so this guard
+ * applies the agent rule the daemon would: `enabled` true is refused, and a
+ * behaviour change must arrive with `enabled` false.
+ */
+export const ROUTINE_BEHAVIOUR_KEYS = Object.freeze([
+  'agent_name', 'prompt', 'cron_expr', 'task_type', 'project',
+]);
+
+/**
+ * At least one field. `enabled` true is refused before fetch.
  * @param {unknown} body
  * @param {() => void} fail
  */
@@ -289,7 +299,8 @@ function assertRoutineUpdate(body, fail) {
   if (has(record, 'cron_expr') && !isCron(record.cron_expr)) fail();
   if (has(record, 'task_type') && !TASK_TYPE.test(record.task_type)) fail();
   if (has(record, 'project') && !PROJECT_NAME.test(record.project)) fail();
-  if (has(record, 'enabled') && typeof record.enabled !== 'boolean') fail();
+  if (has(record, 'enabled') && record.enabled !== false) fail();
+  if (ROUTINE_BEHAVIOUR_KEYS.some((key) => has(record, key)) && record.enabled !== false) fail();
 }
 
 /**

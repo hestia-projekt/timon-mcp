@@ -32,7 +32,7 @@ export const TRIGGER_TOOLS = [
     name: 'list_triggers',
     annotations: READ,
     ...schema(
-      'Lists schedule and event triggers. Optional source is schedule or event. Webhook triggers are not listed. Secrets are not returned. Does not count against the host spawn window.',
+      'Lists schedule and event triggers. Optional source is schedule or event. Each row has other_actions: true when an action is not todo, task, or notify. That action is not returned. Webhook triggers are not listed. Secrets are not returned. A row with other_actions true cannot be run. Does not count against the host spawn window.',
       { source: { type: 'string', pattern: TRIGGER_SOURCE.source } },
     ),
     /**
@@ -76,7 +76,7 @@ export const TRIGGER_TOOLS = [
     name: 'test_trigger',
     annotations: WRITE,
     ...schema(
-      'Dry-runs a trigger. execute true runs it and counts against the host spawn window. A dry run does not. Optional payload is a JSON object of at most 64 KiB. Optional headers are at most 20 short strings. The ids proposals and hooks are not trigger ids.',
+      'Dry-runs a trigger. execute true runs it even when the trigger is switched off. The host reads the trigger list first and refuses unless the source is schedule or event and every action is todo, task, or notify. A missing id is missing. That run counts as one call against the host spawn window, however many task actions it has. A dry run does not read the list and does not count against the window. Optional payload is a JSON object of at most 64 KiB. Optional headers are at most 20 short strings. The ids proposals and hooks are not trigger ids.',
       {
         trigger_id: triggerId,
         payload: { type: 'object', description: 'JSON object. No array.' },

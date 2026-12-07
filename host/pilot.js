@@ -1,14 +1,16 @@
 /**
  * Pilot calls that are not missions, tasks, roster, or automation.
  * Reads do not take a spawn slot. A call that creates work does.
- * Killing a mission, deleting a task, parking an idea, writing a memory
- * rule, posting a notification, and creating a trigger or a routine do not:
- * those two are stored switched off.
+ * Killing a mission takes a slot, the same as stopping one.
+ * Deleting a task, parking an idea, writing a memory rule, posting a
+ * notification, and creating a trigger or a routine do not: those two are
+ * stored switched off. Updating a routine never takes a slot and cannot
+ * switch one on.
  */
 import { MESSAGE_MAX_CHARS } from '../lib/constants.js';
 import { DaemonBodyError, DaemonCallError, DaemonRouteError, PluginMissionError, PluginTaskError } from './errors.js';
 import { AUTOMATION_ID, EVENT_ID, MISSION_ID, PROJECT_NAME, isGitRef, isMissionId, isNamedAgent, shownAgent } from './names.js';
-import { ROLE_ID } from './pilot-guard.js';
+import { ROLE_ID, ROUTINE_BEHAVIOUR_KEYS } from './pilot-guard.js';
 
 const TEXT_MAX = MESSAGE_MAX_CHARS;
 const SPAN_PAYLOAD_MAX = 2000;
@@ -32,6 +34,7 @@ export function createPilotFacade(deps) {
      */
     async kill(missionId) {
       const id = requireMission(missionId);
+      take(quota);
       const result = await call(() => client.request('DELETE', `/api/missions/${id}`), PluginMissionError);
       if (result.status !== 200) throw httpError(PluginMissionError, result.status, result.json, 'mission');
       const outcome = result.json && typeof result.json === 'object' ? result.json.outcome : null;
@@ -285,7 +288,16 @@ export function createPilotFacade(deps) {
         if (args.headers !== undefined) body.headers = args.headers;
         if (args.execute === true) body.execute = true;
       }
-      if (args.execute === true) take(quota);
+      // The slot is taken only after the list proves the trigger is one this
+      // host is willing to run. A dry run does not read the list.
+      if (args.execute === true) {
+        const row = await loadTriggerRow(client, id);
+        if (!row) throw new PluginMissionError('missing', 'trigger not found');
+        if (!triggerRunnable(row)) {
+          throw new PluginMissionError('invalid', 'only a schedule or event trigger whose every action is todo, task, or notify can be run');
+        }
+        take(quota);
+      }
       const result = await call(() => client.request('POST', `/api/triggers/${id}/test`, body), PluginMissionError);
       if (result.status !== 200) throw httpError(PluginMissionError, result.status, result.json, 'trigger');
       return projectTriggerTest(result.json);
@@ -316,20 +328,24 @@ export function createPilotFacade(deps) {
      */
     async updateRoutine(args) {
       const id = requireAutomation(args.routine_id);
+      if (args.enabled === true) {
+        throw new PluginMissionError('invalid', 'a person switches a routine on in the Triggers page');
+      }
+      if (args.enabled !== undefined && args.enabled !== false) {
+        throw new PluginMissionError('invalid', 'enabled is invalid');
+      }
       const body = {};
       for (const key of ['name', 'agent_name', 'prompt', 'cron_expr', 'task_type', 'project', 'enabled']) {
         if (args[key] !== undefined) body[key] = args[key];
       }
+      const behaviour = ROUTINE_BEHAVIOUR_KEYS.some((key) => args[key] !== undefined);
+      if (behaviour) body.enabled = false;
       if (Object.keys(body).length === 0) throw new PluginMissionError('invalid', 'routine update is empty');
-      if (args.enabled !== undefined && typeof args.enabled !== 'boolean') {
-        throw new PluginMissionError('invalid', 'enabled is invalid');
-      }
-      if (body.enabled === true) take(quota);
       const result = await call(() => client.request('PUT', `/api/routines/${id}`, body), PluginMissionError);
       if (result.status !== 200) throw httpError(PluginMissionError, result.status, result.json, 'routine');
       const routine = projectRoutine(result.json && (result.json.routine || result.json));
       if (!routine) throw new PluginMissionError('failed', 'daemon response was refused');
-      return { routine };
+      return behaviour ? { routine, needs_activation: true } : { routine };
     },
 
     async listWorkspaces() {
@@ -339,6 +355,36 @@ export function createPilotFacade(deps) {
       return { workspaces: rows.map(projectWorkspace).filter(Boolean) };
     },
   };
+}
+
+const RUNNABLE_ACTION = new Set(['todo', 'task', 'notify']);
+
+/**
+ * The list, not the projection: a webhook source and a script action are
+ * still on the row, and `list_triggers` hides both.
+ * @param {{ request: Function }} client
+ * @param {string} id
+ */
+async function loadTriggerRow(client, id) {
+  const result = await call(() => client.request('GET', '/api/triggers'), PluginMissionError);
+  if (result.status !== 200) throw httpError(PluginMissionError, result.status, result.json, 'trigger');
+  const rows = result.json && Array.isArray(result.json.triggers) ? result.json.triggers : [];
+  for (const row of rows) {
+    if (row && typeof row === 'object' && /** @type {{ id?: unknown }} */ (row).id === id) return row;
+  }
+  return null;
+}
+
+/**
+ * @param {unknown} row
+ */
+function triggerRunnable(row) {
+  if (!row || typeof row !== 'object') return false;
+  const source = /** @type {{ source?: unknown, actions?: unknown }} */ (row).source;
+  if (source !== 'schedule' && source !== 'event') return false;
+  const actions = /** @type {{ actions?: unknown }} */ (row).actions;
+  if (!Array.isArray(actions)) return false;
+  return actions.every((action) => action && typeof action === 'object' && RUNNABLE_ACTION.has(action.type));
 }
 
 /**
@@ -838,13 +884,22 @@ function projectTrigger(value) {
   if (!AUTOMATION_ID.test(id) || id.includes('..')) return null;
   const source = row.source === 'schedule' || row.source === 'event' ? row.source : null;
   if (!source) return null;
+  const actions = Array.isArray(row.actions) ? row.actions : null;
   return {
     id,
     name: cut(row.name, 120),
     source,
     enabled: flag(row.enabled),
-    actions: projectActionTypes(row.actions),
+    actions: projectActionTypes(actions),
+    other_actions: actions === null || actions.some((action) => !runnableAction(action)),
   };
+}
+
+/**
+ * @param {unknown} action
+ */
+function runnableAction(action) {
+  return Boolean(action) && typeof action === 'object' && RUNNABLE_ACTION.has(/** @type {{ type?: unknown }} */ (action).type);
 }
 
 /**
@@ -853,7 +908,7 @@ function projectTrigger(value) {
 function projectActionTypes(value) {
   if (!Array.isArray(value)) return [];
   return value
-    .filter((action) => action && typeof action === 'object' && (action.type === 'todo' || action.type === 'task' || action.type === 'notify'))
+    .filter(runnableAction)
     .slice(0, 5)
     .map((action) => ({ type: action.type }));
 }

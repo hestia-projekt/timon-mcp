@@ -349,6 +349,9 @@ export const DAEMON_ROUTES = Object.freeze([
     guard: 'routine-create',
   }),
   Object.freeze({
+    // `enabled: true` is refused. A change to what the routine does must
+    // arrive with `enabled: false`: the daemon token would otherwise leave
+    // an already enabled routine running the new body.
     name: 'routines.update',
     method: 'PUT',
     path: '/api/routines/:auto',
