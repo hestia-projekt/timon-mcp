@@ -136,7 +136,7 @@ Ce journal est la trace exigée par #10 et #17. L'événement daemon reste l'aut
 
 ## Permissions de manifeste
 
-Le lot 1 de #33 déclare `missions:transcript` et `events:subscribe` : `apply()` s'abonne à `event` et à `turn_complete` pour le texte du dernier tour. L'hôte autonome n'appelle pas ces façades. Sur la piste B le daemon ne consulte pas le manifeste du plugin : le jeton daemon passe, et la liste fermée est la borne. Déclarer `questions:answer`, `pipelines:run` ou `agents:read` sans un appel de `lib/` donnerait ces droits au plugin le jour où il est chargé, sans que le code s'en serve.
+Le lot 1 de #33 déclare `missions:transcript` et `events:subscribe` : `apply()` s'abonne à `event` et à `turn_complete` pour le texte du dernier tour, et retire ce texte sur `mission_complete`. L'hôte autonome n'appelle pas ces façades. Sur la piste B le daemon ne consulte pas le manifeste du plugin : le jeton daemon passe, et la liste fermée est la borne. Déclarer `questions:answer`, `pipelines:run` ou `agents:read` sans un appel de `lib/` donnerait ces droits au plugin le jour où il est chargé, sans que le code s'en serve.
 
 L'invariant de `AGENTS.md` (« aucun droit `agents:*` ») n'a pas à être amendé ici. L'amendement annoncé par #14 (`agents:read` seul) attend un appel réel à `ctx.agents`.
 
@@ -148,7 +148,7 @@ Les noms cités par les sous-issues restent la carte de ce qu'il faudra déclare
 | #13 | `kanban:read`, `kanban:write` | — | `kanban:read:project` (lecture d'un job sur des projets accordés dans `pluginPolicy.kanban.projects`). `kanban:delete`. |
 | #14 | — | `projects:read`, `agents:read`, `messages:send` | `agents:manage`, `agents:privileged-config`, `agents:docs:*`, `agents:export`, `messages:read` tant qu'aucun outil ne lit l'inbox. |
 | #15 | — | `pipelines:read`, `pipelines:run`, `workflows:read`, `workflows:run`, `routines:read` | `pipelines:write`, `routines:write`, `workflows` hors lecture et lancement. `pipelines:run` et `workflows:run` sont sensibles : elles ne s'ajoutent qu'avec l'appel. |
-| #16 | `settings`, `secrets:read`, `events:subscribe` | `questions:read`, le jour où le plugin chargé lit les questions | Une permission `approvals:*` : elle n'existe pas dans `PLUGIN_PERMISSIONS` (`dist/plugins/manifest.js`). La déclaration serait refusée. `events:subscribe` sert à `turn_complete` et `event` (#33). Il ne voit pas les cartes Allow / Deny. |
+| #16 | `settings`, `secrets:read`, `events:subscribe` | `questions:read`, le jour où le plugin chargé lit les questions | Une permission `approvals:*` : elle n'existe pas dans `PLUGIN_PERMISSIONS` (`dist/plugins/manifest.js`). La déclaration serait refusée. `events:subscribe` sert à `turn_complete`, `event` et `mission_complete` (#33). Il ne voit pas les cartes Allow / Deny. |
 | #17 | `storage:sql` (le journal) | `questions:read`, `questions:answer` le jour où `ctx.questions` est appelé | `questions:answer` ne donne pas les Allow / Deny. Pas de permission inventée en attendant #80. |
 
 `http:public` reste les sept chemins actuels. Le plafond est dix (`dist/plugins/public-paths.js`, lignes 4-8). On n'y ajoute pas la route d'identité : une route d'identité non publique, sans jeton délégué, ne ferait que 401 pour Hermes.
