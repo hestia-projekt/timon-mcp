@@ -72,14 +72,28 @@ const LEAK_RE = /(?:bearer\s+\S+|[0-9a-f]{32,})/i;
 
 /**
  * Credentials a voice must not read. One list for every command and every title.
- * A hit is removed before `spoken`, `items`, `next_decision`, or `decide` is built.
+ * A hit is removed before `spoken`, `items`, `next_decision`, or `decide` is built,
+ * and that removal makes the command partial.
+ * An assignment matches the keyword inside a name (`DB_PASSWORD`, `GITHUB_TOKEN`,
+ * `PGPASSWORD`) and removes a quoted value whole. `Bearer` or `Basic` after the
+ * separator belongs to that value: if the assignment stopped on the scheme, the
+ * token would be left behind and the next word would be eaten.
+ * A flag takes its own argument: `--password`, `--token`, a secret `--header`,
+ * `curl -u user:pass`, mysql `-p<value>`, and npm `_authToken`.
  * Long hex and long base64 stay here with the prefixed forms. A shorter SHA stays
  * with the other identifiers, so `deadbeef1` is still only a partial command.
  */
+const SECRET_VALUE = String.raw`(?:"[^"]*"|'[^']*'|\S+)`;
+const SECRET_NAME = String.raw`[A-Za-z0-9_-]*(?:password|passwd|pwd|token|secret|api[_-]?key|authorization|auth)[A-Za-z0-9_-]*`;
 const SECRET_PATTERNS = Object.freeze([
   /[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@[^\s]+/gi,
-  /\b(?:password|passwd|pwd|token|secret|api[_-]?key|authorization)\s*[=:]\s*\S+/gi,
-  /\bbearer\b(?:\s+\S+)?|\bbasic\s+\S+/gi,
+  new RegExp(String.raw`(?:^|\s)(?:--header|-H)(?:=|\s*)(?:"[^"]*(?:authorization|bearer|basic)[^"]*"|'[^']*(?:authorization|bearer|basic)[^']*'|\S*(?:authorization|bearer|basic)\S*)`, 'gi'),
+  new RegExp(String.raw`(?:^|\s)(?:--user(?:=|\s+)|-u(?!-)(?:=|\s*))(?:"[^"]*:[^"]*"|'[^']*:[^']*'|\S*:\S+)`, 'gi'),
+  new RegExp(String.raw`(?:^|\s)-p(?!-)(?:"[^"]*"|'[^']*'|\S+)`, 'gi'),
+  new RegExp(String.raw`(?:^|\s)--[A-Za-z0-9_-]*(?:password|passwd|pwd|token|secret|api[_-]?key|authorization|auth(?![A-Za-z]))[A-Za-z0-9_-]*(?:=|\s+)${SECRET_VALUE}`, 'gi'),
+  new RegExp(String.raw`(?:^|\s)\S*_authToken(?:=|\s+)${SECRET_VALUE}`, 'gi'),
+  new RegExp(String.raw`${SECRET_NAME}\s*[=:]\s*(?:(?:bearer|basic)\b\s+)?${SECRET_VALUE}`, 'gi'),
+  new RegExp(String.raw`\bbearer\b(?:\s+${SECRET_VALUE})?|\bbasic\s+${SECRET_VALUE}`, 'gi'),
   /\b(?:github_pat_|ghp_|gho_|ghu_|ghs_|ghr_)[A-Za-z0-9_]{16,}\b/g,
   /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}\b/g,
   /\bxai-[A-Za-z0-9_-]{16,}\b/g,

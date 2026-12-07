@@ -847,6 +847,189 @@ test('a recognized secret is masked before it is spoken or listed', async (t) =>
   }
 });
 
+test('an assignment or a flag value stays out of spoken text and titles', async (t) => {
+  const marker = (name) => `Q${name}Zz_71-kL.9`;
+  const opaque = 'QbrZz_71-kL2m.Xy8';
+  const phrase = ['AlphaZz', 'BetaWord'];
+  const quoted = ['GammaZz', 'DeltaWord'];
+  /** @type {{ name: string, command: string, needles: string[], keep: string }[]} */
+  const cases = [
+    {
+      name: 'authorization bearer',
+      command: `curl -H "Authorization: Bearer ${opaque}" example.org`,
+      needles: [opaque],
+      keep: 'example.org',
+    },
+    {
+      name: 'authorization bearer beside words',
+      command: `note Authorization: Bearer ${opaque} fin`,
+      needles: [opaque],
+      keep: 'fin',
+    },
+    {
+      name: 'authorization basic',
+      command: `printf Authorization: Basic ${marker('basic')}`,
+      needles: [marker('basic')],
+      keep: 'printf',
+    },
+    {
+      name: 'header single quote',
+      command: `curl --header 'Authorization: Basic ${marker('hdr')}' example.org`,
+      needles: [marker('hdr')],
+      keep: 'example.org',
+    },
+    {
+      name: 'db password',
+      command: `DB_PASSWORD=${marker('db')} npm run migrate`,
+      needles: [marker('db')],
+      keep: 'migrate',
+    },
+    {
+      name: 'github token',
+      command: `export GITHUB_TOKEN=${marker('gh')} && npm publish`,
+      needles: [marker('gh')],
+      keep: 'publish',
+    },
+    {
+      name: 'pg password',
+      command: `PGPASSWORD=${marker('pg')} psql -c select`,
+      needles: [marker('pg')],
+      keep: 'select',
+    },
+    {
+      name: 'client secret',
+      command: `client_secret=${marker('cs')} curl`,
+      needles: [marker('cs')],
+      keep: 'curl',
+    },
+    {
+      name: 'access token',
+      command: `access_token: ${marker('at')}`,
+      needles: [marker('at')],
+      keep: '',
+    },
+    {
+      name: 'quoted password',
+      command: `password = "${phrase[0]} ${phrase[1]}"`,
+      needles: phrase,
+      keep: '',
+    },
+    {
+      name: 'single quoted password',
+      command: `password='${quoted[0]} ${quoted[1]}'`,
+      needles: quoted,
+      keep: '',
+    },
+    {
+      name: 'password flag',
+      command: `mysql --password ${marker('pw')}`,
+      needles: [marker('pw')],
+      keep: 'mysql',
+    },
+    {
+      name: 'token flag',
+      command: `tool --token ${marker('tok')} status`,
+      needles: [marker('tok')],
+      keep: 'status',
+    },
+    {
+      name: 'mysql short password',
+      command: `mysql -p${marker('mp')}`,
+      needles: [marker('mp')],
+      keep: 'mysql',
+    },
+    {
+      name: 'curl user',
+      command: `curl -u admin:${marker('up')}`,
+      needles: [marker('up')],
+      keep: 'curl',
+    },
+    {
+      name: 'npm auth token',
+      command: `npm config set _authToken ${marker('npm')}`,
+      needles: [marker('npm')],
+      keep: 'config',
+    },
+  ];
+  for (const entry of cases) {
+    const read = speakCommand(entry.command);
+    assert.equal(read.partial, true, entry.name);
+    assert.equal(spokenLeak(read.text), false, entry.name);
+    for (const needle of entry.needles) {
+      assert.equal(read.text.includes(needle), false, entry.name);
+      assert.equal(speakable(entry.command).includes(needle), false, entry.name);
+      assert.equal(speakable(`Livrer ${entry.command} maintenant`).includes(needle), false, entry.name);
+    }
+    if (entry.keep) assert.equal(read.text.includes(entry.keep), true, entry.name);
+  }
+  assert.deepEqual(speakCommand('mkdir -p out'), { text: 'mkdir -p out', partial: false });
+  assert.deepEqual(speakCommand('git push -u origin'), { text: 'git push -u origin', partial: false });
+  assert.deepEqual(speakCommand('git commit --author Ada'), { text: 'git commit --author Ada', partial: false });
+
+  const stack = await openStack(t, {
+    github: async () => ({ pulls: [], unavailable: false }),
+  });
+  const made = [];
+  for (let offset = 0; offset < cases.length; offset += 8) {
+    const chunk = cases.slice(offset, offset + 8);
+    for (const id of made) {
+      stack.daemon.permissions.delete(id);
+      stack.daemon.missions.delete(id);
+      stack.daemon.tasks.delete(id);
+    }
+    made.length = 0;
+    chunk.forEach((entry, index) => {
+      const n = offset + index + 1;
+      const cardId = `f2000000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`;
+      const card = approvalCard(cardId, 'beta.reviewer');
+      card.input.command = entry.command;
+      card.created_at = n;
+      stack.daemon.permissions.set(cardId, card);
+      made.push(cardId);
+      const id = `leakopt${n}`;
+      stack.daemon.missions.set(id, {
+        id,
+        agent_name: 'beta.coder',
+        status: 'failed',
+        title: entry.command,
+        started_at: Date.now(),
+        ended_at: Date.now(),
+        running: false,
+      });
+      made.push(id);
+    });
+    const report = await callOk(stack, 'activity_report', { scope: 'global' });
+    const rendered = `${report.spoken}\n${JSON.stringify(report.items)}`;
+    for (const entry of chunk) {
+      for (const needle of entry.needles) {
+        assert.equal(rendered.includes(needle), false, entry.name);
+      }
+      if (entry.keep) assert.equal(rendered.includes(entry.keep), true, entry.name);
+    }
+    assert.equal(spokenLeak(report.spoken), false);
+    const approvals = report.items.filter((item) => item.kind === 'approval');
+    assert.equal(approvals.length, chunk.length);
+    for (const item of approvals) {
+      assert.equal(item.actions.some((action) => action.arguments?.behavior === 'allow'), false);
+      assert.equal(item.actions.some((action) => action.arguments?.behavior === 'deny'), true);
+      for (const entry of chunk) {
+        for (const needle of entry.needles) {
+          assert.equal(String(item.title_spoken).includes(needle), false, entry.name);
+        }
+      }
+    }
+    const missions = report.items.filter((item) => item.kind === 'mission_failed');
+    assert.equal(missions.length, chunk.length);
+    for (const item of missions) {
+      for (const entry of chunk) {
+        for (const needle of entry.needles) {
+          assert.equal(String(item.title_spoken).includes(needle), false, entry.name);
+        }
+      }
+    }
+  }
+});
+
 test('an unread task list is said aloud and returned in the data', async (t) => {
   const stack = await openStack(t, {
     github: async () => ({ pulls: [], unavailable: false }),
