@@ -2,11 +2,14 @@
  * Snapshot source for the standalone host.
  * List rows are already projections. A detail read is used only to notice a
  * pull request or a blocked reason, and the comment itself is not kept.
- * The task board and the mission list are each read once per pass, then
- * filtered to the watched projects. Rows already seen as finished by every
- * covering watch are omitted before the per-project cap. While a watch is
- * still recording the board, that cap is not applied. A body past the task
- * list ceiling logs `watch board too_large` and leaves the watch unrecorded.
+ * The task board is read once per pass, then filtered to the watched
+ * projects. Finished ids in `omitTasks` are left out only while the row is
+ * still `DONE` or `FAILED`. Every other matching
+ * task row is kept: the board is already in memory, so there is no
+ * per-project cap. Missions are read once per watched project, with the
+ * project filter applied by the daemon before its limit. A body past the
+ * task list ceiling logs `watch board too_large` and leaves the watch
+ * unrecorded.
  * Project rows keep a slug and a workspace token. Paths are not copied.
  */
 import { PROJECT_PATTERN } from '../lib/constants.js';
@@ -21,7 +24,7 @@ const LIST_LIMIT = 100;
  */
 export function bindWatchSource(ctx, client) {
   /**
-   * @param {{ tasks?: boolean, missions?: boolean, projects?: string[], omitTasks?: string[], drain?: boolean, taskIds?: string[], missionIds?: string[] }} hint
+   * @param {{ tasks?: boolean, missions?: boolean, projects?: string[], omitTasks?: string[], taskIds?: string[], missionIds?: string[] }} hint
    */
   ctx.watchSource = async function watchSource(hint) {
     /** @type {{ tasks: unknown[], missions: unknown[], truncated: boolean }} */
@@ -34,7 +37,7 @@ export function bindWatchSource(ctx, client) {
       if (projects.size > 0) {
         try {
           const board = await ctx.kanban.listBoard();
-          appendUnique(out.tasks, takeProjects(board, projects, omit, hint.drain === true));
+          appendUnique(out.tasks, takeProjects(board, projects, omit));
         } catch (err) {
           if (err && typeof err === 'object' && err.code === 'too_large') {
             warnWatch(ctx, 'watch board too_large');
@@ -47,9 +50,9 @@ export function bindWatchSource(ctx, client) {
       await appendMissing(out.tasks, hint.taskIds, (id) => ctx.kanban.read(id));
     }
     if (hint.missions) {
-      if (projects.size > 0) {
-        const rows = await ctx.missions.listAll({ limit: LIST_LIMIT });
-        appendUnique(out.missions, takeProjects(rows, projects, new Set(), hint.drain === true));
+      for (const project of projects) {
+        const rows = await ctx.missions.listAll({ project, limit: LIST_LIMIT });
+        appendUnique(out.missions, takeProjects(rows, projects, new Set()));
       }
       await appendMissing(out.missions, hint.missionIds, (id) => ctx.missions.detail(id));
     }
@@ -95,18 +98,14 @@ export function bindWatchSource(ctx, client) {
 }
 
 /**
- * Rows of the watched projects. Finished ids are dropped before the cap.
- * Recording the existing board keeps every matching row.
+ * Rows of the watched projects, except finished ids in omit.
  * @param {unknown} rows
  * @param {Set<string>} projects
  * @param {Set<string>} omit
- * @param {boolean} drain
  * @returns {unknown[]}
  */
-function takeProjects(rows, projects, omit, drain) {
+function takeProjects(rows, projects, omit) {
   if (!Array.isArray(rows)) return [];
-  /** @type {Map<string, number>} */
-  const counts = new Map();
   /** @type {unknown[]} */
   const kept = [];
   for (const row of rows) {
@@ -114,12 +113,8 @@ function takeProjects(rows, projects, omit, drain) {
     const project = rowProject(/** @type {{ project?: unknown, agent_name?: unknown }} */ (row));
     if (!project || !projects.has(project)) continue;
     const id = /** @type {{ id?: unknown }} */ (row).id;
-    if (typeof id === 'string' && omit.has(id)) continue;
-    if (!drain) {
-      const count = counts.get(project) || 0;
-      if (count >= LIST_LIMIT) continue;
-      counts.set(project, count + 1);
-    }
+    const status = /** @type {{ status?: unknown }} */ (row).status;
+    if (typeof id === 'string' && omit.has(id) && (status === 'DONE' || status === 'FAILED')) continue;
     kept.push(row);
   }
   return kept;

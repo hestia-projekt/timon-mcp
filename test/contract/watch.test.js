@@ -614,6 +614,122 @@ test('a project alert sees a new task past a long board of another project', asy
   assert.equal(receiver.requests[0].body.includes(SECRET_DESCRIPTION), false);
 });
 
+test('a workspace alert sees a new task past 150 tasks already done', async (t) => {
+  const receiver = await startReceiver();
+  t.after(() => receiver.close());
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    env: webhookEnv(receiver.url),
+  });
+  seedTasks(stack, 'alpha', 150, 'DONE');
+  const set = await call(stack, 'set_alert', {
+    workspace: 'desk',
+    on: ['done'],
+    channel: 'webhook',
+  });
+  assert.equal(set.body.result.isError, false);
+  await stack.host.pollWatch();
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 0);
+  const quiet = await call(stack, 'get_updates', {});
+  assert.deepEqual(quiet.body.result.structuredContent.events, []);
+  const seen = stack.host.ctx.sql.prepare(`
+    SELECT DISTINCT s.project AS project
+    FROM mcp_watch_seen s
+    JOIN mcp_watches w ON w.id = s.watch_id
+    WHERE w.kind = 'workspace' AND s.target_kind = 'task' AND s.status = 'DONE'
+  `).all();
+  assert.deepEqual(seen.map((row) => row.project), ['alpha']);
+
+  const created = await daemonSend(stack, 'POST', '/api/tasks', {
+    title: 'Outside MCP',
+    project: 'alpha',
+    agent_name: 'alpha.coder',
+    type: 'chore',
+  });
+  const taskId = created.task.id;
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, { status: 'DONE' });
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+  const body = JSON.parse(receiver.requests[0].body);
+  assert.equal(body.event, 'task_done');
+  assert.equal(body.watch.id, taskId);
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+});
+
+test('a project alert sees a new done task past 120 pending tasks', async (t) => {
+  const receiver = await startReceiver();
+  t.after(() => receiver.close());
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    env: webhookEnv(receiver.url),
+  });
+  seedTasks(stack, 'alpha', 120, 'PENDING');
+  const set = await call(stack, 'set_alert', {
+    project: 'alpha',
+    on: ['done'],
+    channel: 'webhook',
+  });
+  assert.equal(set.body.result.isError, false);
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 0);
+
+  const created = await daemonSend(stack, 'POST', '/api/tasks', {
+    title: 'Outside MCP',
+    project: 'alpha',
+    agent_name: 'alpha.coder',
+    type: 'chore',
+  });
+  const taskId = created.task.id;
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, { status: 'DONE' });
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+  const body = JSON.parse(receiver.requests[0].body);
+  assert.equal(body.event, 'task_done');
+  assert.equal(body.watch.id, taskId);
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+});
+
+test('a task that leaves DONE is seen when it is done again', async (t) => {
+  const receiver = await startReceiver();
+  t.after(() => receiver.close());
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    env: webhookEnv(receiver.url),
+  });
+  seedTasks(stack, 'alpha', 5, 'DONE');
+  const set = await call(stack, 'set_alert', {
+    project: 'alpha',
+    on: ['done'],
+    channel: 'webhook',
+  });
+  assert.equal(set.body.result.isError, false);
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 0);
+
+  const created = await daemonSend(stack, 'POST', '/api/tasks', {
+    title: 'Reopened',
+    project: 'alpha',
+    agent_name: 'alpha.coder',
+    type: 'chore',
+  });
+  const taskId = created.task.id;
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, { status: 'DONE' });
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, { status: 'PENDING' });
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, { status: 'DONE' });
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 2);
+  assert.equal(JSON.parse(receiver.requests[1].body).event, 'task_done');
+  assert.equal(JSON.parse(receiver.requests[1].body).watch.id, taskId);
+  assert.equal(header(receiver.requests[1].headers, 'webhook-id'), `task_done_${taskId}_2`);
+});
+
 test('a second project alert does not replay history when the first unwatches', async (t) => {
   const receiver = await startReceiver();
   t.after(() => receiver.close());
@@ -700,7 +816,7 @@ test('a project alert does not announce a pull request that was already open', a
   assert.equal(receiver.requests.length, 1);
 });
 
-test('a pass reads the task board and the mission list once', async (t) => {
+test('a pass reads the task board once and each watched project once', async (t) => {
   const receiver = await startReceiver();
   t.after(() => receiver.close());
   const stack = await openStack(t, {
@@ -712,14 +828,25 @@ test('a pass reads the task board and the mission list once', async (t) => {
   assert.equal(alpha.body.result.isError, false);
   assert.equal(beta.body.result.isError, false);
   const reads = (path) => stack.daemon.requests.filter((row) => row.method === 'GET' && row.path === path).length;
+  const missionQueries = () => stack.daemon.requests
+    .filter((row) => row.method === 'GET' && row.path === '/api/missions')
+    .map((row) => row.search);
   const tasksBefore = reads('/api/tasks');
-  const missionsBefore = reads('/api/missions');
+  const missionsBefore = missionQueries();
   await stack.host.pollWatch();
   assert.equal(reads('/api/tasks') - tasksBefore, 1);
-  assert.equal(reads('/api/missions') - missionsBefore, 1);
+  assert.deepEqual(missionQueries().slice(missionsBefore.length).sort(), [
+    '?project=alpha&limit=100',
+    '?project=beta&limit=100',
+  ]);
   await stack.host.pollWatch();
   assert.equal(reads('/api/tasks') - tasksBefore, 2);
-  assert.equal(reads('/api/missions') - missionsBefore, 2);
+  assert.deepEqual(missionQueries().slice(missionsBefore.length).sort(), [
+    '?project=alpha&limit=100',
+    '?project=alpha&limit=100',
+    '?project=beta&limit=100',
+    '?project=beta&limit=100',
+  ]);
 });
 
 test('a task board that is too large is logged and does not record the watch', async (t) => {
