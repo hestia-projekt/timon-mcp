@@ -3,6 +3,9 @@
  * plugin does not mount them: that identity cannot see the fleet.
  */
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { apply } from '../../lib/index.js';
 import { BEARER_SECRET } from '../../lib/constants.js';
@@ -15,8 +18,11 @@ import { CARD_ID } from '../../host/permissions.js';
 import {
   GITHUB_SENTENCE,
   REPORT_TTL_MS,
+  UNREADABLE_COMMAND,
+  createGithubPulls,
   parseGhPulls,
   parseSince,
+  speakCommand,
   speakable,
   spokenLeak,
 } from '../../host/report.js';
@@ -52,6 +58,26 @@ test('spoken text drops identifiers on every call', () => {
   assert.equal(spokenLeak('Voici le bilan. Point 1, urgent, projet Alpha.'), false);
   assert.equal(speakable('bearer abc'), '');
   assert.equal(speakable('a'.repeat(32)), '');
+  const replay = [
+    'Réparer worker performance (#40)',
+    '#33 réponse de _main au client MCP',
+    '1. #33 : la réponse de _main revient au client et ask_main marche dans le daemon',
+    'Livrer feat/login-form et fix/y',
+  ];
+  assert.equal(speakable(replay[0]), 'Réparer worker performance');
+  assert.equal(speakable(replay[1]), 'réponse de au client MCP');
+  assert.equal(speakable(replay[2]), 'la réponse de revient au client et ask_main marche dans le daemon');
+  assert.equal(speakable(replay[3]), 'Livrer et');
+  for (const title of replay) {
+    assert.equal(spokenLeak(title), true, title);
+    assert.equal(spokenLeak(speakable(title)), false, title);
+  }
+  assert.equal(speakable('Refs #33 le fil'), 'le fil');
+  assert.equal(speakCommand('npm test /secret/cwd'), 'npm test');
+  assert.equal(speakCommand('bearer abcdef1234567890abcdef1234567890'), '');
+  assert.equal(speakCommand('npm test bearer abcdef1234567890abcdef1234567890'), 'npm test');
+  assert.equal(speakCommand('/secret/only'), '');
+  assert.equal(spokenLeak(speakCommand('git status')), false);
   assert.equal(parseSince(undefined, now), now - 24 * 60 * 60 * 1000);
   assert.equal(parseSince('2h', now), now - 2 * 60 * 60 * 1000);
   assert.equal(parseSince('90m', now), now - 90 * 60 * 1000);
@@ -96,6 +122,46 @@ test('colored gh output stays a pull list and is not an outage', () => {
       mergeStateStatus: 'DIRTY',
       statusCheckRollup: [],
     },
+    {
+      number: 36,
+      title: 'Revue libre',
+      isDraft: false,
+      reviewDecision: '',
+      mergeStateStatus: 'CLEAN',
+      statusCheckRollup: [{ conclusion: 'SUCCESS' }],
+    },
+    {
+      number: 37,
+      title: 'Encore ouverte',
+      isDraft: false,
+      reviewDecision: '',
+      mergeStateStatus: 'BLOCKED',
+      statusCheckRollup: [],
+    },
+    {
+      number: 8,
+      title: 'Changements',
+      isDraft: false,
+      reviewDecision: 'CHANGES_REQUESTED',
+      mergeStateStatus: 'CLEAN',
+      statusCheckRollup: [{ conclusion: 'SUCCESS' }],
+    },
+    {
+      number: 5,
+      title: 'Checks rouges',
+      isDraft: false,
+      reviewDecision: '',
+      mergeStateStatus: 'CLEAN',
+      statusCheckRollup: [{ conclusion: 'FAILURE' }],
+    },
+    {
+      number: 2,
+      title: 'Brouillon sans avis',
+      isDraft: true,
+      reviewDecision: '',
+      mergeStateStatus: 'CLEAN',
+      statusCheckRollup: [],
+    },
   ]);
   const colored = raw.replaceAll('Ajouter', '\u001b[1;38mAjouter\u001b[m');
   const parsed = parseGhPulls(colored);
@@ -103,6 +169,10 @@ test('colored gh output stays a pull list and is not an outage', () => {
   assert.deepEqual(parsed.pulls, [
     { number: 12, title: 'Ajouter le bilan', ready: true },
     { number: 4, title: 'Relire', ready: false },
+    { number: 36, title: 'Revue libre', ready: true },
+    { number: 37, title: 'Encore ouverte', ready: false },
+    { number: 8, title: 'Changements', ready: false },
+    { number: 5, title: 'Checks rouges', ready: false },
   ]);
   assert.equal(JSON.stringify(parsed).includes('https://'), false);
   assert.equal(parseGhPulls('not json').error, true);
@@ -150,10 +220,10 @@ test('the briefing speaks priorities, keeps handles, and walks the decision queu
   const first = await callOk(stack, 'activity_report', { scope: 'global', slug: 'beta' });
   const expected = [
     'Voici le bilan.',
-    'Trois décisions attendent, une mission est en échec, une tâche est bloquée, une demande de fusion est prête, quatre travaux sont en cours.',
+    'Trois décisions attendent, une mission est en échec, une tâche est bloquée, une demande de fusion est prête, une demande attend une revue, quatre travaux sont en cours.',
     'Point 1, urgent, projet Alpha. Une question attend une réponse : Faut-il livrer ?.',
     'Point 2, urgent, projet Alpha. Un chantier attend un go : Build the journal.',
-    'Point 3, urgent, projet Beta. Une autorisation attend un choix.',
+    'Point 3, urgent, projet Beta. Une autorisation attend un choix : npm test.',
     'Point 4, urgent, projet Alpha. Une mission est en échec : Reprise.',
     'Point 5, urgent, projet Alpha. Une tâche est bloquée : Corriger le passage.',
     'Point 6, important, projet Alpha. Une demande de fusion est prête : Ajouter le bilan.',
@@ -235,10 +305,10 @@ test('the briefing speaks priorities, keeps handles, and walks the decision queu
   const next = await callOk(stack, 'next_decision', {});
   assert.equal(next.handle, 'point-1');
   assert.equal(next.remaining, 3);
-  assert.deepEqual(next.options.map((option) => option.key), ['un', 'deux', 'annuler']);
+  assert.deepEqual(next.options.map((option) => option.key), ['un', 'deux', 'annuler', 'passer']);
   assert.equal(
     next.spoken,
-    'Décision 1 sur 3, projet Alpha. Une question attend une réponse. Options : un, oui ; deux, non ; annuler, annuler.',
+    'Décision 1 sur 3, projet Alpha. Faut-il livrer ? Options : un, oui ; deux, non ; annuler, annuler ; passer, passer cette décision.',
   );
   assert.equal(spokenLeak(next.spoken), false);
 
@@ -253,14 +323,14 @@ test('the briefing speaks priorities, keeps handles, and walks the decision queu
   assert.equal(answered.spoken, 'C\'est répondu.');
   assert.equal(answered.next.handle, 'point-2');
   assert.equal(answered.next.remaining, 2);
-  assert.match(answered.next.spoken, /^Décision 1 sur 2, projet Alpha\. Un chantier attend un go/);
+  assert.match(answered.next.spoken, /^Décision 1 sur 2, projet Alpha\. Build the journal\. Options : lancer, lancer le chantier/);
   assert.equal(answered.spoken.includes('Décision'), false);
 
   const launched = await callOk(stack, 'decide', { handle: 'point-2', choice: 'lancer' });
   assert.equal(launched.spoken, 'Le chantier est lancé.');
   assert.equal(launched.next.handle, 'point-3');
   assert.equal(launched.next.remaining, 1);
-  assert.match(launched.next.spoken, /^Décision 1 sur 1, projet Beta\. Une autorisation attend un choix/);
+  assert.match(launched.next.spoken, /^Décision 1 sur 1, projet Beta\. npm test\. Options : un, autoriser ; deux, refuser ; passer, passer cette décision/);
 
   const denied = await callOk(stack, 'decide', { handle: 'point-3', choice: 'deux', comment: 'trop risqué' });
   assert.equal(denied.spoken, 'C\'est refusé.');
@@ -412,7 +482,8 @@ test('a free-text question and a multi-question form stay speakable', async (t) 
   assert.deepEqual(multiItem.actions.map((action) => action.arguments.cancel), [true]);
   const next = await callOk(stack, 'next_decision', { scope: 'project', slug: 'alpha' });
   assert.equal(next.handle, freeItem.handle);
-  assert.deepEqual(next.options.map((option) => option.key), ['texte', 'annuler']);
+  assert.deepEqual(next.options.map((option) => option.key), ['texte', 'annuler', 'passer']);
+  assert.match(next.spoken, /Quelle suite \?/);
   const missing = await call(stack, 'decide', { handle: freeItem.handle, choice: 'texte' });
   assert.equal(missing.body.result.isError, true);
   assert.match(missing.body.result.content[0].text, /a comment is required/);
@@ -424,10 +495,23 @@ test('a free-text question and a multi-question form stay speakable', async (t) 
   });
   assert.equal(said.spoken, 'C\'est répondu.');
   assert.equal(said.next.handle, multiItem.handle);
-  assert.deepEqual(said.next.options.map((option) => option.key), ['annuler']);
+  assert.match(said.next.spoken, /Ce formulaire a deux questions, il se remplit dans l'application\. Quelles parties \?/);
+  assert.deepEqual(said.next.options.map((option) => option.key), ['annuler', 'passer']);
+  const beforeSkip = stack.daemon.requests.filter((row) => row.path.endsWith('/resolve')).length;
+  const passed = await callOk(stack, 'decide', { handle: multiItem.handle, choice: 'passer' });
+  assert.equal(passed.spoken, 'C\'est passé.');
+  assert.equal(passed.next.handle, multiItem.handle);
+  assert.match(passed.next.spoken, /Ce formulaire a deux questions/);
+  assert.equal(stack.daemon.requests.filter((row) => row.path.endsWith('/resolve')).length, beforeSkip);
+  const stillThere = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  assert.equal(stillThere.items.some((item) => item.handle === multiItem.handle), true);
+  const again = await callOk(stack, 'next_decision', { scope: 'project', slug: 'alpha' });
+  assert.equal(again.handle, multiItem.handle);
   const closed = await callOk(stack, 'decide', { handle: multiItem.handle, choice: 'annuler' });
   assert.equal(closed.spoken, 'C\'est annulé.');
   assert.equal(closed.next.spoken, 'Plus aucune décision.');
+  const skipped = stack.host.ctx.sql.prepare('SELECT COUNT(*) AS n FROM host_decisions').get();
+  assert.equal(Number(skipped.n), 2);
   const answer = stack.daemon.requests.find((row) => row.path === `/api/permissions/${FREE_ID}/resolve`);
   assert.deepEqual(JSON.parse(answer.bodyText), {
     behavior: 'allow',
@@ -454,6 +538,149 @@ test('handles expire with the briefing session and the number can be reused', as
   assert.equal(reused.handle, 'point-1');
   assert.match(reused.spoken, /projet Beta/);
   assert.equal(reused.spoken.includes('Faut-il livrer'), false);
+});
+
+test('passer moves a decision to the end and does not resolve it', async (t) => {
+  const first = questionCard(QUESTION_ID, 'alpha.coder', 'On livre ?', ['oui', 'non']);
+  const second = questionCard(PLAN_ID, 'alpha.coder', 'On documente ?', ['oui', 'non']);
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  stack.daemon.permissions.set(first.id, first);
+  stack.daemon.permissions.set(second.id, second);
+  const head = await callOk(stack, 'next_decision', { scope: 'project', slug: 'alpha' });
+  assert.equal(head.handle, 'point-1');
+  assert.match(head.spoken, /On livre \?/);
+  const skipped = await callOk(stack, 'decide', { handle: 'point-1', choice: 'passer', scope: 'project', slug: 'alpha' });
+  assert.equal(skipped.spoken, 'C\'est passé.');
+  assert.equal(skipped.next.handle, 'point-2');
+  assert.match(skipped.next.spoken, /On documente \?/);
+  assert.equal(stack.daemon.requests.some((row) => row.path.endsWith('/resolve')), false);
+  const journal = stack.host.ctx.sql.prepare('SELECT COUNT(*) AS n FROM host_decisions').get();
+  assert.equal(Number(journal.n), 0);
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  assert.equal(report.items.some((item) => item.handle === 'point-1'), true);
+  assert.equal(report.counts.totals.decisions, 2);
+  const followed = await callOk(stack, 'decide', { handle: 'point-2', choice: 'passer', scope: 'project', slug: 'alpha' });
+  assert.equal(followed.next.handle, 'point-1');
+  assert.match(followed.next.spoken, /On livre \?/);
+  assert.equal(stack.daemon.requests.some((row) => row.path.endsWith('/resolve')), false);
+});
+
+test('an unreadable approval offers only refuse and skip', async (t) => {
+  const card = approvalCard(APPROVAL_ID, 'beta.reviewer');
+  card.tool_name = '_main';
+  card.input.command = '/secret/only';
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  stack.daemon.permissions.set(card.id, card);
+  const next = await callOk(stack, 'next_decision', {});
+  assert.match(next.spoken, new RegExp(UNREADABLE_COMMAND));
+  assert.equal(next.spoken.includes('/secret'), false);
+  assert.equal(next.spoken.includes('_main'), false);
+  assert.deepEqual(next.options.map((option) => option.key), ['deux', 'passer']);
+  assert.equal(spokenLeak(next.spoken), false);
+  const refused = await call(stack, 'decide', { handle: next.handle, choice: 'un' });
+  assert.equal(refused.body.result.isError, true);
+  assert.match(refused.body.result.content[0].text, /unknown choice/);
+});
+
+test('a treated point comes back after the session and not before', async (t) => {
+  let clock = 1_700_000_000_000;
+  const stack = await openStack(t, {
+    now: () => clock,
+    github: async () => ({ pulls: [], unavailable: false }),
+  });
+  stack.daemon.tasks.set('blocktask01', {
+    id: 'blocktask01',
+    title: 'Corriger le passage',
+    status: 'BLOCKED',
+    agent_name: 'alpha.coder',
+    project: 'alpha',
+    type: 'code',
+    priority: 1,
+    deps: '[]',
+    created_at: 1,
+    updated_at: 1,
+  });
+  const first = await callOk(stack, 'activity_report', { scope: 'global' });
+  const blocked = first.items.find((item) => item.title_spoken === 'Corriger le passage');
+  assert.equal(blocked.kind, 'task_blocked');
+  const relanced = await callOk(stack, 'decide', { handle: blocked.handle, choice: 'relancer' });
+  assert.equal(relanced.spoken, 'La tâche est relancée.');
+  clock += 10 * 60 * 1000;
+  const hidden = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.equal(hidden.items.some((item) => item.title_spoken === 'Corriger le passage'), false);
+  clock += REPORT_TTL_MS;
+  const back = await callOk(stack, 'activity_report', { scope: 'global' });
+  const returned = back.items.find((item) => item.title_spoken === 'Corriger le passage');
+  assert.equal(returned.kind, 'task_pending');
+});
+
+test('github reads stop at the global budget and keep what arrived', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'report-gh-'));
+  const slugs = ['fast', 'slow-a', 'slow-b', 'slow-c', 'slow-d', 'slow-e'];
+  for (const slug of slugs) mkdirSync(join(root, slug));
+  try {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const pulls = createGithubPulls(() => Date.now(), {
+      budgetMs: 250,
+      parallel: 4,
+      run(cmd, args, _timeoutMs, signal) {
+        const cwdFlag = args.indexOf('-C');
+        const repoFlag = args.indexOf('--repo');
+        const mark = cwdFlag >= 0 ? args[cwdFlag + 1] : (repoFlag >= 0 ? args[repoFlag + 1] : '');
+        const slow = mark.includes('slow');
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        return new Promise((resolve) => {
+          let settled = false;
+          const done = (result) => {
+            if (settled) return;
+            settled = true;
+            inFlight -= 1;
+            resolve(result);
+          };
+          const timer = setTimeout(() => {
+            if (cmd === 'git') {
+              const leaf = String(mark).split('/').pop();
+              done({ code: 0, out: `git@github.com:acme/${leaf}.git`, timedOut: false });
+              return;
+            }
+            if (!slow) {
+              done({
+                code: 0,
+                out: JSON.stringify([{
+                  number: 36,
+                  title: 'Revue libre',
+                  isDraft: false,
+                  reviewDecision: '',
+                  mergeStateStatus: 'CLEAN',
+                  statusCheckRollup: [{ conclusion: 'SUCCESS' }],
+                }]),
+                timedOut: false,
+              });
+              return;
+            }
+            done({ code: -1, out: '', timedOut: true });
+          }, slow ? 5_000 : 15);
+          const onAbort = () => {
+            clearTimeout(timer);
+            done({ code: -1, out: '', timedOut: true });
+          };
+          if (signal?.aborted) onAbort();
+          else signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      },
+    });
+    const started = Date.now();
+    const result = await pulls(slugs.map((slug) => ({ slug, cwd: join(root, slug) })));
+    const elapsed = Date.now() - started;
+    assert.equal(result.unavailable, true);
+    assert.equal(elapsed < 1_500, true, String(elapsed));
+    assert.equal(maxInFlight <= 4, true, String(maxInFlight));
+    assert.deepEqual(result.pulls, [{ slug: 'fast', number: 36, title: 'Revue libre', ready: true }]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('the daemon plugin does not mount the vocal tools', async (t) => {
@@ -643,7 +870,7 @@ function approvalCard(id, agent) {
     agent,
     tool_name: 'bash',
     tool_use_id: CARD_LEAK,
-    input: { command: `echo ${CARD_LEAK}`, leak: FAKE_ACCOUNT_EMAIL },
+    input: { command: 'npm test', leak: FAKE_ACCOUNT_EMAIL },
     shell_command: CARD_LEAK,
     created_at: 3000,
     timeout_ms: 1000,

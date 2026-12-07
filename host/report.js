@@ -24,7 +24,19 @@ export const REPORT_TTL_MS = 30 * 60 * 1000;
 /** GitHub list cache. A miss still returns the rest of the briefing. */
 export const GITHUB_CACHE_MS = 5 * 60 * 1000;
 
+/** Repository reads in flight at once. The rest wait for a free slot. */
+export const GITHUB_PARALLEL = 4;
+
+/**
+ * Wall-clock budget for every repository read of one briefing.
+ * Past this, the pulls that arrived are kept and GitHub is marked down.
+ */
+export const GITHUB_BUDGET_MS = 10_000;
+
 export const GITHUB_SENTENCE = 'Les revues GitHub ne sont pas joignables pour le moment.';
+
+/** Spoken when an approval command and its tool name cannot be read aloud. */
+export const UNREADABLE_COMMAND = 'commande non lisible à la voix';
 
 const SPOKEN_POINTS = 6;
 const ITEM_CAP = 24;
@@ -108,34 +120,83 @@ export function numberWord(n) {
 }
 
 /**
+ * URLs, ids, SHAs, issue numbers, branch names, and leading-underscore names.
+ * The caller still has to drop absolute paths: a command keeps the words
+ * around a path, a title drops the path with the rest.
+ * @param {string} value
+ */
+/**
+ * Absolute paths go before branch names. `/secret/cwd` would otherwise
+ * leave the leading slash and look like a branch `secret/cwd`.
+ * @param {string} value
+ */
+function stripPaths(value) {
+  return value.replace(/(?:^|[\s«"(=])\/[A-Za-z0-9._~/-]+/g, ' ');
+}
+
+function stripIdentifiers(value) {
+  const stripped = stripPaths(value)
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, ' ')
+    .replace(/\b[A-Za-z][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*/g, ' ')
+    .replace(/\bbearer\b(?:\s+\S+)?/gi, ' ')
+    .replace(/\b[0-9a-f]{7,40}\b/gi, ' ')
+    .replace(/\bRefs\s*#\d+\b|\(#\d+\)|#\d+/gi, ' ')
+    .replace(/(^|[\s«"(])_[A-Za-z][A-Za-z0-9_]*/g, '$1')
+    .replace(/\[redacted\]/gi, ' ');
+  return stripPaths(stripped).replace(/[\u0000-\u001f]+/g, ' ');
+}
+
+/**
+ * @param {string} cleaned
+ * @param {number} max
+ */
+function finishPhrase(cleaned, max) {
+  let text = cleaned.replace(/\s+/g, ' ').trim();
+  text = text.replace(/^(?:\d{1,3}\.\s+)+/, '').replace(/^[:\s./-]+/, '').trim();
+  if (!text || !/[\p{L}\p{N}]/u.test(text) || LEAK_RE.test(text)) return '';
+  return text.length > max ? `${text.slice(0, max - 1).trim()}…` : text;
+}
+
+/**
  * Drops identifiers a voice must not read. The result is a short phrase.
  * @param {unknown} value
  * @param {number} [max]
  */
 export function speakable(value, max = 80) {
   if (typeof value !== 'string') return '';
-  const cleaned = value
-    .replace(/https?:\/\/\S+/gi, ' ')
-    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, ' ')
-    .replace(/\btimon\/[A-Za-z0-9._/-]+/g, ' ')
-    .replace(/\b[0-9a-f]{7,40}\b/gi, ' ')
-    .replace(/(?:^|[\s«"])\/[A-Za-z0-9._/-]+/g, ' ')
-    .replace(/[\u0000-\u001f]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!cleaned || LEAK_RE.test(cleaned)) return '';
-  return cleaned.length > max ? `${cleaned.slice(0, max - 1).trim()}…` : cleaned;
+  return finishPhrase(stripIdentifiers(value), max);
 }
 
 /**
- * True when a spoken string still carries an id, a SHA, a URL, or a branch.
+ * A short command a voice can read. Absolute paths, tokens, and hex runs
+ * go; the words around them stay. Empty means the command is not speakable.
+ * @param {unknown} value
+ * @param {number} [max]
+ */
+export function speakCommand(value, max = 80) {
+  if (typeof value !== 'string') return '';
+  const phrase = finishPhrase(stripIdentifiers(value), max);
+  if (!phrase || spokenLeak(phrase)) return '';
+  return phrase;
+}
+
+/**
+ * True when a spoken string still carries an id, a SHA, a URL, a branch,
+ * an issue number, a leading list marker, or a leading-underscore name.
  * @param {string} text
  */
 export function spokenLeak(text) {
+  if (typeof text !== 'string' || text === '') return false;
   return /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(text)
     || /https?:\/\//i.test(text)
     || /\b[0-9a-f]{7,40}\b/i.test(text)
-    || /\btimon\/[A-Za-z0-9._/-]+/.test(text);
+    || /[A-Za-z][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*/.test(text)
+    || /(?:^|[\s«"])\/[A-Za-z0-9._/-]+/.test(text)
+    || /#\d+/.test(text)
+    || /\bRefs\s*#\d+\b/i.test(text)
+    || /(^|[\s«"(])_[A-Za-z][A-Za-z0-9_]*/.test(text)
+    || /(^|\s)\d{1,3}\.\s/.test(text);
 }
 
 /**
@@ -181,7 +242,6 @@ export function parseScope(args) {
  */
 function stampMs(value) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
-  if (!Number.isSafeInteger(value) && !Number.isFinite(value)) return null;
   const rounded = Math.round(value);
   return rounded < 1e12 ? rounded * 1000 : rounded;
 }
@@ -248,16 +308,36 @@ function option(key, label, tool, args, fill = null, question = '') {
 }
 
 /**
- * @param {Record<string, unknown>} card
- * @param {ReturnType<typeof placeOf>} place
+ * Moves the card to the end of the queue. No tool, no decision journal.
  */
-function decisionOptions(card, place) {
+function passOption() {
+  const row = option('passer', 'passer cette décision', '', {});
+  row.fill = 'skip';
+  return row;
+}
+
+/**
+ * @param {Record<string, unknown>} card
+ */
+function approvalSpeakable(card) {
+  if (speakCommand(card.command)) return true;
+  return speakable(card.tool_name, 40) !== '';
+}
+
+/**
+ * @param {Record<string, unknown>} card
+ */
+function decisionOptions(card) {
   const id = String(card.id);
   const relay = { id, relay_channel: 'hermes' };
+  const skip = passOption();
   if (card.type === 'approval') {
+    const deny = option('deux', 'refuser', 'resolve_approval', { id, behavior: 'deny', relay_channel: 'hermes' }, 'deny');
+    if (!approvalSpeakable(card)) return [deny, skip];
     return [
       option('un', 'autoriser', 'resolve_approval', { ...relay, behavior: 'allow' }, 'note'),
-      option('deux', 'refuser', 'resolve_approval', { id, behavior: 'deny', relay_channel: 'hermes' }, 'deny'),
+      deny,
+      skip,
     ];
   }
   if (card.type === 'series_plan') {
@@ -268,14 +348,15 @@ function decisionOptions(card, place) {
         relay_channel: 'hermes',
       }, 'note'),
       option('annuler', 'annuler', 'answer_question', { id, cancel: true, relay_channel: 'hermes' }),
+      skip,
     ];
   }
   const questions = Array.isArray(card.questions) ? card.questions.filter(isPlain) : [];
   const cancel = option('annuler', 'annuler', 'answer_question', { id, cancel: true, relay_channel: 'hermes' });
-  if (questions.length !== 1) return [cancel];
+  if (questions.length !== 1) return [cancel, skip];
   const question = questions[0];
   const text = typeof question.question === 'string' ? question.question : '';
-  if (!text) return [cancel];
+  if (!text) return [cancel, skip];
   const labels = (Array.isArray(question.options) ? question.options : [])
     .filter(isPlain)
     .map((entry) => (typeof entry.label === 'string' ? entry.label : ''))
@@ -288,6 +369,7 @@ function decisionOptions(card, place) {
         relay_channel: 'hermes',
       }, 'answer', text),
       cancel,
+      skip,
     ];
   }
   /** @type {ReturnType<typeof option>[]} */
@@ -299,7 +381,7 @@ function decisionOptions(card, place) {
       relay_channel: 'hermes',
     }, 'note'));
   }
-  choices.push(cancel);
+  choices.push(cancel, skip);
   return choices;
 }
 
@@ -308,7 +390,7 @@ function decisionOptions(card, place) {
  */
 function publicActions(options) {
   return options
-    .filter((entry) => entry.fill !== 'answer')
+    .filter((entry) => entry.fill !== 'answer' && entry.fill !== 'skip')
     .map((entry) => ({
       label_spoken: entry.label_spoken,
       tool: entry.tool,
@@ -369,18 +451,32 @@ export function buildItems(input) {
     if (!kind || !room(kind)) continue;
     const slug = projectOfAgent(typeof card.agent === 'string' ? card.agent : null);
     const where = placeOf(project(slug));
-    const options = decisionOptions(card, where);
-    const title = kind === 'series_plan'
-      ? speakable(isPlain(card.plan) ? card.plan.title : '', 80)
-      : speakable(Array.isArray(card.questions) && isPlain(card.questions[0]) ? card.questions[0].question : '', 80);
-    const why = kind === 'series_plan'
-      ? 'Un chantier attend un go.'
-      : kind === 'approval'
-        ? 'Une autorisation attend un choix.'
-        : (Array.isArray(card.questions) && card.questions.length > 1
-          ? 'Un formulaire attend une réponse.'
-          : 'Une question attend une réponse.');
-    items.push(item(`card:${card.id}`, kind, where, title, why, options, true));
+    const options = decisionOptions(card);
+    const questions = Array.isArray(card.questions) ? card.questions.filter(isPlain) : [];
+    const firstQuestion = questions.length > 0 ? speakable(questions[0].question, 80) : '';
+    let title = '';
+    let why = 'Une question attend une réponse.';
+    let subject = '';
+    if (kind === 'series_plan') {
+      title = speakable(isPlain(card.plan) ? card.plan.title : '', 80);
+      why = 'Un chantier attend un go.';
+      subject = title;
+    } else if (kind === 'approval') {
+      const command = speakCommand(card.command);
+      const tool = speakable(card.tool_name, 40);
+      title = command || tool || UNREADABLE_COMMAND;
+      why = 'Une autorisation attend un choix.';
+      subject = title;
+    } else if (questions.length > 1) {
+      title = firstQuestion;
+      why = `Un formulaire de ${numberWord(questions.length)} questions se remplit dans l'application.`;
+      subject = `Ce formulaire a ${numberWord(questions.length)} questions, il se remplit dans l'application.`;
+      if (firstQuestion) subject = `${subject} ${firstQuestion}`;
+    } else {
+      title = firstQuestion;
+      subject = firstQuestion;
+    }
+    items.push(item(`card:${card.id}`, kind, where, title, why, options, true, subject));
   }
 
   for (const mission of input.missions) {
@@ -456,8 +552,9 @@ export function buildItems(input) {
  * @param {string} why
  * @param {ReturnType<typeof option>[]} options
  * @param {boolean} decision
+ * @param {string} [subject]
  */
-function item(objectKey, kind, where, title, why, options, decision) {
+function item(objectKey, kind, where, title, why, options, decision, subject = '') {
   return {
     object_key: objectKey,
     rank: RANK[kind] ?? 9,
@@ -468,6 +565,7 @@ function item(objectKey, kind, where, title, why, options, decision) {
     kind,
     title_spoken: title,
     why,
+    subject,
     state: STATE[kind] ?? 'en cours',
     place: where.place,
     name: where.name,
@@ -481,7 +579,7 @@ function item(objectKey, kind, where, title, why, options, decision) {
  * @param {number} now
  */
 export function assignHandles(items, rows, now) {
-  const live = rows.filter((row) => now - row.updated_at <= REPORT_TTL_MS || row.updated_at === undefined);
+  const live = rows.filter((row) => now - Number(row.updated_at) <= REPORT_TTL_MS || row.updated_at === undefined);
   const byKey = new Map(live.map((row) => [row.object_key, row]));
   const used = new Set(live.map((row) => row.handle));
   let max = 0;
@@ -499,8 +597,21 @@ export function assignHandles(items, rows, now) {
       } while (used.has(handle));
       used.add(handle);
     }
-    return { ...entry, handle, consumed: prev ? prev.consumed === 1 : false };
+    const deferred = prev ? deferredAt(prev.deferred_at) : 0;
+    return { ...entry, handle, consumed: prev ? Number(prev.consumed) === 1 : false, deferred_at: deferred };
   });
+}
+
+/**
+ * @param {unknown} value
+ */
+function deferredAt(value) {
+  if (typeof value === 'bigint') {
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n > 0 ? n : 0;
+  }
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : 0;
 }
 
 /**
@@ -548,6 +659,7 @@ export function renderSpoken(items, githubNote) {
   if (totals.failed) summary.push(totals.failed === 1 ? 'une mission est en échec' : `${numberWord(totals.failed)} missions sont en échec`);
   if (totals.blocked) summary.push(totals.blocked === 1 ? 'une tâche est bloquée' : `${numberWord(totals.blocked)} tâches sont bloquées`);
   if (totals.ready) summary.push(totals.ready === 1 ? 'une demande de fusion est prête' : `${numberWord(totals.ready)} demandes de fusion sont prêtes`);
+  if (totals.review) summary.push(totals.review === 1 ? 'une demande attend une revue' : `${numberWord(totals.review)} demandes attendent une revue`);
   if (totals.active) summary.push(totals.active === 1 ? 'un travail est en cours' : `${numberWord(totals.active)} travaux sont en cours`);
   if (summary.length === 0) bits.push('Rien à signaler sur la période.');
   else bits.push(`${summary[0].charAt(0).toUpperCase()}${summary[0].slice(1)}${summary.length > 1 ? `, ${summary.slice(1).join(', ')}` : ''}.`);
@@ -612,9 +724,19 @@ function counts(items) {
  * @param {number} index
  * @param {number} total
  */
+/**
+ * @param {string} text
+ */
+function spokenSentence(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return '';
+  return /[.!?…]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
 export function renderDecision(entry, index, total) {
   const options = entry.options.map((choice) => `${choice.key}, ${choice.label_spoken}`).join(' ; ');
-  const spoken = `Décision ${index} sur ${total}, ${entry.place}. ${entry.why} Options : ${options}.`;
+  const subject = spokenSentence(entry.subject || entry.title_spoken || entry.why);
+  const spoken = `Décision ${index} sur ${total}, ${entry.place}. ${subject} Options : ${options}.`;
   return {
     spoken,
     handle: entry.handle,
@@ -627,7 +749,12 @@ export function renderDecision(entry, index, total) {
  * @param {object[]} scoped
  */
 function queue(scoped) {
-  return scoped.filter((entry) => entry.decision && !entry.consumed);
+  const waiting = scoped.filter((entry) => entry.decision && !entry.consumed);
+  const fresh = waiting.filter((entry) => !entry.deferred_at);
+  const deferred = waiting
+    .filter((entry) => entry.deferred_at)
+    .sort((a, b) => a.deferred_at - b.deferred_at || String(a.object_key).localeCompare(String(b.object_key)));
+  return [...fresh, ...deferred];
 }
 
 /**
@@ -687,56 +814,118 @@ function applyComment(args, choice, comment) {
  * @param {{ slug: string, cwd: string | null }[]} projects
  * @param {() => number} now
  */
-export function createGithubPulls(now = Date.now) {
+/**
+ * @param {() => number} [now]
+ * @param {{ run?: typeof runCommand, budgetMs?: number, parallel?: number }} [deps]
+ */
+export function createGithubPulls(now = Date.now, deps = {}) {
+  const run = deps.run ?? runCommand;
+  const budgetMs = deps.budgetMs ?? GITHUB_BUDGET_MS;
+  const parallel = deps.parallel ?? GITHUB_PARALLEL;
   /** @type {Map<string, { at: number, pulls: object[], error: boolean }>} */
   const cache = new Map();
   /** @type {Map<string, { at: number, repo: string | null }>} */
   const origins = new Map();
   return async function pulls(projects) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), budgetMs);
     /** @type {object[]} */
     const found = [];
     let failed = false;
-    const repos = [];
-    for (const project of projects) {
-      const cwd = project && typeof project.cwd === 'string' ? project.cwd : '';
-      let known = cwd ? origins.get(cwd) : undefined;
-      if (!known || now() - known.at >= GITHUB_CACHE_MS) {
-        const repo = await repoOf(cwd || null);
-        known = { at: now(), repo };
-        if (cwd) origins.set(cwd, known);
-      }
-      if (known.repo) repos.push({ slug: project.slug, repo: known.repo });
+    /** @type {Map<string, Promise<{ pulls: object[], error: boolean, timedOut: boolean }>>} */
+    const reading = new Map();
+    try {
+      await mapLimit(projects, parallel, async (project) => {
+        if (ac.signal.aborted) {
+          failed = true;
+          return;
+        }
+        const cwd = project && typeof project.cwd === 'string' ? project.cwd : '';
+        let known = cwd ? origins.get(cwd) : undefined;
+        if (!known || now() - known.at >= GITHUB_CACHE_MS) {
+          const looked = await repoOf(cwd || null, run, ac.signal);
+          if (looked.timedOut) {
+            failed = true;
+            return;
+          }
+          known = { at: now(), repo: looked.repo };
+          if (cwd) origins.set(cwd, known);
+        }
+        if (!known.repo) return;
+        const hit = cache.get(known.repo);
+        if (hit && now() - hit.at < GITHUB_CACHE_MS) {
+          if (hit.error) failed = true;
+          found.push(...hit.pulls.map((pull) => ({ ...pull, slug: project.slug })));
+          return;
+        }
+        if (ac.signal.aborted) {
+          failed = true;
+          return;
+        }
+        let pending = reading.get(known.repo);
+        if (!pending) {
+          pending = listPulls(known.repo, run, ac.signal);
+          reading.set(known.repo, pending);
+        }
+        const read = await pending;
+        reading.delete(known.repo);
+        if (read.timedOut) {
+          failed = true;
+          return;
+        }
+        cache.set(known.repo, { at: now(), pulls: read.pulls, error: read.error });
+        if (read.error) failed = true;
+        found.push(...read.pulls.map((pull) => ({ ...pull, slug: project.slug })));
+      });
+    } finally {
+      clearTimeout(timer);
     }
-    for (const entry of repos) {
-      const hit = cache.get(entry.repo);
-      if (hit && now() - hit.at < GITHUB_CACHE_MS) {
-        if (hit.error) failed = true;
-        found.push(...hit.pulls.map((pull) => ({ ...pull, slug: entry.slug })));
-        continue;
-      }
-      const read = await listPulls(entry.repo);
-      cache.set(entry.repo, { at: now(), pulls: read.pulls, error: read.error });
-      if (read.error) failed = true;
-      found.push(...read.pulls.map((pull) => ({ ...pull, slug: entry.slug })));
-    }
+    if (ac.signal.aborted) failed = true;
     return { pulls: found, unavailable: failed };
   };
 }
 
 /**
- * @param {string | null} cwd
+ * @template T
+ * @param {T[]} items
+ * @param {number} limit
+ * @param {(item: T) => Promise<void>} fn
  */
-async function repoOf(cwd) {
-  if (typeof cwd !== 'string' || !cwd.startsWith('/') || cwd.includes('\0') || cwd.includes('..')) return null;
+async function mapLimit(items, limit, fn) {
+  if (!Array.isArray(items) || items.length === 0) return;
+  let cursor = 0;
+  const workers = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: workers }, async () => {
+    for (;;) {
+      const current = cursor;
+      cursor += 1;
+      if (current >= items.length) return;
+      await fn(items[current]);
+    }
+  }));
+}
+
+/**
+ * @param {string | null} cwd
+ * @param {typeof runCommand} run
+ * @param {AbortSignal} signal
+ * @returns {Promise<{ repo: string | null, timedOut: boolean }>}
+ */
+async function repoOf(cwd, run, signal) {
+  if (typeof cwd !== 'string' || !cwd.startsWith('/') || cwd.includes('\0') || cwd.includes('..')) {
+    return { repo: null, timedOut: false };
+  }
   try {
     const info = await stat(cwd);
-    if (!info.isDirectory()) return null;
+    if (!info.isDirectory()) return { repo: null, timedOut: false };
   } catch {
-    return null;
+    return { repo: null, timedOut: false };
   }
-  const remote = await runCommand('git', ['-C', cwd, 'remote', 'get-url', 'origin'], 4000);
-  if (remote.code !== 0) return null;
-  return githubRepo(remote.out.trim());
+  if (signal.aborted) return { repo: null, timedOut: true };
+  const remote = await run('git', ['-C', cwd, 'remote', 'get-url', 'origin'], 4000, signal);
+  if (remote.timedOut) return { repo: null, timedOut: true };
+  if (remote.code !== 0) return { repo: null, timedOut: false };
+  return { repo: githubRepo(remote.out.trim()), timedOut: false };
 }
 
 /**
@@ -752,14 +941,17 @@ function githubRepo(url) {
 
 /**
  * @param {string} repo
+ * @param {typeof runCommand} run
+ * @param {AbortSignal} signal
  */
-async function listPulls(repo) {
-  const ran = await runCommand('gh', [
+async function listPulls(repo, run, signal) {
+  const ran = await run('gh', [
     'pr', 'list', '--repo', repo, '--state', 'open', '--limit', '20',
     '--json', 'number,title,isDraft,reviewDecision,mergeStateStatus,statusCheckRollup',
-  ], 8000);
-  if (ran.code !== 0) return { pulls: [], error: true };
-  return parseGhPulls(ran.out);
+  ], 8000, signal);
+  if (ran.timedOut) return { pulls: [], error: true, timedOut: true };
+  if (ran.code !== 0) return { pulls: [], error: true, timedOut: false };
+  return { ...parseGhPulls(ran.out), timedOut: false };
 }
 
 /**
@@ -779,11 +971,17 @@ export function parseGhPulls(text) {
   /** @type {object[]} */
   const pulls = [];
   for (const row of parsed) {
-    if (!isPlain(row) || !Number.isInteger(row.number) || row.isDraft === true) continue;
-    const ready = row.reviewDecision === 'APPROVED'
-      && row.mergeStateStatus === 'CLEAN'
-      && checksGreen(row.statusCheckRollup);
-    const review = !ready && (row.reviewDecision === 'REVIEW_REQUIRED' || row.reviewDecision === 'CHANGES_REQUESTED');
+    if (!isPlain(row) || !Number.isInteger(row.number) || row.number < 1 || row.isDraft === true) continue;
+    const decision = typeof row.reviewDecision === 'string' ? row.reviewDecision : '';
+    const clean = row.mergeStateStatus === 'CLEAN' && checksGreen(row.statusCheckRollup);
+    let ready = false;
+    let review = false;
+    if (decision === 'APPROVED') ready = clean;
+    else if (decision === 'REVIEW_REQUIRED' || decision === 'CHANGES_REQUESTED') review = true;
+    else if (decision === '') {
+      ready = clean;
+      review = !clean;
+    }
     if (!ready && !review) continue;
     pulls.push({
       number: row.number,
@@ -810,9 +1008,15 @@ function checksGreen(rollup) {
  * @param {string} cmd
  * @param {string[]} args
  * @param {number} timeoutMs
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<{ code: number, out: string, timedOut: boolean }>}
  */
-function runCommand(cmd, args, timeoutMs) {
+function runCommand(cmd, args, timeoutMs, signal) {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({ code: -1, out: '', timedOut: true });
+      return;
+    }
     let settled = false;
     let out = '';
     const env = { ...process.env, NO_COLOR: '1', CLICOLOR: '0' };
@@ -820,27 +1024,27 @@ function runCommand(cmd, args, timeoutMs) {
     delete env.CLICOLOR_FORCE;
     delete env.GH_FORCE_TTY;
     const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'], env });
-    const timer = setTimeout(() => {
+    const finish = (result) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(result);
+    };
+    const onAbort = () => {
       child.kill();
-      resolve({ code: -1, out: '' });
+      finish({ code: -1, out: '', timedOut: true });
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      finish({ code: -1, out: '', timedOut: true });
     }, timeoutMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.on('data', (chunk) => {
       if (out.length < 200_000) out += chunk;
     });
-    child.on('error', () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ code: -1, out: '' });
-    });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ code: code ?? -1, out });
-    });
+    child.on('error', () => finish({ code: -1, out: '', timedOut: false }));
+    child.on('close', (code) => finish({ code: code ?? -1, out, timedOut: false }));
   });
 }
 
@@ -873,15 +1077,19 @@ export function createVocalReport(options) {
   const github = options.github ?? createGithubPulls(now);
   const runners = runnerMap(options.runners ?? []);
   const forget = options.sql.prepare('DELETE FROM host_report_handles WHERE updated_at < ?');
-  const listed = options.sql.prepare('SELECT object_key, handle, consumed, updated_at FROM host_report_handles');
+  const listed = options.sql.prepare('SELECT object_key, handle, consumed, updated_at, deferred_at FROM host_report_handles');
   const save = options.sql.prepare(`
     INSERT INTO host_report_handles (object_key, handle, consumed, updated_at)
     VALUES (?, ?, ?, ?)
     ON CONFLICT(object_key) DO UPDATE SET
       handle = excluded.handle,
-      updated_at = excluded.updated_at
+      updated_at = CASE
+        WHEN host_report_handles.consumed = 1 THEN host_report_handles.updated_at
+        ELSE excluded.updated_at
+      END
   `);
   const consume = options.sql.prepare('UPDATE host_report_handles SET consumed = 1, updated_at = ? WHERE object_key = ?');
+  const defer = options.sql.prepare('UPDATE host_report_handles SET deferred_at = ? WHERE object_key = ? AND consumed = 0');
 
   /**
    * @param {Record<string, unknown>} [args]
@@ -964,6 +1172,15 @@ export function createVocalReport(options) {
       if (!entry) throw new PluginMissionError('invalid', 'unknown handle');
       const choice = entry.options.find((item) => item.key === args.choice);
       if (!choice) throw new PluginMissionError('invalid', 'unknown choice');
+      if (choice.fill === 'skip') {
+        defer.run(now(), entry.object_key);
+        const again = await load(args);
+        const rest = queue(again.visible);
+        const next = rest.length === 0
+          ? { spoken: 'Plus aucune décision.', handle: null, options: [], remaining: 0 }
+          : renderDecision(rest[0], 1, rest.length);
+        return { spoken: 'C\'est passé.', next };
+      }
       const comment = typeof args.comment === 'string' ? args.comment : undefined;
       const filled = applyComment(choice.arguments, choice, comment);
       const tool = runners.get(choice.tool);

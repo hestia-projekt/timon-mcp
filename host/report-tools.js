@@ -37,7 +37,7 @@ export const REPORT_TOOLS = [
     name: 'activity_report',
     annotations: READ,
     ...schema(
-      'Spoken briefing of the work in progress. scope is global, workspace, or project. slug is the workspace name or the project slug, and is required unless scope is global. since is a duration such as 24h, 7d, or 90m, or an ISO time; omitted means the last 24 hours. Returns spoken (short French, priorities first, point markers, no id, SHA, URL, or branch name), items (handle, priority, project, workspace, kind, title_spoken, why, state, and actions whose tool and arguments are already filled), and counts by project and in total. Handles stay stable for this briefing session. GitHub is read with a five-minute cache. If GitHub cannot be reached, the briefing still returns and says so in one sentence. Does not count against the host spawn window. Absent inside the daemon: that plugin identity cannot see the fleet, the waiting cards, or the repositories.',
+      'Spoken briefing of the work in progress. scope is global, workspace, or project. slug is the workspace name or the project slug, and is required unless scope is global. since is a duration such as 24h, 7d, or 90m, or an ISO time; omitted means the last 24 hours. Returns spoken (short French, priorities first, point markers, no id, SHA, URL, branch name, issue number, or leading-underscore name), items (handle, priority, project, workspace, kind, title_spoken, why, state, and actions whose tool and arguments are already filled), and counts by project and in total. Handles stay stable for this briefing session. GitHub is read four repositories at a time, cached for five minutes, and stopped after about ten seconds; pulls that arrived are kept. If GitHub cannot be reached, the briefing still returns and says so in one sentence. Does not count against the host spawn window. Absent inside the daemon: that plugin identity cannot see the fleet, the waiting cards, or the repositories.',
       { scope, slug, since },
       ['scope'],
     ),
@@ -53,7 +53,7 @@ export const REPORT_TOOLS = [
     name: 'next_decision',
     annotations: READ,
     ...schema(
-      'The next human decision of the current briefing: a waiting question, kanban plan, or tool approval. Optional scope and slug use the same filter as activity_report. spoken names the position, the project, and the options (un, deux, …). handle is the same point marker as the briefing. remaining counts the decisions still waiting, including this one. An empty queue says there is no decision left. Does not count against the host spawn window. Absent inside the daemon.',
+      'The next human decision of the current briefing: a waiting question, kanban plan, or tool approval. Optional scope and slug use the same filter as activity_report. spoken names the position, the place, and the subject: the question text, the plan title, or the approval command. A form with several questions says how many it has and that it is filled in the application; its only options are annuler and passer. An approval whose command and tool name cannot be read offers only refuser and passer. passer does not resolve the card. handle is the same point marker as the briefing. remaining counts the decisions still waiting, including this one. An empty queue says there is no decision left. Does not count against the host spawn window. Absent inside the daemon.',
       { scope, slug },
     ),
     /**
@@ -69,7 +69,7 @@ export const REPORT_TOOLS = [
     needsCaller: true,
     annotations: DECIDE,
     ...schema(
-      'Runs the choice for a briefing handle. choice is the option key (un, deux, annuler, lancer, texte, …). Optional comment is a note on a question, the deny message of an approval, or a short precision for the pilot. The call goes through the tool that choice already names, so an answer uses the same journal as answer_question and resolve_approval, and a launch or a stop uses the same spawn window. spoken is one sentence. next is the following decision, or says there is none left. Absent inside the daemon.',
+      'Runs the choice for a briefing handle. choice is the option key (un, deux, annuler, lancer, texte, passer, …). Optional comment is a note on a question, the deny message of an approval, or a short precision for the pilot. The call goes through the tool that choice already names, so an answer uses the same journal as answer_question and resolve_approval, and a launch or a stop uses the same spawn window. choice passer calls no tool and writes nothing to the decision journal: the card stays in the briefing and moves to the end of the queue for this session. spoken is one sentence. next is the following decision, in the same shape as next_decision, or says there is none left. Absent inside the daemon.',
       {
         handle: { type: 'string', minLength: 7, maxLength: 12, pattern: '^point-[1-9][0-9]{0,3}$' },
         choice: { type: 'string', minLength: 1, maxLength: 40, pattern: '^[a-z0-9-]{1,40}$' },
