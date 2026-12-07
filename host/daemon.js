@@ -12,6 +12,7 @@ import { MESSAGE_MAX_CHARS } from '../lib/constants.js';
 import { ANSWER_NOTE_MAX, DENY_MESSAGE_MAX, UPDATED_INPUT_MAX_BYTES } from './answers.js';
 import { DaemonBodyError, DaemonCallError, DaemonRouteError } from './errors.js';
 import { CARD_ID } from './permissions.js';
+import { assertPilotGuard, PILOT_QUERY } from './pilot-guard.js';
 import {
   AUTOMATION_ID,
   DIRECT_FROM_AGENT,
@@ -65,6 +66,19 @@ export const AUTOMATION_READ_MAX_BYTES = 8 * 1024 * 1024;
  * task or automation list. Past it the tool says `too_large`, not unreachable.
  */
 export const PERMISSIONS_TOO_LARGE = `too_large: GET /api/permissions exceeded ${RESPONSE_MAX_BYTES / (1024 * 1024)} MiB. Release 0.1.8 returns every pending card. This host sends no query, so it cannot shrink the body.`;
+
+const PILOT_MIB = RESPONSE_MAX_BYTES / (1024 * 1024);
+
+/** Tool-facing text when a pilot read crosses 1 MiB. The phrase names a knob when one exists. */
+export const PILOT_TOO_LARGE = Object.freeze({
+  search: `too_large: GET /api/missions/search exceeded ${PILOT_MIB} MiB. Pass a smaller limit.`,
+  trace: `too_large: GET /api/trace/:id exceeded ${PILOT_MIB} MiB. Pass a smaller span_limit, or read one message with get_mission_message.`,
+  todos: `too_large: GET /api/project-todo exceeded ${PILOT_MIB} MiB. Release 0.1.8 returns every idea. The host cannot shrink this response.`,
+  memorySearch: `too_large: GET /api/memory/search exceeded ${PILOT_MIB} MiB. The host cannot shrink this response.`,
+  memoryRules: `too_large: GET /api/memory/rules exceeded ${PILOT_MIB} MiB. Release 0.1.8 returns every rule. The host cannot shrink this response.`,
+  triggers: `too_large: GET /api/triggers exceeded ${PILOT_MIB} MiB. Release 0.1.8 returns every trigger. The host cannot shrink this response.`,
+  workspaces: `too_large: GET /api/workspaces exceeded ${PILOT_MIB} MiB. Release 0.1.8 returns every workspace. The host cannot shrink this response.`,
+});
 
 /**
  * Serialised size of a run's `input`. Same cap as `MAX_PIPELINE_INPUT_BYTES`
@@ -125,6 +139,18 @@ export const DAEMON_ROUTES = Object.freeze([
     query: Object.freeze(['project', 'agent', 'status', 'limit']),
   }),
   Object.freeze({
+    // Before `:id`. The word `search` would otherwise be a mission id.
+    // `reservedMissionPath` lets this one GET through and still refuses
+    // POST, DELETE, and `/api/missions/search/reindex`.
+    name: 'missions.search',
+    method: 'GET',
+    path: '/api/missions/search',
+    query: Object.freeze(['q', 'limit', 'agent', 'project', 'since', 'until']),
+    queryShape: PILOT_QUERY.search,
+    maxBytes: RESPONSE_MAX_BYTES,
+    tooLarge: PILOT_TOO_LARGE.search,
+  }),
+  Object.freeze({
     name: 'missions.get',
     method: 'GET',
     path: '/api/missions/:id',
@@ -156,6 +182,18 @@ export const DAEMON_ROUTES = Object.freeze([
     name: 'missions.stop',
     method: 'DELETE',
     path: '/api/missions/:id',
+  }),
+  Object.freeze({
+    name: 'missions.fork',
+    method: 'POST',
+    path: '/api/missions/:id/fork',
+    guard: 'fork',
+  }),
+  Object.freeze({
+    name: 'missions.summarize',
+    method: 'POST',
+    path: '/api/missions/:id/summarize',
+    guard: 'summarize',
   }),
   Object.freeze({
     name: 'missions.stopScope',
@@ -195,16 +233,29 @@ export const DAEMON_ROUTES = Object.freeze([
     path: '/api/tasks/:id',
     // Move and edit. `done_comment` is stored by release 0.1.8 only when this
     // same request changes the status, so the host never sends it alone.
-    // There is no DELETE: `kanban:delete` is not a gesture of this host.
+    // Delete is `tasks.delete`: no body and no `chain` query.
     body: Object.freeze([
       'title', 'description', 'agent_name', 'priority', 'deps', 'status', 'blocked_reason', 'done_comment',
     ]),
     bodyRequired: Object.freeze([]),
   }),
   Object.freeze({
+    // No body. `chain` would delete more than this task and is not a query.
+    name: 'tasks.delete',
+    method: 'DELETE',
+    path: '/api/tasks/:id',
+  }),
+  Object.freeze({
     name: 'projects.list',
     method: 'GET',
     path: '/api/projects',
+  }),
+  Object.freeze({
+    name: 'workspaces.list',
+    method: 'GET',
+    path: '/api/workspaces',
+    maxBytes: RESPONSE_MAX_BYTES,
+    tooLarge: PILOT_TOO_LARGE.workspaces,
   }),
   Object.freeze({
     name: 'agents.list',
@@ -291,6 +342,19 @@ export const DAEMON_ROUTES = Object.freeze([
     maxBytes: AUTOMATION_READ_MAX_BYTES,
   }),
   Object.freeze({
+    // Stored switched off. `enabled: true` is refused: the daemon token would honor it.
+    name: 'routines.create',
+    method: 'POST',
+    path: '/api/routines',
+    guard: 'routine-create',
+  }),
+  Object.freeze({
+    name: 'routines.update',
+    method: 'PUT',
+    path: '/api/routines/:auto',
+    guard: 'routine-update',
+  }),
+  Object.freeze({
     // Release 0.1.8 accepts `mission_id`. This host does not send it: the
     // poller diffs the whole list, and `list_pending` filters after the read.
     name: 'permissions.list',
@@ -315,6 +379,93 @@ export const DAEMON_ROUTES = Object.freeze([
     method: 'GET',
     path: '/api/auth/me',
   }),
+  Object.freeze({
+    name: 'traces.get',
+    method: 'GET',
+    path: '/api/trace/:id',
+    query: Object.freeze(['span_limit', 'payload']),
+    queryShape: PILOT_QUERY.trace,
+    maxBytes: RESPONSE_MAX_BYTES,
+    tooLarge: PILOT_TOO_LARGE.trace,
+  }),
+  Object.freeze({
+    name: 'todos.list',
+    method: 'GET',
+    path: '/api/project-todo',
+    query: Object.freeze(['status', 'project', 'urgency', 'progress']),
+    queryShape: PILOT_QUERY.todos,
+    maxBytes: RESPONSE_MAX_BYTES,
+    tooLarge: PILOT_TOO_LARGE.todos,
+  }),
+  Object.freeze({
+    name: 'todos.add',
+    method: 'POST',
+    path: '/api/project-todo',
+    guard: 'todo-create',
+  }),
+  Object.freeze({
+    name: 'todos.promote',
+    method: 'POST',
+    path: '/api/project-todo/:todo/promote',
+    guard: 'todo-promote',
+  }),
+  Object.freeze({
+    name: 'memory.search',
+    method: 'GET',
+    path: '/api/memory/search',
+    query: Object.freeze(['q']),
+    queryShape: PILOT_QUERY.memorySearch,
+    maxBytes: RESPONSE_MAX_BYTES,
+    tooLarge: PILOT_TOO_LARGE.memorySearch,
+  }),
+  Object.freeze({
+    name: 'memory.rules',
+    method: 'GET',
+    path: '/api/memory/rules',
+    query: Object.freeze(['scope', 'project', 'agent']),
+    queryShape: PILOT_QUERY.memoryRules,
+    maxBytes: RESPONSE_MAX_BYTES,
+    tooLarge: PILOT_TOO_LARGE.memoryRules,
+  }),
+  Object.freeze({
+    name: 'memory.addRule',
+    method: 'POST',
+    path: '/api/memory/rules',
+    guard: 'memory-rule',
+  }),
+  Object.freeze({
+    name: 'memory.removeRule',
+    method: 'DELETE',
+    path: '/api/memory/rules/:rule',
+  }),
+  Object.freeze({
+    name: 'notifications.add',
+    method: 'POST',
+    path: '/api/notifications',
+    guard: 'notify',
+  }),
+  Object.freeze({
+    name: 'triggers.list',
+    method: 'GET',
+    path: '/api/triggers',
+    query: Object.freeze(['source']),
+    queryShape: PILOT_QUERY.triggers,
+    maxBytes: RESPONSE_MAX_BYTES,
+    tooLarge: PILOT_TOO_LARGE.triggers,
+  }),
+  Object.freeze({
+    // Stored switched off. A webhook source would mint a secret and is refused.
+    name: 'triggers.create',
+    method: 'POST',
+    path: '/api/triggers',
+    guard: 'trigger-create',
+  }),
+  Object.freeze({
+    name: 'triggers.test',
+    method: 'POST',
+    path: '/api/triggers/:auto/test',
+    guard: 'trigger-test',
+  }),
 ].map((route) => Object.freeze({ ...route, re: compileRoute(route.path) })));
 
 /**
@@ -327,6 +478,7 @@ function compileRoute(path) {
     if (segment === ':name') return AGENT_SEGMENT;
     if (segment === ':auto') return AUTO_SEGMENT;
     if (segment === ':card') return CARD_SEGMENT;
+    if (segment === ':todo' || segment === ':rule') return EVENT_SEGMENT;
     if (segment.startsWith(':') && segment.length > 1) return '[^/]+';
     return segment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }).join('/');
@@ -371,20 +523,34 @@ export function matchDaemonRoute(method, path) {
     return null;
   }
   if (decoded !== path) return null;
-  if (reservedMissionPath(path) || reservedAgentPath(path) || reservedWorkflowPath(path)) return null;
   const upper = method.toUpperCase();
+  if (reservedMissionPath(path, upper) || reservedAgentPath(path) || reservedWorkflowPath(path) || reservedTriggerPath(path)) return null;
   return DAEMON_ROUTES.find((route) => route.method === upper && route.re.test(path)) ?? null;
 }
 
 /**
- * `GET /api/missions/latest` and `GET /api/missions/search` are real daemon
- * routes. The `:id` pattern would otherwise carry those words to them.
+ * `GET /api/missions/latest` and `POST /api/missions/search` are real daemon
+ * routes this host does not call. `GET /api/missions/search` is the one
+ * exception: it is `missions.search`, and it is listed before `:id`.
  * @param {string} path
+ * @param {string} method
  */
-function reservedMissionPath(path) {
+function reservedMissionPath(path, method) {
   const parts = path.split('/');
   if (parts[1] !== 'api' || parts[2] !== 'missions') return false;
-  return RESERVED_MISSION_IDS.has(parts[3]);
+  if (!RESERVED_MISSION_IDS.has(parts[3])) return false;
+  if (method === 'GET' && path === '/api/missions/search') return false;
+  return true;
+}
+
+/**
+ * `proposals` and `hooks` are their own trigger routes. They are not a trigger id.
+ * @param {string} path
+ */
+function reservedTriggerPath(path) {
+  const parts = path.split('/');
+  if (parts[1] !== 'api' || parts[2] !== 'triggers') return false;
+  return parts[3] === 'proposals' || parts[3] === 'hooks';
 }
 
 /**
@@ -565,6 +731,7 @@ function queryString(route, method, path, query) {
  */
 function queryValueOk(route, key, value) {
   if (typeof value !== 'string' || value !== value.trim()) return false;
+  if (route.queryShape && route.queryShape[key]) return route.queryShape[key].test(value);
   if (key === 'project') return PROJECT_NAME.test(value);
   if (key === 'agent') return isAgentPath(value);
   if (key === 'status') return (route.queryStatus ?? LIST_STATUS).test(value);
@@ -579,6 +746,10 @@ function queryValueOk(route, key, value) {
  * @param {unknown} body
  */
 function assertBody(route, method, path, body) {
+  if (typeof route.guard === 'string') {
+    assertPilotGuard(route.guard, method, path, body);
+    return;
+  }
   if (route.body == null) {
     if (body !== undefined) throw new DaemonRouteError(method, path);
     return;

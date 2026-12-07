@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { DIRECT_FROM_AGENT, DIRECT_FROM_MISSION } from '../../host/names.js';
 import { CARD_ID } from '../../host/permissions.js';
+import { servePilot } from './fake-pilot.js';
 
 /** Account id the fake `GET /api/auth/me` returns unless a test replaces it. */
 export const FAKE_ACCOUNT_ID = 'operator-1';
@@ -166,6 +167,7 @@ export async function startFakeDaemon(options) {
       return;
     }
     const method = req.method || 'GET';
+    if (servePilot(method, url, bodyText, res, { tasks, routines, missions })) return;
     if (method === 'POST' && url.pathname === '/api/missions') {
       const body = parseBody(bodyText);
       const id = randomUUID();

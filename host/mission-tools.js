@@ -20,8 +20,10 @@ import {
   rpcResult,
 } from '../lib/mcp/jsonrpc.js';
 import { acceptsJson, foreignOrigin, header } from '../lib/mcp/origin.js';
+import { publishedTool } from '../lib/mcp/annotations.js';
 import { TOOLS, explainToolError, toolError, validateInput } from '../lib/mcp/tools.js';
 import { AUTOMATION_TOOLS } from './automation-tools.js';
+import { PILOT_TOOLS } from './pilot-tools.js';
 import { ROSTER_TOOLS } from './agent-tools.js';
 import { KANBAN_TOOLS } from './kanban-tools.js';
 import { DECISION_TOOLS } from './decision-tools.js';
@@ -216,6 +218,7 @@ const HOST_TOOLS = MISSION_TOOLS.concat(
   AUTOMATION_TOOLS,
   PENDING_TOOLS,
   DECISION_TOOLS,
+  PILOT_TOOLS,
 );
 const HOST_BY_NAME = new Map(HOST_TOOLS.map((tool) => [tool.name, tool]));
 
@@ -343,17 +346,7 @@ function sameSecret(left, right) {
 }
 
 function publicTools() {
-  const plugin = TOOLS.map((tool) => ({
-    name: tool.name,
-    description: tool.description,
-    inputSchema: tool.inputSchema,
-  }));
-  const host = HOST_TOOLS.map((tool) => ({
-    name: tool.name,
-    description: tool.description,
-    inputSchema: tool.inputSchema,
-  }));
-  return plugin.concat(host);
+  return TOOLS.concat(HOST_TOOLS).map((tool) => publishedTool(tool));
 }
 
 /**
