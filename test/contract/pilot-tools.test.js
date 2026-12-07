@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { APPROVAL_MESSAGE, BEARER_SECRET } from '../../lib/constants.js';
+import { validateInput } from '../../lib/mcp/tools.js';
 import { createDaemonClient } from '../../host/daemon.js';
+import { TRIGGER_TOOLS } from '../../host/trigger-tools.js';
 import { openStack } from '../helpers/standalone.js';
 
 const MISSION = 'foreignmission01';
@@ -402,6 +405,42 @@ test('a dry trigger test and a routine stored switched off do not take a slot', 
   assert.equal(stack.daemon.requests.length, beforeAgain + 1);
   assert.equal(stack.daemon.requests.at(-1).method, 'GET');
   assert.equal(testPosts(stack), dryPosts + 1);
+});
+
+test('an oversized trigger payload or a forbidden header does not take a slot', async (t) => {
+  const id = '33333333-3333-4333-8333-333333333333';
+  const tool = TRIGGER_TOOLS.find((item) => item.name === 'test_trigger');
+  const payload = { blob: 'y'.repeat(64 * 1024) };
+  assert.ok(Buffer.byteLength(JSON.stringify(payload)) > 64 * 1024);
+  const marker = randomBytes(8).toString('hex');
+  const headers = { Authorization: marker };
+  assert.equal(validateInput(tool.inputSchema, { trigger_id: id, execute: true, payload }).ok, true);
+  assert.equal(validateInput(tool.inputSchema, { trigger_id: id, execute: true, headers }).ok, true);
+
+  // The public body cap is 64 KiB, so this object never reaches the tool over
+  // HTTP. The host still has to refuse it before take() when the tool runs.
+  const sized = await openStack(t, { env: { TIMON_MCP_SPAWN_MAX: '1' } });
+  const beforeSized = sized.daemon.requests.length;
+  await assert.rejects(
+    () => tool.run(sized.host.ctx, { trigger_id: id, execute: true, payload }),
+    (err) => err.name === 'PluginMissionError' && err.code === 'route_denied' && err.message === 'daemon route is not allowed',
+  );
+  const afterSized = await call(sized, 'test_trigger', { trigger_id: id, execute: true });
+  assert.equal(afterSized.body.result.isError, false);
+  assert.equal(afterSized.body.result.structuredContent.executed, true);
+  assert.equal(sized.daemon.requests.length - beforeSized, 2);
+
+  const named = await openStack(t, { env: { TIMON_MCP_SPAWN_MAX: '1' } });
+  const beforeNamed = named.daemon.requests.length;
+  const refused = await call(named, 'test_trigger', { trigger_id: id, execute: true, headers });
+  assert.equal(refused.body.result.isError, true);
+  assert.equal(refused.body.result.content[0].text, 'daemon route is not allowed');
+  assert.equal(refused.text.includes(marker), false);
+  assert.equal(JSON.stringify(named.logs).includes(marker), false);
+  const afterNamed = await call(named, 'test_trigger', { trigger_id: id, execute: true });
+  assert.equal(afterNamed.body.result.isError, false);
+  assert.equal(afterNamed.body.result.structuredContent.executed, true);
+  assert.equal(named.daemon.requests.length - beforeNamed, 2);
 });
 
 /**

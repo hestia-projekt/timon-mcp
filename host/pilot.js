@@ -10,7 +10,7 @@
 import { MESSAGE_MAX_CHARS } from '../lib/constants.js';
 import { DaemonBodyError, DaemonCallError, DaemonRouteError, PluginMissionError, PluginTaskError } from './errors.js';
 import { AUTOMATION_ID, EVENT_ID, MISSION_ID, PROJECT_NAME, isGitRef, isMissionId, isNamedAgent, shownAgent } from './names.js';
-import { ROLE_ID, ROUTINE_BEHAVIOUR_KEYS } from './pilot-guard.js';
+import { ROLE_ID, ROUTINE_BEHAVIOUR_KEYS, assertPilotGuard } from './pilot-guard.js';
 
 const TEXT_MAX = MESSAGE_MAX_CHARS;
 const SPAN_PAYLOAD_MAX = 2000;
@@ -288,6 +288,9 @@ export function createPilotFacade(deps) {
         if (args.headers !== undefined) body.headers = args.headers;
         if (args.execute === true) body.execute = true;
       }
+      // Same body the daemon client refuses. Checked here so a payload past
+      // 64 KiB or a forbidden header never reads the list and never takes a slot.
+      refuseTriggerTestBody(id, body);
       // The slot is taken only after the list proves the trigger is one this
       // host is willing to run. A dry run does not read the list.
       if (args.execute === true) {
@@ -385,6 +388,24 @@ function triggerRunnable(row) {
   const actions = /** @type {{ actions?: unknown }} */ (row).actions;
   if (!Array.isArray(actions)) return false;
   return actions.every((action) => action && typeof action === 'object' && RUNNABLE_ACTION.has(action.type));
+}
+
+/**
+ * The daemon client applies this guard inside `request`, after `take`.
+ * A refusal there would already have spent the slot.
+ * @param {string} id
+ * @param {Record<string, unknown> | undefined} body
+ */
+function refuseTriggerTestBody(id, body) {
+  if (body === undefined) return;
+  try {
+    assertPilotGuard('trigger-test', 'POST', `/api/triggers/${id}/test`, body);
+  } catch (err) {
+    if (err instanceof DaemonRouteError) {
+      throw new PluginMissionError('route_denied', 'daemon route is not allowed');
+    }
+    throw err;
+  }
 }
 
 /**
