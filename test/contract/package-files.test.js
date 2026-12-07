@@ -20,6 +20,38 @@ test('files allow-list ships neither tests nor agent instructions', () => {
   }
 });
 
+test('published files contain no machine absolute path', () => {
+  const root = fileURLToPath(new URL('../..', import.meta.url));
+  for (const entry of pkg.files) {
+    const normalized = entry.replaceAll('\\', '/');
+    assert.notEqual(normalized, 'deploy');
+    assert.equal(normalized.startsWith('deploy/'), false, entry);
+  }
+  const published = [];
+  for (const entry of pkg.files) {
+    const path = join(root, entry);
+    if (statSync(path).isDirectory()) published.push(...walk(path));
+    else published.push(path);
+  }
+  const readme = join(root, 'README.md');
+  assert.ok(published.includes(readme), 'the published README must be scanned');
+  const notes = join(root, 'deploy', 'OPERATOR-NOTES.md');
+  assert.equal(published.includes(notes), false);
+  const needles = ['/home/', '/Users/', 'C:\\Users', '/etc/'];
+  const texts = published.filter((file) => /\.(js|md|sql)$/.test(file));
+  assert.ok(texts.includes(readme));
+  for (const file of texts) {
+    const text = readFileSync(file, 'utf8');
+    for (const needle of needles) {
+      assert.equal(text.includes(needle), false, `${file} contains ${needle}`);
+    }
+  }
+  const readmeText = readFileSync(readme, 'utf8');
+  assert.equal(readmeText.includes('hestia-projekt.com'), false);
+  assert.equal(readmeText.includes('ambactos-surface'), false);
+  assert.match(readFileSync(notes, 'utf8'), /\/etc\/nginx\//);
+});
+
 test('lib has no machine absolute path and no sdk import', () => {
   const lib = fileURLToPath(new URL('../../lib/', import.meta.url));
   const sources = walk(lib).filter((file) => file.endsWith('.js'));

@@ -181,48 +181,32 @@ Each tool carries `annotations`. A read sets `readOnlyHint: true`. ChatGPT treat
 
 ### One public URL for the full tool list
 
-The deployed host is `https://timon-mcp.hestia-projekt.com`. The plugin does not hard-code that name. The settings on this machine already set `resource` to `https://timon-mcp.hestia-projekt.com/mcp`, and both the daemon plugin and the standalone host answer OAuth from that value. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+Clients use one public URL, the `resource` setting. Fictitious host: `https://mcp.example/mcp`. The plugin does not hard-code a host. The daemon plugin and the standalone host both answer OAuth from that setting.
 
-Today the vhost sends `/mcp` and the OAuth routes to the daemon. That process lists six tools. `/pilote/mcp` already reaches the standalone host, which lists all 58 tools, but its `401` points at the same `resource_metadata` document, whose `resource` is `/mcp`. Claude requires that field to equal the URL the user enters. An OAuth client pointed at `/pilote/mcp` therefore does not stay on the full list.
+The reverse proxy must send `/mcp`, `/.well-known/oauth-*`, and `/oauth/*` to the standalone host. Until it does, `/mcp` is the daemon plugin and lists six tools. `/pilote/mcp` already reaches the standalone host, which lists all 58 tools, but its `401` points at the same `resource_metadata` document, whose `resource` is `/mcp`. Claude requires that field to equal the URL the user enters. An OAuth client pointed at `/pilote/mcp` therefore does not stay on the full list.
 
-The sheet URL for every client below is `https://timon-mcp.hestia-projekt.com/mcp`. Claude, ChatGPT, and Grok connect to that URL only: the standalone host, the full list, and OAuth. The plugin loaded in the daemon is not a client target. The URL exposes the full list with OAuth once the vhost sends that path, and the OAuth routes, to the standalone host. This repository does not edit the vhost. Do not run `ambactos-surface mount` on it: a mount overwrites the hand-written locations. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+The sheet URL for every client below is that public URL. Claude, ChatGPT, and Grok connect to it only: the standalone host, the full list, and OAuth. The plugin loaded in the daemon is not a client target. This repository does not edit the proxy. Paths for one deployment are in `deploy/OPERATOR-NOTES.md`, which is not in the package `files` list.
 
-In `/etc/nginx/sites-available/timon-mcp.hestia-projekt.com`, four locations include `/etc/nginx/snippets/timon-mcp-daemon.conf`. Point them at the host snippet instead. The line to change, in each of these locations, is the `include`: <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
-
-```nginx
-# location ~ ^/\.well-known/oauth-protected-resource(/mcp)?$
-# location ~ ^/\.well-known/(oauth-authorization-server|openid-configuration)(/.*)?$
-# location ~ ^/oauth/(protected-resource|authorization-server|register|token)$
-# location = /mcp
-include /etc/nginx/snippets/timon-mcp-host.conf;
-```
-
-Leave `location = /pilote/mcp` on the host snippet, leave `location = /api/triggers/hooks/gh-workspace-app` on the daemon snippet, and leave `location /` on the Ambactos gateway. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
-
-Consent must use the same store. In `/etc/nginx/sites-available/timon-mcp-authorize-local`, the `location = /oauth/authorize` block proxies to the daemon. Change that one line to `proxy_pass http://127.0.0.1:3098;`. <!-- timon-check: nginx upstream of this deployment, not a plugin default -->
-
-Reload nginx after both edits. Tokens already issued by the daemon are not in the host database: each OAuth client registers and consents again. Until that reload, `/mcp` is the six plugin tools, and `/pilote/mcp` is the full list for a static bearer only.
-
-The standalone host already serves OAuth on the loopback, because it calls `apply()`. `GET http://127.0.0.1:3098/api/plugins/timon-mcp/oauth/protected-resource` and `GET http://127.0.0.1:3098/api/plugins/timon-mcp/oauth/authorization-server` answer 200 when `public_url`, `issuer`, and `resource` are set. The public well-known URLs answer from the daemon until the vhost change above. <!-- timon-check: nginx upstream of this deployment, not a plugin default -->
+Consent must use the same store as the process that serves `/mcp`. Tokens already issued by the daemon are not in the host database: each OAuth client registers and consents again. The standalone host already serves OAuth on the loopback, because it calls `apply()`. With `public_url`, `issuer`, and `resource` set, its protected-resource and authorization-server documents answer 200. The public well-known URLs answer from whichever process the proxy sends those paths to.
 
 ### claude.ai
 
 | | |
 | --- | --- |
-| URL | `https://timon-mcp.hestia-projekt.com/mcp` | <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+| URL | `https://mcp.example/mcp` |
 | Transport | Streamable HTTP, one JSON-RPC message per POST, response `application/json` |
 | Authentication | OAuth 2.1. Discovery from the `401` `resource_metadata`, dynamic client registration, PKCE `S256` only. Choose automatic registration, not a client-id metadata document: this server does not advertise `client_id_metadata_document_supported`. |
 | Redirect | `https://claude.ai/api/mcp/auth_callback` |
 
-Claude's connector page (checked 2026-12-07) requires the protected-resource `resource` to equal the URL you paste, a `401` whose `WWW-Authenticate` carries `resource_metadata`, and `code_challenge_method=S256`. Those three already hold for `/mcp`. The consent page is behind the Ambactos gateway: the account needs the right `timon`, then the person approves the form. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+Claude's connector page (checked 2026-12-07) requires the protected-resource `resource` to equal the URL you paste, a `401` whose `WWW-Authenticate` carries `resource_metadata`, and `code_challenge_method=S256`. Those three already hold for `/mcp` once the proxy sends that path to the standalone host. The consent page is behind the authentication proxy: the account needs the right `timon`, then the person approves the form.
 
 Steps, in claude.ai. This repository cannot click them:
 
 1. Open Settings, then Connectors (on a Team or Enterprise plan: Organization settings, Connectors).
 2. Add a custom connector. If Claude asks for a type, choose Web.
-3. Paste `https://timon-mcp.hestia-projekt.com/mcp`. Do this after the vhost change above. Before that change the same URL lists six tools. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+3. Paste `https://mcp.example/mcp`. Do this after the proxy sends `/mcp` and the OAuth routes to the standalone host. Before that, the same URL lists six tools.
 4. Sign-in method: OAuth. OAuth client: automatic registration (dynamic client registration). Leave the client secret empty.
-5. Claude opens the Ambactos login, then the consent page. Approve. The address must be on `email_allowlist`. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+5. Claude opens the authentication proxy, then the consent page. Approve. The address must be on `email_allowlist`.
 6. Back in the connector, confirm the tool list. A read has `readOnlyHint: true`. A write does not.
 
 A static bearer is the other Claude option (no sign-in, request header `Authorization`). Use it only for a client that cannot complete OAuth. The value is the vault secret, not a string to put in this file.
@@ -231,7 +215,7 @@ A static bearer is the other Claude option (no sign-in, request header `Authoriz
 
 | | |
 | --- | --- |
-| URL | `https://timon-mcp.hestia-projekt.com/mcp` | <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+| URL | `https://mcp.example/mcp` |
 | Transport | Streamable HTTP. ChatGPT also accepts SSE. This server answers `application/json` and accepts `Accept: application/json, text/event-stream`. |
 | Authentication | OAuth, same discovery, dynamic registration, and PKCE `S256` as Claude. `offline_access` is advertised so the session survives the 15-minute access token. |
 | Where | chatgpt.com on the web, Plugins. Not the phone app. |
@@ -241,21 +225,21 @@ OpenAI's help article "Connecting custom MCP servers in ChatGPT" (checked 2026-1
 Steps. This repository cannot click them:
 
 1. Open Plugins. Select the plus button, then Add custom MCP server.
-2. Name it. Under Connection, paste `https://timon-mcp.hestia-projekt.com/mcp` after the vhost change. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+2. Name it. Under Connection, paste `https://mcp.example/mcp` after the proxy sends that path to the standalone host.
 3. Authentication: OAuth. Acknowledge the risk warning. Create as a plugin.
-4. Complete the Ambactos login and the consent page when ChatGPT asks. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+4. Complete the authentication proxy login and the consent page when ChatGPT asks.
 5. Install the plugin. In a new chat, type `@` and select it.
 6. A tool without `readOnlyHint` asks for confirmation before it runs.
 
 ### Grok
 
-The xAI remote-MCP tool (docs.grok.com, checked 2026-12-07) takes `server_url`, `server_label`, and an optional `authorization` token that the API places in the `Authorization` header. Streaming HTTP and SSE are the transports. The API does not run the OAuth dance: the caller passes a token. Grok on the web and the Grok CLI do run OAuth (dynamic registration and PKCE) or a static header. Paste the sheet URL after the vhost change. Before that change the same path lists the six plugin tools, which is not the Grok target.
+The xAI remote-MCP tool (docs.grok.com, checked 2026-12-07) takes `server_url`, `server_label`, and an optional `authorization` token that the API places in the `Authorization` header. Streaming HTTP and SSE are the transports. The API does not run the OAuth dance: the caller passes a token. Grok on the web and the Grok CLI do run OAuth (dynamic registration and PKCE) or a static header. Paste the public URL after the proxy sends that path to the standalone host. Before that, the same path lists the six plugin tools, which is not the Grok target.
 
 | | |
 | --- | --- |
-| URL | `https://timon-mcp.hestia-projekt.com/mcp` | <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+| URL | `https://mcp.example/mcp` |
 | API authentication | `authorization` set to the static bearer. This server accepts `Authorization: Bearer <token>` and ignores a token in the query string. |
-| CLI authentication | OAuth, or a header `Authorization: Bearer <TIMON_MCP_BEARER_TOKEN>`. `<TIMON_MCP_BEARER_TOKEN>` names the vault secret. It is not a value to paste. |
+| CLI authentication | OAuth. A static header is the fallback, and OAuth is the one to use. |
 
 API shape, on `POST https://api.x.ai/v1/responses`. `server_url` below is the fictitious host: paste the sheet URL. The API key is the caller's xAI key, not a value of this repository. No key was present in this environment, so this call was not made:
 
@@ -275,14 +259,16 @@ API shape, on `POST https://api.x.ai/v1/responses`. `server_url` below is the fi
 
 If the API writes that value into the header without a scheme, the server answers 401. Send the header yourself when the client allows `headers` / `extra_headers`: `Authorization: Bearer <TIMON_MCP_BEARER_TOKEN>`.
 
-Grok CLI, after the vhost change. The URL below is the fictitious host: paste the sheet URL.
+Grok CLI. The URL below is the fictitious host: paste the public URL. Omit `--header` to use the CLI's OAuth flow. OAuth is the authentication to use.
+
+`grok mcp add --help` takes `--header` and stores that text. Checked against Grok 1.0.70: a double-quoted `${TIMON_MCP_BEARER_TOKEN}` expands in the shell before Grok sees the argument, so the bearer is written into the config and is visible in the process arguments. Single quotes leave the reference. Grok stores it verbatim and expands `${TIMON_MCP_BEARER_TOKEN}` from the environment when it loads the config. It does not read that name from a file. The shell history keeps the reference, not the bearer:
 
 ```bash
 grok mcp add --transport http timon https://mcp.example/mcp \
-  --header "Authorization: Bearer ${TIMON_MCP_BEARER_TOKEN}"
+  --header 'Authorization: Bearer ${TIMON_MCP_BEARER_TOKEN}'
 ```
 
-Omit the header to use the CLI's OAuth flow instead. The same `Authorization` header is the shape a local CLI (Claude Code, Codex, Cursor) puts in its MCP config. A fictitious host in that file stays `https://mcp.example/mcp`; the deployed URL is the one in the tables above.
+A header that is not a `${VAR}` reference is stored in clear in `~/.grok/config.toml` (`--scope user`) or `./.grok/config.toml` (`--scope project`). To keep the bearer out of that file, set `bearer_token_file` on the server entry to a path Grok can read. Grok reads the file on every request and sends `Authorization: Bearer` plus its contents, with surrounding whitespace trimmed. That key is not a flag of `grok mcp add`. The same `Authorization` header is the shape a local CLI (Claude Code, Codex, Cursor) puts in its MCP config. A fictitious host in that file stays `https://mcp.example/mcp`.
 
 ## Tools
 
