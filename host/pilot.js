@@ -530,16 +530,27 @@ function memoryBody(args) {
   const body = { scope: args.scope, kind: args.kind, text: args.text };
   if (args.tier !== undefined) body.tier = args.tier;
   if (args.scope === 'agent') {
+    if (args.project !== undefined || args.role !== undefined) {
+      throw new PluginMissionError('invalid', 'selector does not match scope');
+    }
     if (typeof args.agent !== 'string') throw new PluginMissionError('invalid', 'agent is invalid');
     body.agent = args.agent;
   } else if (args.scope === 'project') {
+    if (args.agent !== undefined || args.role !== undefined) {
+      throw new PluginMissionError('invalid', 'selector does not match scope');
+    }
     if (typeof args.project !== 'string' || !PROJECT_NAME.test(args.project)) {
       throw new PluginMissionError('invalid', 'project is invalid');
     }
     body.project = args.project;
   } else if (args.scope === 'role') {
+    if (args.agent !== undefined || args.project !== undefined) {
+      throw new PluginMissionError('invalid', 'selector does not match scope');
+    }
     if (typeof args.role !== 'string' || !ROLE_ID.test(args.role)) throw new PluginMissionError('invalid', 'role is invalid');
     body.role = args.role;
+  } else if (args.agent !== undefined || args.project !== undefined || args.role !== undefined) {
+    throw new PluginMissionError('invalid', 'selector does not match scope');
   }
   return body;
 }

@@ -70,7 +70,7 @@ export const MEMORY_TOOLS = [
     name: 'add_memory_rule',
     annotations: IDEMPOTENT_WRITE,
     ...schema(
-      'Adds one memory rule. scope, kind, and text are required. scope agent needs agent, project needs project, role needs role. Optional tier is normal or core. Tier core is copied into every agent prompt on that scope, and scope global with tier core reaches every agent. source is not a parameter. Does not count against the window.',
+      'Adds one memory rule. scope, kind, and text are required. scope agent needs agent, project needs project, role needs role. A selector for another scope is refused. Optional tier is normal or core. Tier core is copied into every agent prompt on that scope, and scope global with tier core reaches every agent. source is not a parameter. Does not count against the window.',
       {
         scope: { type: 'string', pattern: MEMORY_SCOPE.source },
         kind: { type: 'string', pattern: MEMORY_KIND.source },

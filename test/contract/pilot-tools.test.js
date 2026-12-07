@@ -470,6 +470,37 @@ test('a todo list past 200 ideas says so, and a short list does not', async (t) 
   assert.equal(one.total, 1);
 });
 
+test('a memory rule refuses a selector that does not match its scope', async (t) => {
+  const stack = await openStack(t);
+  const before = stack.daemon.requests.length;
+  const cases = [
+    { scope: 'global', kind: 'pitfall', text: 'everywhere', project: 'alpha', tier: 'core' },
+    { scope: 'agent', kind: 'pitfall', text: 'one agent', agent: '_main', project: 'alpha' },
+    { scope: 'project', kind: 'decision', text: 'one project', project: 'alpha', role: 'coder' },
+    { scope: 'role', kind: 'preference', text: 'one role', role: 'coder', agent: 'alpha.coder' },
+  ];
+  for (const args of cases) {
+    const refused = await call(stack, 'add_memory_rule', args);
+    assert.equal(refused.body.result.isError, true, args.scope);
+    assert.equal(refused.body.result.content[0].text, 'selector does not match scope', args.scope);
+  }
+  assert.equal(stack.daemon.requests.length, before);
+
+  const global = await call(stack, 'add_memory_rule', {
+    scope: 'global',
+    kind: 'pitfall',
+    text: 'everywhere',
+    tier: 'core',
+  });
+  assert.equal(global.body.result.isError, false);
+  assert.deepEqual(JSON.parse(stack.daemon.requests.at(-1).bodyText), {
+    scope: 'global',
+    kind: 'pitfall',
+    text: 'everywhere',
+    tier: 'core',
+  });
+});
+
 /**
  * @param {Awaited<ReturnType<typeof openStack>>} stack
  */
