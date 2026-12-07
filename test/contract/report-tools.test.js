@@ -1,0 +1,651 @@
+/**
+ * Vocal briefing. The three tools live on the standalone host. The daemon
+ * plugin does not mount them: that identity cannot see the fleet.
+ */
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { apply } from '../../lib/index.js';
+import { BEARER_SECRET } from '../../lib/constants.js';
+import { TOOLS, validateInput } from '../../lib/mcp/tools.js';
+import { FORM_CANCELLED, localAnswerDefect, planAnswerDefect, questionAnswerDefect } from '../../host/answers.js';
+import { DECISION_TOOLS } from '../../host/decision-tools.js';
+import { KANBAN_TOOLS } from '../../host/kanban-tools.js';
+import { MISSION_TOOLS } from '../../host/mission-tools.js';
+import { CARD_ID } from '../../host/permissions.js';
+import {
+  GITHUB_SENTENCE,
+  REPORT_TTL_MS,
+  parseGhPulls,
+  parseSince,
+  speakable,
+  spokenLeak,
+} from '../../host/report.js';
+import { REPORT_TOOLS } from '../../host/report-tools.js';
+import { createFakeCtx } from '../helpers/fake-ctx.js';
+import { FAKE_ACCOUNT_EMAIL, FAKE_ACCOUNT_ID } from '../helpers/fake-daemon.js';
+import { openStack } from '../helpers/standalone.js';
+
+const QUESTION_ID = '11111111-1111-4111-8111-111111111111';
+const PLAN_ID = '22222222-2222-4222-8222-222222222222';
+const APPROVAL_ID = '33333333-3333-4333-8333-333333333333';
+const EXTRA_ID = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+const FREE_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const MULTI_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const CARD_LEAK = 'secret-card-body';
+const DIRTY_TITLE = 'Reprise abcdef1234567890 https://github.com/acme/repo timon/task/secret /secret/cwd';
+
+const RUNNERS = new Map(
+  [...TOOLS, ...KANBAN_TOOLS, ...DECISION_TOOLS, ...MISSION_TOOLS].map((tool) => [tool.name, tool]),
+);
+
+test('spoken text drops identifiers on every call', () => {
+  const now = 1_000_000_000_000;
+  const dirty = 'voir https://example.test/a et abcdef1 et timon/task/x et 11111111-1111-4111-8111-111111111111 /secret/cwd';
+  assert.equal(speakable(dirty), speakable(dirty));
+  assert.equal(spokenLeak(dirty), true);
+  assert.equal(spokenLeak(dirty), true);
+  const clean = speakable(dirty);
+  assert.equal(clean.includes('http'), false);
+  assert.equal(clean.includes('abcdef1'), false);
+  assert.equal(clean.includes('timon/'), false);
+  assert.equal(clean.includes('/secret'), false);
+  assert.equal(spokenLeak('Voici le bilan. Point 1, urgent, projet Alpha.'), false);
+  assert.equal(speakable('bearer abc'), '');
+  assert.equal(speakable('a'.repeat(32)), '');
+  assert.equal(parseSince(undefined, now), now - 24 * 60 * 60 * 1000);
+  assert.equal(parseSince('2h', now), now - 2 * 60 * 60 * 1000);
+  assert.equal(parseSince('90m', now), now - 90 * 60 * 1000);
+  assert.equal(parseSince('1d', now), now - 24 * 60 * 60 * 1000);
+  assert.equal(parseSince('2026-12-07T00:00:00.000Z', now), Date.parse('2026-12-07T00:00:00.000Z'));
+  assert.throws(() => parseSince('0h', now));
+  assert.throws(() => parseSince('nope', now));
+});
+
+test('colored gh output stays a pull list and is not an outage', () => {
+  const raw = JSON.stringify([
+    {
+      number: 12,
+      title: 'Ajouter le bilan',
+      isDraft: false,
+      reviewDecision: 'APPROVED',
+      mergeStateStatus: 'CLEAN',
+      statusCheckRollup: [{ conclusion: 'SUCCESS' }],
+      url: 'https://github.com/acme/repo/pull/12',
+    },
+    {
+      number: 4,
+      title: 'Relire',
+      isDraft: false,
+      reviewDecision: 'REVIEW_REQUIRED',
+      mergeStateStatus: 'BLOCKED',
+      statusCheckRollup: [],
+    },
+    {
+      number: 9,
+      title: 'Brouillon',
+      isDraft: true,
+      reviewDecision: 'APPROVED',
+      mergeStateStatus: 'CLEAN',
+      statusCheckRollup: [],
+    },
+    {
+      number: 7,
+      title: 'Sale',
+      isDraft: false,
+      reviewDecision: 'APPROVED',
+      mergeStateStatus: 'DIRTY',
+      statusCheckRollup: [],
+    },
+  ]);
+  const colored = raw.replaceAll('Ajouter', '\u001b[1;38mAjouter\u001b[m');
+  const parsed = parseGhPulls(colored);
+  assert.equal(parsed.error, false);
+  assert.deepEqual(parsed.pulls, [
+    { number: 12, title: 'Ajouter le bilan', ready: true },
+    { number: 4, title: 'Relire', ready: false },
+  ]);
+  assert.equal(JSON.stringify(parsed).includes('https://'), false);
+  assert.equal(parseGhPulls('not json').error, true);
+  assert.equal(parseGhPulls('not json').pulls.length, 0);
+});
+
+test('the briefing speaks priorities, keeps handles, and walks the decision queue', async (t) => {
+  const cards = {
+    [QUESTION_ID]: questionCard(QUESTION_ID, 'alpha.coder', 'Faut-il livrer ?', ['oui', 'non']),
+    [PLAN_ID]: planCard(PLAN_ID),
+    [APPROVAL_ID]: approvalCard(APPROVAL_ID, 'beta.reviewer'),
+  };
+  const stack = await openStack(t, {
+    github: async () => ({
+      pulls: [
+        { slug: 'alpha', number: 12, title: 'Ajouter le bilan', ready: true },
+        { slug: 'beta', number: 4, title: 'Relire le journal', ready: false },
+      ],
+      unavailable: false,
+    }),
+  });
+  for (const card of Object.values(cards)) stack.daemon.permissions.set(card.id, card);
+  stack.daemon.missions.set('failmiss01', {
+    id: 'failmiss01',
+    agent_name: 'alpha.coder',
+    status: 'failed',
+    title: DIRTY_TITLE,
+    started_at: 1_700_000_000_000,
+    ended_at: Date.now(),
+    running: false,
+  });
+  stack.daemon.tasks.set('blocktask01', {
+    id: 'blocktask01',
+    title: 'Corriger le passage https://example.test/x',
+    status: 'BLOCKED',
+    agent_name: 'alpha.coder',
+    project: 'alpha',
+    type: 'code',
+    priority: 1,
+    deps: '[]',
+    created_at: 30,
+    updated_at: 31,
+  });
+
+  const first = await callOk(stack, 'activity_report', { scope: 'global', slug: 'beta' });
+  const expected = [
+    'Voici le bilan.',
+    'Trois décisions attendent, une mission est en échec, une tâche est bloquée, une demande de fusion est prête, quatre travaux sont en cours.',
+    'Point 1, urgent, projet Alpha. Une question attend une réponse : Faut-il livrer ?.',
+    'Point 2, urgent, projet Alpha. Un chantier attend un go : Build the journal.',
+    'Point 3, urgent, projet Beta. Une autorisation attend un choix.',
+    'Point 4, urgent, projet Alpha. Une mission est en échec : Reprise.',
+    'Point 5, urgent, projet Alpha. Une tâche est bloquée : Corriger le passage.',
+    'Point 6, important, projet Alpha. Une demande de fusion est prête : Ajouter le bilan.',
+    'Et cinq autres points.',
+    'Trois décisions vous attendent ; dites « décision suivante ».',
+  ].join(' ');
+  assert.equal(first.spoken, expected);
+  assert.equal(spokenLeak(first.spoken), false);
+  assertNoSecret(first.spoken);
+  assert.equal(first.spoken.includes('ephmission01'), false);
+  assert.equal(first.spoken.includes('blocktask01'), false);
+  assert.equal(first.spoken.includes('numéro'), false);
+  assert.equal(first.items.length, 11);
+  assert.deepEqual(first.items.map((item) => item.kind), [
+    'question', 'series_plan', 'approval', 'mission_failed', 'task_blocked',
+    'pr_ready', 'pr_review', 'mission_running', 'mission_running', 'task_pending', 'task_pending',
+  ]);
+  assert.deepEqual(first.items.map((item) => item.handle), [
+    'point-1', 'point-2', 'point-3', 'point-4', 'point-5',
+    'point-6', 'point-7', 'point-8', 'point-9', 'point-10', 'point-11',
+  ]);
+  assert.deepEqual(first.items.map((item) => item.priority), [
+    'urgent', 'urgent', 'urgent', 'urgent', 'urgent',
+    'important', 'important', 'info', 'info', 'info', 'info',
+  ]);
+  assert.equal(first.counts.totals.decisions, 3);
+  assert.equal(first.counts.totals.failed, 1);
+  assert.equal(first.counts.totals.blocked, 1);
+  assert.equal(first.counts.totals.ready, 1);
+  assert.equal(first.counts.totals.review, 1);
+  assert.equal(first.counts.totals.active, 4);
+  assert.equal(first.counts.totals.done, 0);
+  assert.equal(first.counts.totals.points, 11);
+  assert.equal(first.counts.projects.alpha.decisions, 2);
+  assert.equal(first.counts.projects.beta.decisions, 1);
+  assert.equal(first.counts.projects.pilot.active, 2);
+  for (const item of first.items) {
+    assert.equal(Object.hasOwn(item, 'object_key'), false);
+    assert.equal(item.workspace === null || item.workspace === 'desk', true);
+    assert.equal(spokenLeak(`${item.title_spoken} ${item.why}`), false);
+    assertNoSecret(JSON.stringify({
+      title: item.title_spoken,
+      why: item.why,
+      labels: item.actions.map((action) => action.label_spoken),
+    }));
+    for (const action of item.actions) assertAction(action, cards);
+  }
+  const ready = first.items.find((item) => item.kind === 'pr_ready');
+  assert.equal(ready.actions[0].tool, 'ask_main');
+  assert.equal(ready.actions[0].arguments.project, 'alpha');
+  assert.match(ready.actions[0].arguments.message, /numéro 12/);
+  assert.equal(ready.actions[0].arguments.mission_id, undefined);
+  const running = first.items.filter((item) => item.kind === 'mission_running');
+  assert.deepEqual(running.map((item) => item.actions[0].arguments.mission_id).sort(), ['badagentmis01', 'ephmission01']);
+
+  const again = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.deepEqual(again.items.map((item) => item.handle), first.items.map((item) => item.handle));
+
+  const alpha = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  assert.deepEqual(alpha.items.map((item) => item.handle), ['point-1', 'point-2', 'point-4', 'point-5', 'point-6', 'point-10', 'point-11']);
+  assert.match(alpha.spoken, /Point 1, urgent, projet Alpha/);
+  assert.match(alpha.spoken, /Point 4, urgent, projet Alpha/);
+  assert.equal(alpha.spoken.includes('Point 3'), false);
+  assert.equal(alpha.spoken.includes('projet Beta'), false);
+  assert.equal(alpha.spoken.includes('le pilote'), false);
+  assert.match(alpha.spoken, /Deux décisions vous attendent/);
+  const desk = await callOk(stack, 'activity_report', { scope: 'workspace', slug: 'Desk' });
+  assert.equal(desk.items.some((item) => item.handle === 'point-3'), true);
+  assert.equal(desk.items.some((item) => item.project === null), false);
+  assert.match(desk.spoken, /projet Beta/);
+  assert.equal(desk.spoken.includes('le pilote'), false);
+
+  const empty = await callOk(stack, 'activity_report', { scope: 'project', slug: 'nosuch' });
+  assert.match(empty.spoken, /Rien à signaler sur la période/);
+  assert.match(empty.spoken, /Aucune décision ne vous attend/);
+  assert.equal(empty.spoken.includes(GITHUB_SENTENCE), false);
+  assert.equal(empty.items.length, 0);
+
+  const next = await callOk(stack, 'next_decision', {});
+  assert.equal(next.handle, 'point-1');
+  assert.equal(next.remaining, 3);
+  assert.deepEqual(next.options.map((option) => option.key), ['un', 'deux', 'annuler']);
+  assert.equal(
+    next.spoken,
+    'Décision 1 sur 3, projet Alpha. Une question attend une réponse. Options : un, oui ; deux, non ; annuler, annuler.',
+  );
+  assert.equal(spokenLeak(next.spoken), false);
+
+  const leaked = await call(stack, 'decide', { handle: 'point-1', choice: 'un', comment: 'bearer leaked-token' });
+  assert.equal(leaked.body.result.isError, true);
+  assert.match(leaked.body.result.content[0].text, /comment is invalid/);
+  const still = await callOk(stack, 'next_decision', {});
+  assert.equal(still.handle, 'point-1');
+  assert.equal(still.remaining, 3);
+
+  const answered = await callOk(stack, 'decide', { handle: 'point-1', choice: 'un' });
+  assert.equal(answered.spoken, 'C\'est répondu.');
+  assert.equal(answered.next.handle, 'point-2');
+  assert.equal(answered.next.remaining, 2);
+  assert.match(answered.next.spoken, /^Décision 1 sur 2, projet Alpha\. Un chantier attend un go/);
+  assert.equal(answered.spoken.includes('Décision'), false);
+
+  const launched = await callOk(stack, 'decide', { handle: 'point-2', choice: 'lancer' });
+  assert.equal(launched.spoken, 'Le chantier est lancé.');
+  assert.equal(launched.next.handle, 'point-3');
+  assert.equal(launched.next.remaining, 1);
+  assert.match(launched.next.spoken, /^Décision 1 sur 1, projet Beta\. Une autorisation attend un choix/);
+
+  const denied = await callOk(stack, 'decide', { handle: 'point-3', choice: 'deux', comment: 'trop risqué' });
+  assert.equal(denied.spoken, 'C\'est refusé.');
+  assert.equal(denied.next.spoken, 'Plus aucune décision.');
+  assert.equal(denied.next.handle, null);
+  assert.equal(denied.next.remaining, 0);
+  assert.deepEqual(denied.next.options, []);
+
+  const after = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.equal(after.items.some((item) => item.handle === 'point-1'), false);
+  assert.equal(after.items.some((item) => item.handle === 'point-4'), true);
+  assert.equal(after.counts.totals.decisions, 0);
+
+  const extra = questionCard(EXTRA_ID, 'alpha.coder', 'Un autre choix ?', ['continuer', 'attendre']);
+  stack.daemon.permissions.set(extra.id, extra);
+  const grown = await callOk(stack, 'activity_report', { scope: 'global' });
+  const added = grown.items.find((item) => item.title_spoken === 'Un autre choix ?');
+  assert.equal(added.handle, 'point-12');
+  assert.equal(grown.items.find((item) => item.kind === 'mission_failed').handle, 'point-4');
+
+  const follow = await callOk(stack, 'next_decision', { scope: 'project', slug: 'alpha' });
+  assert.equal(follow.handle, 'point-12');
+  assert.equal(follow.remaining, 1);
+  const cancelled = await callOk(stack, 'decide', { handle: 'point-12', choice: 'annuler', scope: 'project', slug: 'alpha' });
+  assert.equal(cancelled.spoken, 'C\'est annulé.');
+  assert.equal(cancelled.next.spoken, 'Plus aucune décision.');
+
+  const relanced = await callOk(stack, 'decide', { handle: 'point-5', choice: 'relancer' });
+  assert.equal(relanced.spoken, 'La tâche est relancée.');
+  assert.equal(stack.daemon.tasks.get('blocktask01').status, 'PENDING');
+  const hidden = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.equal(hidden.items.some((item) => item.handle === 'point-5'), false);
+
+  const missing = await call(stack, 'decide', { handle: 'point-99', choice: 'un' });
+  assert.equal(missing.body.result.isError, true);
+  assert.match(missing.body.result.content[0].text, /unknown handle/);
+  const badChoice = await call(stack, 'decide', { handle: 'point-4', choice: 'annuler' });
+  assert.equal(badChoice.body.result.isError, true);
+  assert.match(badChoice.body.result.content[0].text, /unknown choice/);
+  const upper = await call(stack, 'decide', { handle: 'point-4', choice: 'Lancer' });
+  assert.equal(upper.body.error.code, -32602);
+
+  const resolves = stack.daemon.requests.filter((row) => row.method === 'POST' && row.path.endsWith('/resolve'));
+  assert.deepEqual(resolves.map((row) => JSON.parse(row.bodyText)), [
+    { behavior: 'allow', updatedInput: { answers: { 'Faut-il livrer ?': 'oui' } } },
+    { behavior: 'allow', updatedInput: { plan: { mode: 'kanban-full', roles: {} } } },
+    { behavior: 'deny', message: 'trop risqué' },
+    { behavior: 'deny', message: FORM_CANCELLED },
+  ]);
+  const journal = stack.host.ctx.sql.prepare(
+    'SELECT id, type, status, decided_by, relayed_by FROM host_decisions ORDER BY created_at ASC, id ASC',
+  ).all().map((row) => ({ ...row }));
+  assert.deepEqual(journal, [
+    { id: QUESTION_ID, type: 'question', status: 'answered', decided_by: FAKE_ACCOUNT_ID, relayed_by: 'static:hermes' },
+    { id: PLAN_ID, type: 'series_plan', status: 'answered', decided_by: FAKE_ACCOUNT_ID, relayed_by: 'static:hermes' },
+    { id: APPROVAL_ID, type: 'approval', status: 'deny', decided_by: FAKE_ACCOUNT_ID, relayed_by: 'static:hermes' },
+    { id: EXTRA_ID, type: 'question', status: 'cancelled', decided_by: FAKE_ACCOUNT_ID, relayed_by: 'static:hermes' },
+  ]);
+  const missions = stack.host.ctx.sql.prepare('SELECT COUNT(*) AS n FROM host_missions').get();
+  assert.equal(missions.n, 0);
+  const trace = JSON.stringify({ logs: stack.logs, journal: stack.journal });
+  assert.equal(trace.includes(CARD_LEAK), false);
+  assert.equal(trace.includes(FAKE_ACCOUNT_EMAIL), false);
+  assert.equal(trace.includes('/secret'), false);
+  assert.equal(trace.includes('FULL PROMPT'), false);
+  assert.equal(trace.includes('SECRET SPEECH'), false);
+  assert.equal(trace.includes(stack.token), false);
+  assert.equal(trace.includes(stack.bearer), false);
+});
+
+test('a hex project name is not spoken', async (t) => {
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  stack.daemon.projects.set('cafe123', {
+    slug: 'cafe123',
+    name: 'abcdef1234567',
+    workspace: 'desk',
+    cwd: '/secret/cafe123',
+    status: 'active',
+  });
+  stack.daemon.tasks.set('cafetask1', {
+    id: 'cafetask1',
+    title: 'Suivre le fil',
+    status: 'BLOCKED',
+    agent_name: 'alpha.coder',
+    project: 'cafe123',
+    type: 'code',
+    priority: 1,
+    deps: '[]',
+    created_at: 1,
+    updated_at: 1,
+  });
+  const report = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.match(report.spoken, /Point 1, urgent, projet ce projet\. Une tâche est bloquée : Suivre le fil\./);
+  assert.equal(report.spoken.includes('cafe123'), false);
+  assert.equal(report.spoken.includes('abcdef1234567'), false);
+  assert.equal(spokenLeak(report.spoken), false);
+  assert.equal(report.items[0].project, 'cafe123');
+});
+
+test('github staying silent still returns the briefing', async (t) => {
+  const stack = await openStack(t, {
+    github: async () => ({
+      pulls: [{ slug: 'alpha', number: 3, title: 'Garder le fil', ready: false }],
+      unavailable: true,
+    }),
+  });
+  const report = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.equal(report.spoken.includes(GITHUB_SENTENCE), true);
+  assert.equal(report.items.some((item) => item.kind === 'pr_review' && item.title_spoken === 'Garder le fil'), true);
+  assert.equal(report.items.some((item) => item.kind === 'mission_running'), true);
+  assert.equal(spokenLeak(report.spoken), false);
+  const required = await call(stack, 'activity_report', { scope: 'workspace' });
+  assert.equal(required.body.result.isError, true);
+  assert.match(required.body.result.content[0].text, /slug is required/);
+  const badSince = await call(stack, 'activity_report', { scope: 'global', since: '0h' });
+  assert.equal(badSince.body.result.isError, true);
+  assert.match(badSince.body.result.content[0].text, /since is invalid/);
+  const badSlug = await call(stack, 'activity_report', { scope: 'project', slug: 'NoSuch' });
+  assert.equal(badSlug.body.result.isError, true);
+  assert.match(badSlug.body.result.content[0].text, /slug is invalid/);
+});
+
+test('an unreachable daemon is an error and not an invented briefing', async (t) => {
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  stack.daemon.failNext({ status: 500, path: '/api/projects' });
+  const failed = await call(stack, 'activity_report', { scope: 'global' });
+  assert.equal(failed.body.result.isError, true);
+  assert.match(failed.body.result.content[0].text, /daemon is unreachable/);
+  assert.equal(failed.body.result.content[0].text.includes('Voici le bilan'), false);
+  const recovered = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.match(recovered.spoken, /Voici le bilan/);
+});
+
+test('a free-text question and a multi-question form stay speakable', async (t) => {
+  const free = questionCard(FREE_ID, 'alpha.coder', 'Quelle suite ?', []);
+  const multi = questionCard(MULTI_ID, 'alpha.coder', 'Quelles parties ?', ['api', 'ui']);
+  multi.input.questions.push({
+    question: 'Quel public ?',
+    options: [{ label: 'interne' }, { label: 'public' }],
+  });
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  stack.daemon.permissions.set(free.id, free);
+  stack.daemon.permissions.set(multi.id, multi);
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  const freeItem = report.items.find((item) => item.title_spoken === 'Quelle suite ?');
+  const multiItem = report.items.find((item) => item.title_spoken === 'Quelles parties ?');
+  assert.deepEqual(freeItem.actions.map((action) => action.label_spoken), ['annuler']);
+  assert.equal(freeItem.actions[0].arguments.cancel, true);
+  assert.deepEqual(multiItem.actions.map((action) => action.arguments.cancel), [true]);
+  const next = await callOk(stack, 'next_decision', { scope: 'project', slug: 'alpha' });
+  assert.equal(next.handle, freeItem.handle);
+  assert.deepEqual(next.options.map((option) => option.key), ['texte', 'annuler']);
+  const missing = await call(stack, 'decide', { handle: freeItem.handle, choice: 'texte' });
+  assert.equal(missing.body.result.isError, true);
+  assert.match(missing.body.result.content[0].text, /a comment is required/);
+  assert.equal((await callOk(stack, 'next_decision', { scope: 'project', slug: 'alpha' })).handle, freeItem.handle);
+  const said = await callOk(stack, 'decide', {
+    handle: freeItem.handle,
+    choice: 'texte',
+    comment: 'on livre demain',
+  });
+  assert.equal(said.spoken, 'C\'est répondu.');
+  assert.equal(said.next.handle, multiItem.handle);
+  assert.deepEqual(said.next.options.map((option) => option.key), ['annuler']);
+  const closed = await callOk(stack, 'decide', { handle: multiItem.handle, choice: 'annuler' });
+  assert.equal(closed.spoken, 'C\'est annulé.');
+  assert.equal(closed.next.spoken, 'Plus aucune décision.');
+  const answer = stack.daemon.requests.find((row) => row.path === `/api/permissions/${FREE_ID}/resolve`);
+  assert.deepEqual(JSON.parse(answer.bodyText), {
+    behavior: 'allow',
+    updatedInput: { answers: { 'Quelle suite ?': 'on livre demain' } },
+  });
+});
+
+test('handles expire with the briefing session and the number can be reused', async (t) => {
+  let clock = Date.now();
+  const stack = await openStack(t, {
+    now: () => clock,
+    github: async () => ({ pulls: [], unavailable: false }),
+  });
+  stack.daemon.permissions.set(QUESTION_ID, questionCard(QUESTION_ID, 'alpha.coder', 'Faut-il livrer ?', ['oui', 'non']));
+  stack.daemon.permissions.set(APPROVAL_ID, approvalCard(APPROVAL_ID, 'beta.reviewer'));
+  const first = await callOk(stack, 'next_decision', {});
+  assert.equal(first.handle, 'point-1');
+  const second = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.equal(second.items[1].handle, 'point-2');
+  assert.equal(second.items[1].kind, 'approval');
+  await callOk(stack, 'decide', { handle: 'point-1', choice: 'un' });
+  clock += REPORT_TTL_MS + 1000;
+  const reused = await callOk(stack, 'next_decision', {});
+  assert.equal(reused.handle, 'point-1');
+  assert.match(reused.spoken, /projet Beta/);
+  assert.equal(reused.spoken.includes('Faut-il livrer'), false);
+});
+
+test('the daemon plugin does not mount the vocal tools', async (t) => {
+  for (const name of ['activity_report', 'next_decision', 'decide']) {
+    assert.equal(TOOLS.some((tool) => tool.name === name), false);
+  }
+  for (const tool of REPORT_TOOLS) {
+    assert.equal(tool.inputSchema.additionalProperties, false);
+    assert.equal(tool.inputSchema.type, 'object');
+  }
+  assert.equal(REPORT_TOOLS.find((tool) => tool.name === 'decide').needsCaller, true);
+  assert.equal(REPORT_TOOLS.find((tool) => tool.name === 'activity_report').description.includes('Absent inside the daemon'), true);
+
+  const bearer = 'plugin-bearer-token-0123456789abcd';
+  const opened = await createFakeCtx({
+    id: 'timon-mcp',
+    secrets: { [BEARER_SECRET]: bearer },
+    settings: {
+      public_url: 'https://mcp.example',
+      issuer: 'https://mcp.example',
+      resource: 'https://mcp.example/mcp',
+    },
+  });
+  t.after(() => opened.close());
+  apply(opened.ctx);
+  const response = await fetch(`${opened.baseUrl}/api/plugins/timon-mcp/mcp`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${bearer}`,
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'activity_report', arguments: { scope: 'global' } },
+    }),
+  });
+  const body = await response.json();
+  assert.equal(body.result.isError, true);
+  assert.equal(body.result.content[0].text, 'unknown tool');
+  assert.equal(opened.state.calls.length, 0);
+});
+
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ * @param {string} name
+ * @param {Record<string, unknown>} args
+ */
+async function call(stack, name, args) {
+  const response = await fetch(`${stack.host.baseUrl}/api/plugins/timon-mcp/mcp`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${stack.bearer}`,
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    }),
+  });
+  const text = await response.text();
+  return { httpStatus: response.status, text, body: JSON.parse(text) };
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ * @param {string} name
+ * @param {Record<string, unknown>} args
+ */
+async function callOk(stack, name, args) {
+  const sent = await call(stack, name, args);
+  assert.equal(sent.body.result?.isError, false, sent.text);
+  return sent.body.result.structuredContent;
+}
+
+/**
+ * @param {string} text
+ */
+function assertNoSecret(text) {
+  assert.equal(text.includes(CARD_LEAK), false);
+  assert.equal(text.includes(FAKE_ACCOUNT_EMAIL), false);
+  assert.equal(text.includes('/secret'), false);
+  assert.equal(text.includes('https://'), false);
+  assert.equal(text.includes('FULL PROMPT'), false);
+  assert.equal(text.includes('SECRET SPEECH'), false);
+  assert.equal(text.includes('timon/'), false);
+  assert.equal(spokenLeak(text), false, text);
+}
+
+/**
+ * @param {{ tool: string, arguments: Record<string, unknown>, label_spoken: string }} action
+ * @param {Record<string, Record<string, unknown>>} cards
+ */
+function assertAction(action, cards) {
+  const tool = RUNNERS.get(action.tool);
+  assert.ok(tool, action.tool);
+  const validated = validateInput(tool.inputSchema, action.arguments);
+  assert.equal(validated.ok, true, validated.ok ? '' : validated.message);
+  assert.equal(action.label_spoken.length > 0, true);
+  const args = action.arguments;
+  if (action.tool === 'answer_question') {
+    assert.equal(localAnswerDefect(args), null);
+    const card = cards[args.id];
+    if (args.answers) assert.equal(questionAnswerDefect(card, { answers: args.answers }), null);
+    if (args.plan) assert.equal(planAnswerDefect(card, args.plan), null);
+    assert.equal(CARD_ID.test(args.id), true);
+  }
+  if (action.tool === 'resolve_approval') {
+    assert.equal(args.behavior === 'allow' || args.behavior === 'deny', true);
+    assert.equal(args.message, undefined);
+    assert.equal(CARD_ID.test(args.id), true);
+  }
+  if (action.tool === 'ask_main') {
+    assert.equal(typeof args.project, 'string');
+    assert.equal(args.mission_id, undefined);
+  }
+  if (action.tool === 'move_task') {
+    assert.equal(args.status, 'PENDING');
+    assert.equal(args.reason, undefined);
+  }
+}
+
+/**
+ * @param {string} id
+ * @param {string} agent
+ * @param {string} text
+ * @param {string[]} labels
+ */
+function questionCard(id, agent, text, labels) {
+  return {
+    id,
+    mission_id: 'foreignmission01',
+    agent,
+    tool_name: 'ask_user',
+    tool_use_id: CARD_LEAK,
+    created_at: 1000,
+    timeout_ms: 1000,
+    input: {
+      leak: CARD_LEAK,
+      questions: [
+        {
+          question: text,
+          header: 'Choix',
+          ...(labels.length > 0 ? { options: labels.map((label) => ({ label, description: CARD_LEAK })) } : {}),
+        },
+      ],
+    },
+  };
+}
+
+/**
+ * @param {string} id
+ */
+function planCard(id) {
+  return {
+    id,
+    mission_id: 'foreignmission01',
+    agent: 'alpha.coder',
+    tool_name: 'ask_user',
+    tool_use_id: CARD_LEAK,
+    created_at: 2000,
+    timeout_ms: 1000,
+    input: {
+      leak: CARD_LEAK,
+      form: {
+        kind: 'series_plan',
+        chantier: 'Build the journal',
+        volets: [{ title: 'Write', description: 'code', group: 'core' }],
+      },
+    },
+  };
+}
+
+/**
+ * @param {string} id
+ * @param {string} agent
+ */
+function approvalCard(id, agent) {
+  return {
+    id,
+    mission_id: 'foreignmission01',
+    agent,
+    tool_name: 'bash',
+    tool_use_id: CARD_LEAK,
+    input: { command: `echo ${CARD_LEAK}`, leak: FAKE_ACCOUNT_EMAIL },
+    shell_command: CARD_LEAK,
+    created_at: 3000,
+    timeout_ms: 1000,
+  };
+}
