@@ -136,7 +136,7 @@ Ce journal est la trace exigée par #10 et #17. L'événement daemon reste l'aut
 
 ## Permissions de manifeste
 
-**Aucune permission nouvelle.** Sur la piste B le daemon ne consulte pas le manifeste du plugin : le jeton daemon passe, et la liste fermée est la borne. Déclarer `missions:transcript`, `questions:answer`, `pipelines:run` ou `agents:read` maintenant donnerait ces droits au plugin le jour où il est chargé, sans que le code de `lib/` s'en serve.
+Le lot 1 de #33 déclare `missions:transcript` et `events:subscribe` : `apply()` s'abonne à `event` et à `turn_complete` pour le texte du dernier tour. L'hôte autonome n'appelle pas ces façades. Sur la piste B le daemon ne consulte pas le manifeste du plugin : le jeton daemon passe, et la liste fermée est la borne. Déclarer `questions:answer`, `pipelines:run` ou `agents:read` sans un appel de `lib/` donnerait ces droits au plugin le jour où il est chargé, sans que le code s'en serve.
 
 L'invariant de `AGENTS.md` (« aucun droit `agents:*` ») n'a pas à être amendé ici. L'amendement annoncé par #14 (`agents:read` seul) attend un appel réel à `ctx.agents`.
 
@@ -144,11 +144,11 @@ Les noms cités par les sous-issues restent la carte de ce qu'il faudra déclare
 
 | Issue | Déjà déclarées, inchangées | À déclarer seulement avec un appel `ctx.*` | À ne pas déclarer |
 | --- | --- | --- | --- |
-| #12 | `missions:read`, `missions:control`, `missions:spawn` | `missions:transcript` | `missions:stop` n'est pas une permission de plugin. C'est un droit de compte, contrôlé sur `POST /api/stop`. Le job de plugin saute ce contrôle ; le jeton daemon le passe parce qu'il est superadmin. |
+| #12 | `missions:read`, `missions:control`, `missions:spawn`, `missions:transcript` | — | `missions:stop` n'est pas une permission de plugin. C'est un droit de compte, contrôlé sur `POST /api/stop`. Le job de plugin saute ce contrôle ; le jeton daemon le passe parce qu'il est superadmin. `missions:transcript` est déclaré pour l'événement `event` (#33), pas pour `search` ni `summarize`. |
 | #13 | `kanban:read`, `kanban:write` | — | `kanban:read:project` (lecture d'un job sur des projets accordés dans `pluginPolicy.kanban.projects`). `kanban:delete`. |
 | #14 | — | `projects:read`, `agents:read`, `messages:send` | `agents:manage`, `agents:privileged-config`, `agents:docs:*`, `agents:export`, `messages:read` tant qu'aucun outil ne lit l'inbox. |
 | #15 | — | `pipelines:read`, `pipelines:run`, `workflows:read`, `workflows:run`, `routines:read` | `pipelines:write`, `routines:write`, `workflows` hors lecture et lancement. `pipelines:run` et `workflows:run` sont sensibles : elles ne s'ajoutent qu'avec l'appel. |
-| #16 | `settings`, `secrets:read` | `events:subscribe` et `questions:read`, le jour où le plugin chargé s'abonne | Une permission `approvals:*` : elle n'existe pas dans `PLUGIN_PERMISSIONS` (`dist/plugins/manifest.js`). La déclaration serait refusée. |
+| #16 | `settings`, `secrets:read`, `events:subscribe` | `questions:read`, le jour où le plugin chargé lit les questions | Une permission `approvals:*` : elle n'existe pas dans `PLUGIN_PERMISSIONS` (`dist/plugins/manifest.js`). La déclaration serait refusée. `events:subscribe` sert à `turn_complete` et `event` (#33). Il ne voit pas les cartes Allow / Deny. |
 | #17 | `storage:sql` (le journal) | `questions:read`, `questions:answer` le jour où `ctx.questions` est appelé | `questions:answer` ne donne pas les Allow / Deny. Pas de permission inventée en attendant #80. |
 
 `http:public` reste les sept chemins actuels. Le plafond est dix (`dist/plugins/public-paths.js`, lignes 4-8). On n'y ajoute pas la route d'identité : une route d'identité non publique, sans jeton délégué, ne ferait que 401 pour Hermes.
@@ -201,6 +201,6 @@ keeps the daemon-token inside its loopback host and a closed route list.
 ## Conséquences pour la suite
 
 - #12 à #15 élargissent `host/daemon.js` et la projection de `host/facades.js`, avec la fenêtre de quota existante sur chaque appel qui lance un agent. Les tests de contrat refusent une méthode ou un chemin hors liste, un corps hors liste blanche, et un appel sans bearer du plugin.
-- #16 sonde `GET /api/permissions` depuis l'hôte. Pas d'`events:subscribe` tant que le plugin n'est pas chargé.
+- #16 sonde `GET /api/permissions` depuis l'hôte. `events:subscribe` est déclaré pour le plugin chargé (#33). L'hôte ne s'abonne pas au bus : son `events.on` ne relaie rien.
 - #17 ajoute les deux routes de permission, le corps étroit décrit ici, et le journal `decided_by` / `relayed_by`. Elle ne déclare pas de permission de manifeste.
 - Le job runner de `lib/mcp/job-runner.js` reste en place pour `POST /mcp` public. Le retirer sur cette route rendrait le visiteur anonyme et ouvrirait toutes les missions.
