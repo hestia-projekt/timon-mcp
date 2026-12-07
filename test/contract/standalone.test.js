@@ -18,7 +18,6 @@ const PREFIX = '/api/plugins/timon-mcp';
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
 const FORBIDDEN = [
-  ['DELETE', '/api/tasks/abc'],
   ['GET', '/api/agents/abc/config'],
   ['PUT', '/api/agents/abc/config'],
   ['GET', '/api/secrets'],
@@ -26,8 +25,9 @@ const FORBIDDEN = [
   ['GET', '/api/plugins'],
   ['POST', '/api/plugins'],
   ['DELETE', '/api/plugins/timon-mcp'],
-  ['POST', '/api/missions/abc/fork'],
-  ['POST', '/api/missions/abc/summarize'],
+  ['POST', '/api/missions/search'],
+  ['GET', '/api/missions/search/reindex'],
+  ['DELETE', '/api/missions/search'],
   ['POST', '/api/missions/abc/backend'],
   ['POST', '/api/missions/abc/messages'],
   ['GET', '/api/missions/abc/stream'],
@@ -38,7 +38,6 @@ const FORBIDDEN = [
   ['GET', '/api/missions/abc/messages/%2e%2e'],
   ['DELETE', '/api/missions/abc/messages/1'],
   ['GET', '/api/missions/latest'],
-  ['GET', '/api/missions/search'],
   ['GET', '/api/missions?limit=1'],
   ['PUT', '/api/stop'],
   ['GET', '/api/stop'],
@@ -88,8 +87,6 @@ const FORBIDDEN = [
   ['POST', '/api/pipelines'],
   ['PUT', '/api/pipelines/pipe-1'],
   ['DELETE', '/api/pipelines/pipe-1'],
-  ['POST', '/api/routines'],
-  ['PUT', '/api/routines/routine-1'],
   ['DELETE', '/api/routines/routine-1'],
   ['POST', '/api/workflows'],
   ['PUT', '/api/workflows/wf-1'],
@@ -102,6 +99,24 @@ const FORBIDDEN = [
   ['GET', '/api/pipelines?limit=1'],
   ['GET', '/api/pipelines/ab%2fcd'],
   ['GET', '/api/workflows/%2e%2e'],
+  ['DELETE', '/api/trace/abc'],
+  ['POST', '/api/trace/abc'],
+  ['POST', '/api/memory/rules/1'],
+  ['GET', '/api/memory/backfill'],
+  ['POST', '/api/memory/synthesize'],
+  ['GET', '/api/memory/audit'],
+  ['PATCH', '/api/triggers/abc'],
+  ['DELETE', '/api/triggers/abc'],
+  ['POST', '/api/triggers/abc/secret'],
+  ['POST', '/api/triggers/proposals/test'],
+  ['POST', '/api/triggers/hooks/test'],
+  ['POST', '/api/notifications/dismiss-all'],
+  ['GET', '/api/notifications'],
+  ['POST', '/api/workspaces'],
+  ['DELETE', '/api/workspaces/alpha'],
+  ['POST', '/api/project-todo/1/handoff'],
+  ['DELETE', '/api/project-todo/1'],
+  ['PATCH', '/api/project-todo/1'],
 ];
 
 test('the daemon client refuses every route outside the closed list', async (t) => {
@@ -122,7 +137,7 @@ test('the daemon client refuses every route outside the closed list', async (t) 
     rmSync(dir, { recursive: true, force: true });
   });
 
-  assert.equal(DAEMON_ROUTES.length, 30);
+  assert.equal(DAEMON_ROUTES.length, 49);
   for (const [method, path] of FORBIDDEN) {
     await assert.rejects(() => client.request(method, path), (err) => {
       assert.equal(err.code, 'route_denied');

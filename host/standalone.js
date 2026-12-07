@@ -16,6 +16,7 @@ import { createAutomationFacade } from './automation.js';
 import { createDecisions } from './decisions.js';
 import { createMissionFacade, createRosterFacade, createSpawnQuota, createTaskFacade } from './facades.js';
 import { MISSION_TOOLS, mountMissionTools } from './mission-tools.js';
+import { createPilotFacade } from './pilot.js';
 import { createPendingWatcher } from './pending.js';
 import { createVocalReport } from './report.js';
 import { createResponse, createRouter } from './router.js';
@@ -147,6 +148,7 @@ export async function startStandalone(options = {}) {
     kanban: createTaskFacade({ client, sql, quota }),
     roster: createRosterFacade({ client, quota }),
     automation: createAutomationFacade({ client, quota }),
+    pilot: createPilotFacade({ client, quota }),
     pending: {
       /**
        * @param {object} [args]

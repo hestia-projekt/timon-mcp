@@ -30,6 +30,13 @@ test('initialize, tools/list and ask_main stay on the closed daemon routes', asy
     'list_pending',
     'answer_question', 'resolve_approval', 'list_decisions',
     'activity_report', 'next_decision', 'decide',
+    'kill_mission', 'fork_mission', 'summarize_mission', 'search_missions', 'get_mission_trace',
+    'delete_task', 'list_project_todos', 'add_project_todo', 'promote_project_todo',
+    'search_memory', 'list_memory_rules', 'add_memory_rule', 'remove_memory_rule',
+    'notify',
+    'list_triggers', 'create_trigger', 'test_trigger',
+    'create_routine', 'update_routine',
+    'list_workspaces',
   ]);
 
   const asked = await rpc(stack, 'tools/call', {

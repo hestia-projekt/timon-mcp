@@ -344,7 +344,7 @@ test('pipeline, workflow, and routine tools project the fake daemon', async (t) 
   assert.equal(missingRoutine.text.includes('Mission not found'), false);
 });
 
-test('tools/list exposes the ten read and run tools and no write', async (t) => {
+test('tools/list exposes the ten read and run tools and no pipeline or workflow write', async (t) => {
   const stack = await openStack(t);
   const listed = await rpc(stack, 'tools/list', {});
   const names = listed.body.result.tools.map((tool) => tool.name);
@@ -352,13 +352,14 @@ test('tools/list exposes the ten read and run tools and no write', async (t) => 
     'list_pipelines', 'get_pipeline', 'run_pipeline', 'get_pipeline_run',
     'list_workflows', 'get_workflow', 'list_workflow_runs', 'run_workflow',
     'list_routines', 'get_routine',
+    'create_routine', 'update_routine',
   ]) {
     assert.equal(names.includes(name), true, name);
   }
   for (const name of [
     'create_pipeline', 'update_pipeline', 'delete_pipeline',
     'create_workflow', 'publish_workflow', 'delete_workflow',
-    'create_routine', 'enable_routine', 'disable_routine',
+    'enable_routine', 'disable_routine', 'delete_routine',
   ]) {
     assert.equal(names.includes(name), false, name);
   }

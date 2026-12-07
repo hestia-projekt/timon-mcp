@@ -28,10 +28,14 @@ function schema(description, properties, required) {
 const scope = { type: 'string', enum: ['global', 'workspace', 'project'] };
 const slug = { type: 'string', minLength: 1, maxLength: 80, pattern: '^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$' };
 const since = { type: 'string', minLength: 1, maxLength: 40 };
+const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true };
+/** `decide` can stop a mission and can also start one, so it is neither read-only nor idempotent. */
+const DECIDE = { readOnlyHint: false, destructiveHint: true, idempotentHint: false };
 
 export const REPORT_TOOLS = [
   {
     name: 'activity_report',
+    annotations: READ,
     ...schema(
       'Spoken briefing of the work in progress. scope is global, workspace, or project. slug is the workspace name or the project slug, and is required unless scope is global. since is a duration such as 24h, 7d, or 90m, or an ISO time; omitted means the last 24 hours. Returns spoken (short French, priorities first, point markers, no id, SHA, URL, or branch name), items (handle, priority, project, workspace, kind, title_spoken, why, state, and actions whose tool and arguments are already filled), and counts by project and in total. Handles stay stable for this briefing session. GitHub is read with a five-minute cache. If GitHub cannot be reached, the briefing still returns and says so in one sentence. Does not count against the host spawn window. Absent inside the daemon: that plugin identity cannot see the fleet, the waiting cards, or the repositories.',
       { scope, slug, since },
@@ -47,6 +51,7 @@ export const REPORT_TOOLS = [
   },
   {
     name: 'next_decision',
+    annotations: READ,
     ...schema(
       'The next human decision of the current briefing: a waiting question, kanban plan, or tool approval. Optional scope and slug use the same filter as activity_report. spoken names the position, the project, and the options (un, deux, …). handle is the same point marker as the briefing. remaining counts the decisions still waiting, including this one. An empty queue says there is no decision left. Does not count against the host spawn window. Absent inside the daemon.',
       { scope, slug },
@@ -62,6 +67,7 @@ export const REPORT_TOOLS = [
   {
     name: 'decide',
     needsCaller: true,
+    annotations: DECIDE,
     ...schema(
       'Runs the choice for a briefing handle. choice is the option key (un, deux, annuler, lancer, texte, …). Optional comment is a note on a question, the deny message of an approval, or a short precision for the pilot. The call goes through the tool that choice already names, so an answer uses the same journal as answer_question and resolve_approval, and a launch or a stop uses the same spawn window. spoken is one sentence. next is the following decision, or says there is none left. Absent inside the daemon.',
       {
