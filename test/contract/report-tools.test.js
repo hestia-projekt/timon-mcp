@@ -15,10 +15,13 @@ import { DECISION_TOOLS } from '../../host/decision-tools.js';
 import { KANBAN_TOOLS } from '../../host/kanban-tools.js';
 import { MISSION_TOOLS } from '../../host/mission-tools.js';
 import { CARD_ID } from '../../host/permissions.js';
+import { TASK_LIST_MAX_BYTES } from '../../host/daemon.js';
 import {
   ABBREVIATED_COMMAND,
   GITHUB_SENTENCE,
+  ITEM_CAP,
   REPORT_TTL_MS,
+  TASK_UNREAD,
   UNREADABLE_COMMAND,
   createGithubPulls,
   parseGhPulls,
@@ -682,7 +685,7 @@ test('next_decision and decide do not call GitHub', async (t) => {
   assert.equal(calls, 1);
 });
 
-test('decide reloads the last 24 hours', async (t) => {
+test('decide keeps the period of the briefing that issued the point', async (t) => {
   const clock = Date.parse('2026-12-07T12:00:00.000Z');
   const stack = await openStack(t, {
     now: () => clock,
@@ -701,9 +704,83 @@ test('decide reloads the last 24 hours', async (t) => {
   const item = report.items.find((row) => row.title_spoken === 'Ancien échec');
   assert.ok(item);
   assert.equal(item.actions[0].tool, 'ask_main');
-  const missing = await call(stack, 'decide', { handle: item.handle, choice: 'lancer' });
-  assert.equal(missing.body.result.isError, true);
-  assert.match(missing.body.result.content[0].text, /unknown handle/);
+  const decided = await callOk(stack, 'decide', { handle: item.handle, choice: 'lancer' });
+  assert.equal(decided.spoken, 'Le pilote est lancé.');
+});
+
+test('a scoped briefing keeps its own points past higher-ranked work elsewhere', async (t) => {
+  const stack = await openStack(t, {
+    github: async () => ({ pulls: [], unavailable: false }),
+  });
+  stack.daemon.projects.set('gamma', {
+    slug: 'gamma',
+    name: 'Gamma',
+    workspace: 'aile',
+    cwd: '/secret/gamma',
+    status: 'active',
+  });
+  for (let index = 1; index <= ITEM_CAP + 1; index += 1) {
+    const id = `c1000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`;
+    const card = index <= 20
+      ? questionCard(id, 'gamma.coder', `Sujet ${index}`, ['oui'])
+      : planCard(id);
+    card.agent = 'gamma.coder';
+    stack.daemon.permissions.set(card.id, card);
+  }
+  stack.daemon.missions.set('ownfail01', {
+    id: 'ownfail01',
+    agent_name: 'alpha.coder',
+    status: 'failed',
+    title: 'Travail propre',
+    started_at: Date.now(),
+    ended_at: Date.now(),
+    running: false,
+  });
+  const wide = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.equal(wide.items.length, ITEM_CAP);
+  assert.equal(wide.items.every((item) => item.project === 'gamma'), true);
+  assert.equal(wide.items.some((item) => item.title_spoken === 'Travail propre'), false);
+  const own = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  assert.equal(own.items.some((item) => item.title_spoken === 'Travail propre'), true);
+  const desk = await callOk(stack, 'activity_report', { scope: 'workspace', slug: 'desk' });
+  assert.equal(desk.items.some((item) => item.title_spoken === 'Travail propre'), true);
+  assert.equal(desk.items.some((item) => item.project === 'gamma'), false);
+});
+
+test('an unread task list is said aloud and returned in the data', async (t) => {
+  const stack = await openStack(t, {
+    github: async () => ({ pulls: [], unavailable: false }),
+  });
+  stack.daemon.tasks.set('stillopen1', {
+    id: 'stillopen1',
+    title: 'Toujours lisible',
+    status: 'PENDING',
+    agent_name: 'alpha.coder',
+    project: 'alpha',
+    type: 'code',
+    priority: 1,
+    deps: '[]',
+    created_at: 1,
+    updated_at: 1,
+  });
+  const huge = {
+    tasks: [{
+      id: 'huge-blocked',
+      title: 'Trop gros',
+      status: 'BLOCKED',
+      description: 'x'.repeat(TASK_LIST_MAX_BYTES),
+    }],
+  };
+  stack.daemon.setTaskList((status) => (status === 'BLOCKED' ? huge : null));
+  const report = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.equal(report.spoken.includes(TASK_UNREAD.BLOCKED), true);
+  assert.equal(report.spoken.includes(TASK_UNREAD.PENDING), false);
+  assert.equal(report.spoken.includes(TASK_UNREAD.IN_PROGRESS), false);
+  assert.deepEqual(report.omissions, [{ status: 'BLOCKED', spoken: TASK_UNREAD.BLOCKED }]);
+  assert.equal(report.items.some((item) => item.kind === 'task_blocked'), false);
+  assert.equal(report.items.some((item) => item.title_spoken === 'Toujours lisible'), true);
+  assert.equal(spokenLeak(report.spoken), false);
+  assert.equal(JSON.stringify(stack.logs).includes('report task list is too large'), true);
 });
 
 test('a treated point comes back after the session and not before', async (t) => {

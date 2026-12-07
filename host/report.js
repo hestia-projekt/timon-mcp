@@ -8,7 +8,9 @@
  *
  * Handles (`point-1`) are remembered in sqlite for a short session so the
  * same object keeps the same marker across `activity_report`,
- * `next_decision`, and `decide`. The object key itself never leaves sqlite.
+ * `next_decision`, and `decide`. The period (`since`) is stored with the
+ * marker, so `decide` reloads the briefing that issued it. The object key
+ * itself never leaves sqlite.
  */
 import { spawn } from 'node:child_process';
 import { stat } from 'node:fs/promises';
@@ -45,7 +47,18 @@ export const UNREADABLE_COMMAND = 'commande non lisible à la voix';
 export const ABBREVIATED_COMMAND = 'Commande abrégée, la cible n\'est pas lisible à la voix';
 
 const SPOKEN_POINTS = 6;
-const ITEM_CAP = 24;
+/** Points kept after the scope filter. Other scopes do not take these places. */
+export const ITEM_CAP = 24;
+
+/**
+ * Spoken when a status-filtered task list exceeds the daemon body cap.
+ * The briefing says this aloud and returns it in `omissions`.
+ */
+export const TASK_UNREAD = Object.freeze({
+  BLOCKED: 'Les tâches bloquées n\'ont pas pu être lues.',
+  PENDING: 'Les tâches en attente n\'ont pas pu être lues.',
+  IN_PROGRESS: 'Les tâches en cours n\'ont pas pu être lues.',
+});
 const WORDS = Object.freeze([
   'zéro', 'un', 'deux', 'trois', 'quatre', 'cinq', 'six', 'sept', 'huit', 'neuf',
   'dix', 'onze', 'douze', 'treize', 'quatorze', 'quinze', 'seize',
@@ -639,7 +652,7 @@ export function buildItems(input) {
   }
 
   items.sort((a, b) => a.rank - b.rank || String(a.object_key).localeCompare(String(b.object_key)));
-  return items.slice(0, ITEM_CAP);
+  return items;
 }
 
 /**
@@ -704,6 +717,14 @@ export function assignHandles(items, rows, now) {
  * @param {unknown} value
  */
 function deferredAt(value) {
+  return positiveMs(value);
+}
+
+/**
+ * A stored instant. Zero means the column is empty.
+ * @param {unknown} value
+ */
+function positiveMs(value) {
   if (typeof value === 'bigint') {
     const n = Number(value);
     return Number.isSafeInteger(n) && n > 0 ? n : 0;
@@ -745,8 +766,9 @@ function priorityWord(priority) {
 /**
  * @param {object[]} items Decisions and the rest, already scoped, consumed dropped.
  * @param {string | null} githubNote
+ * @param {string[]} [notices] Sentences the voice must hear, such as an unread task list.
  */
-export function renderSpoken(items, githubNote) {
+export function renderSpoken(items, githubNote, notices = []) {
   const decisions = items.filter((entry) => entry.decision).length;
   /** @type {Record<string, number>} */
   const totals = countOf(items);
@@ -774,6 +796,7 @@ export function renderSpoken(items, githubNote) {
     bits.push(rest === 1 ? 'Et un autre point.' : `Et ${numberWord(rest)} autres points.`);
   }
   if (githubNote) bits.push(githubNote);
+  for (const notice of notices) bits.push(notice);
   bits.push(closing(decisions));
   return bits.join(' ');
 }
@@ -1178,11 +1201,13 @@ export function createVocalReport(options) {
   const runners = runnerMap(options.runners ?? []);
   const forget = options.sql.prepare('DELETE FROM host_report_handles WHERE updated_at < ?');
   const listed = options.sql.prepare('SELECT object_key, handle, consumed, updated_at, deferred_at FROM host_report_handles');
+  const sinceOf = options.sql.prepare('SELECT since_ms FROM host_report_handles WHERE handle = ?');
   const save = options.sql.prepare(`
-    INSERT INTO host_report_handles (object_key, handle, consumed, updated_at)
-    VALUES (?, ?, ?, ?)
+    INSERT INTO host_report_handles (object_key, handle, consumed, updated_at, since_ms)
+    VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(object_key) DO UPDATE SET
       handle = excluded.handle,
+      since_ms = excluded.since_ms,
       updated_at = CASE
         WHEN host_report_handles.consumed = 1 THEN host_report_handles.updated_at
         ELSE excluded.updated_at
@@ -1194,6 +1219,19 @@ export function createVocalReport(options) {
   let pullMemory = { at: 0, pulls: /** @type {object[]} */ ([]) };
 
   /**
+   * The period of this call, or the period stored with `handle` when the
+   * call does not repeat `since`. `decide` finds a point from a longer briefing.
+   * @param {Record<string, unknown>} args
+   * @param {number} clock
+   */
+  function sinceFor(args, clock) {
+    if (args.since !== undefined || typeof args.handle !== 'string') return parseSince(args.since, clock);
+    const row = sinceOf.get(args.handle);
+    const stored = positiveMs(row ? row.since_ms : 0);
+    return stored || parseSince(undefined, clock);
+  }
+
+  /**
    * @param {Record<string, unknown>} [args]
    * @param {boolean} [readGithub] False for the decision queue: cards, missions, and tasks are enough.
    */
@@ -1201,18 +1239,21 @@ export function createVocalReport(options) {
     const clock = now();
     forget.run(clock - REPORT_TTL_MS);
     const filter = parseScope(args);
-    const sinceMs = parseSince(args.since, clock);
+    const sinceMs = sinceFor(args, clock);
     const snapshot = await gather(clock, sinceMs, readGithub);
     const built = buildItems({ ...snapshot, now: clock, sinceMs });
     const rows = listed.all();
     const stored = Array.isArray(rows) ? rows : [];
-    const assigned = assignHandles(built, stored, clock);
+    // Scope first, then the cap. A project briefing must not lose its own
+    // points to higher-ranked work from another project.
+    const scoped = built.filter((entry) => inScope(filter, entry)).slice(0, ITEM_CAP);
+    const assigned = assignHandles(scoped, stored, clock);
     for (const entry of assigned) {
       const prev = stored.find((row) => row.object_key === entry.object_key);
-      save.run(entry.object_key, entry.handle, prev && Number(prev.consumed) === 1 ? 1 : 0, clock);
+      save.run(entry.object_key, entry.handle, prev && Number(prev.consumed) === 1 ? 1 : 0, clock, sinceMs);
     }
-    const visible = assigned.filter((entry) => inScope(filter, entry) && !entry.consumed);
-    return { visible, note: snapshot.note };
+    const visible = assigned.filter((entry) => !entry.consumed);
+    return { visible, note: snapshot.note, omissions: snapshot.omissions };
   }
 
   /**
@@ -1223,7 +1264,7 @@ export function createVocalReport(options) {
   async function gather(clock, sinceMs, readGithub) {
     const projects = await loadProjects(options.client);
     const pullPromise = readGithub ? loadPulls(github, projects, log) : Promise.resolve(null);
-    const [missions, tasks, cards, pullResult] = await Promise.all([
+    const [missions, taskResult, cards, pullResult] = await Promise.all([
       loadMissions(options.ctx),
       loadTasks(options.ctx, log),
       loadCards(options.ctx),
@@ -1241,7 +1282,8 @@ export function createVocalReport(options) {
     return {
       projects: projects.map(({ slug, name, workspace }) => ({ slug, name, workspace })),
       missions,
-      tasks,
+      tasks: taskResult.rows,
+      omissions: taskResult.omissions,
       cards,
       pulls,
       note,
@@ -1255,12 +1297,13 @@ export function createVocalReport(options) {
      * @param {Record<string, unknown>} args
      */
     async activity(args) {
-      const { visible, note } = await load(args);
-      const spoken = renderSpoken(visible, note);
+      const { visible, note, omissions } = await load(args);
+      const spoken = renderSpoken(visible, note, omissions.map((row) => row.spoken));
       return {
         spoken,
         items: visible.map(publicItem),
         counts: counts(visible),
+        omissions,
       };
     },
     /**
@@ -1380,6 +1423,8 @@ async function loadMissions(ctx) {
 async function loadTasks(ctx, log) {
   /** @type {Record<string, unknown>[]} */
   const rows = [];
+  /** @type {{ status: string, spoken: string }[]} */
+  const omissions = [];
   for (const status of ['BLOCKED', 'PENDING', 'IN_PROGRESS']) {
     try {
       const list = await ctx.kanban.listAll({ status, limit: 100 });
@@ -1388,12 +1433,14 @@ async function loadTasks(ctx, log) {
       const code = err && typeof err === 'object' ? err.code : '';
       if (code === 'too_large') {
         log('report task list is too large');
+        const spoken = TASK_UNREAD[status];
+        if (spoken) omissions.push({ status, spoken });
         continue;
       }
       throw err;
     }
   }
-  return rows;
+  return { rows, omissions };
 }
 
 /**

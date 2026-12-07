@@ -351,8 +351,12 @@ export async function startFakeDaemon(options) {
     }
     if (method === 'GET' && url.pathname === '/api/tasks') {
       if (taskListOverride !== null) {
-        send(res, 200, taskListOverride);
-        return;
+        const status = url.searchParams.get('status');
+        const body = typeof taskListOverride === 'function' ? taskListOverride(status) : taskListOverride;
+        if (body != null) {
+          send(res, 200, body);
+          return;
+        }
       }
       const status = url.searchParams.get('status');
       let rows = [...tasks.values()];
@@ -584,8 +588,9 @@ export async function startFakeDaemon(options) {
       else rawTails.set(tail, body);
     },
     /**
-     * Body of the next `GET /api/tasks`, instead of the stored rows.
-     * `null` restores the stored rows. The status query is still recorded.
+     * Body of `GET /api/tasks`, instead of the stored rows.
+     * `null` restores the stored rows. A function receives the status query
+     * and may return null to keep the stored rows for that status.
      * @param {unknown} body
      */
     setTaskList(body) { taskListOverride = body; },
