@@ -9,6 +9,7 @@ import { sha256Hex } from '../../lib/auth/crypto.js';
 import { BEARER_SECRET } from '../../lib/constants.js';
 import { deliverWatch, resolveTelegramConfig } from '../../lib/mcp/watch-deliver.js';
 import { resolveSubscriber } from '../../lib/mcp/watch.js';
+import { TASK_LIST_MAX_BYTES } from '../../host/daemon.js';
 import { startStandalone } from '../../host/standalone.js';
 import { openStack } from '../helpers/standalone.js';
 
@@ -611,6 +612,199 @@ test('a project alert sees a new task past a long board of another project', asy
   assert.equal(body.watch.id, taskId);
   assert.equal(body.watch.project, 'alpha');
   assert.equal(receiver.requests[0].body.includes(SECRET_DESCRIPTION), false);
+});
+
+test('a second project alert does not replay history when the first unwatches', async (t) => {
+  const receiver = await startReceiver();
+  t.after(() => receiver.close());
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    env: webhookEnv(receiver.url),
+  });
+  seedTasks(stack, 'alpha', 5, 'DONE');
+  const alice = { 'mcp-session-id': 'alice' };
+  const bob = { 'mcp-session-id': 'bob' };
+  const first = await call(stack, 'set_alert', {
+    project: 'alpha',
+    on: ['done'],
+    channel: 'webhook',
+  }, alice);
+  assert.equal(first.body.result.isError, false);
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 0);
+  const aliceInbox = await call(stack, 'get_updates', {}, alice);
+  assert.deepEqual(aliceInbox.body.result.structuredContent.events, []);
+
+  const second = await call(stack, 'set_alert', {
+    project: 'alpha',
+    on: ['done'],
+    channel: 'webhook',
+  }, bob);
+  assert.equal(second.body.result.isError, false);
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 0);
+  const bobInbox = await call(stack, 'get_updates', {}, bob);
+  assert.deepEqual(bobInbox.body.result.structuredContent.events, []);
+
+  const removed = await call(stack, 'unwatch', { project: 'alpha' }, alice);
+  assert.equal(removed.body.result.structuredContent.removed, true);
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 0);
+  const after = await call(stack, 'get_updates', {}, bob);
+  assert.deepEqual(after.body.result.structuredContent.events, []);
+  const left = await call(stack, 'list_watches', {}, bob);
+  assert.equal(left.body.result.structuredContent.watches.some((row) => row.kind === 'project' && row.id === 'alpha'), true);
+});
+
+test('a project alert does not announce a pull request that was already open', async (t) => {
+  const receiver = await startReceiver();
+  t.after(() => receiver.close());
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    env: webhookEnv(receiver.url),
+  });
+  const created = await daemonSend(stack, 'POST', '/api/tasks', {
+    title: 'Already reviewed',
+    project: 'alpha',
+    agent_name: 'alpha.coder',
+    type: 'chore',
+  });
+  const taskId = created.task.id;
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, {
+    status: 'BLOCKED',
+    blocked_reason: 'hold',
+    done_comment: `see ${PR_URL}`,
+  });
+  const set = await call(stack, 'set_alert', {
+    project: 'alpha',
+    on: ['pr_ready'],
+    channel: 'webhook',
+  });
+  assert.equal(set.body.result.isError, false);
+  await stack.host.pollWatch();
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 0);
+  const quiet = await call(stack, 'get_updates', {});
+  assert.deepEqual(quiet.body.result.structuredContent.events, []);
+
+  stack.daemon.tasks.get(taskId).done_comment = 'see https://github.com/hestia-projekt/timon-mcp/pull/11';
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+  const body = JSON.parse(receiver.requests[0].body);
+  assert.equal(body.event, 'pr_ready');
+  assert.equal(body.watch.id, taskId);
+  const inbox = await call(stack, 'get_updates', {});
+  assert.equal(inbox.body.result.structuredContent.events.length, 1);
+  assert.equal(inbox.body.result.structuredContent.events[0].spoken, 'PR prête à relire.');
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+});
+
+test('a pass reads the task board and the mission list once', async (t) => {
+  const receiver = await startReceiver();
+  t.after(() => receiver.close());
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    env: webhookEnv(receiver.url),
+  });
+  const alpha = await call(stack, 'set_alert', { project: 'alpha', on: ['done'], channel: 'webhook' });
+  const beta = await call(stack, 'set_alert', { project: 'beta', on: ['done'], channel: 'webhook' });
+  assert.equal(alpha.body.result.isError, false);
+  assert.equal(beta.body.result.isError, false);
+  const reads = (path) => stack.daemon.requests.filter((row) => row.method === 'GET' && row.path === path).length;
+  const tasksBefore = reads('/api/tasks');
+  const missionsBefore = reads('/api/missions');
+  await stack.host.pollWatch();
+  assert.equal(reads('/api/tasks') - tasksBefore, 1);
+  assert.equal(reads('/api/missions') - missionsBefore, 1);
+  await stack.host.pollWatch();
+  assert.equal(reads('/api/tasks') - tasksBefore, 2);
+  assert.equal(reads('/api/missions') - missionsBefore, 2);
+});
+
+test('a task board that is too large is logged and does not record the watch', async (t) => {
+  const receiver = await startReceiver();
+  t.after(() => receiver.close());
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    env: webhookEnv(receiver.url),
+  });
+  seedTasks(stack, 'alpha', 1, 'DONE');
+  const set = await call(stack, 'set_alert', {
+    project: 'alpha',
+    on: ['done'],
+    channel: 'webhook',
+  });
+  assert.equal(set.body.result.isError, false);
+  stack.daemon.setTaskList({
+    tasks: [{ id: 'huge', description: 'x'.repeat(TASK_LIST_MAX_BYTES) }],
+  });
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 0);
+  assert.ok(stack.logs.some((row) => row.message === 'watch board too_large'));
+  assert.equal(JSON.stringify(stack.logs).includes('xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'), false);
+  stack.daemon.setTaskList(null);
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 0);
+
+  const created = await daemonSend(stack, 'POST', '/api/tasks', {
+    title: 'After the ceiling',
+    project: 'alpha',
+    agent_name: 'alpha.coder',
+    type: 'chore',
+  });
+  await daemonSend(stack, 'PUT', `/api/tasks/${created.task.id}`, { status: 'DONE' });
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+  assert.equal(JSON.parse(receiver.requests[0].body).watch.id, created.task.id);
+});
+
+test('a direct watch of an unchanged terminal target is removed after 7 days', async (t) => {
+  const week = 7 * 24 * 60 * 60 * 1000;
+  let now = 1_700_000_000_000;
+  const stack = await openStack(t, { now: () => now });
+  const mission = await call(stack, 'watch', { mission_id: 'ephmission01' });
+  assert.equal(mission.body.result.isError, false);
+  stack.daemon.missions.get('ephmission01').status = 'completed';
+  const blocked = await call(stack, 'add_task', {
+    project: 'alpha',
+    title: 'Held',
+    agent: 'alpha.coder',
+    type: 'chore',
+  });
+  const blockedId = blocked.body.result.structuredContent.id;
+  const pending = await call(stack, 'add_task', {
+    project: 'alpha',
+    title: 'Still open',
+    agent: 'alpha.coder',
+    type: 'chore',
+  });
+  const pendingId = pending.body.result.structuredContent.id;
+  await daemonSend(stack, 'PUT', `/api/tasks/${blockedId}`, { status: 'BLOCKED', blocked_reason: 'wait' });
+  await stack.host.pollWatch();
+  const ids = async () => {
+    const listed = await call(stack, 'list_watches', {});
+    return listed.body.result.structuredContent.watches.map((row) => row.id);
+  };
+  assert.ok((await ids()).includes('ephmission01'));
+  assert.ok((await ids()).includes(blockedId));
+  assert.ok((await ids()).includes(pendingId));
+
+  now += week - 1;
+  await stack.host.pollWatch();
+  assert.ok((await ids()).includes('ephmission01'));
+  assert.ok((await ids()).includes(blockedId));
+
+  now += 1;
+  await stack.host.pollWatch();
+  const left = await ids();
+  assert.equal(left.includes('ephmission01'), false);
+  assert.equal(left.includes(blockedId), false);
+  assert.ok(left.includes(pendingId));
+  const seen = stack.host.ctx.sql.prepare(
+    'SELECT COUNT(*) AS n FROM mcp_watch_seen WHERE target IN (?, ?)',
+  ).get('ephmission01', blockedId);
+  assert.equal(Number(seen.n), 0);
 });
 
 test('a finished direct watch is not read again', async (t) => {

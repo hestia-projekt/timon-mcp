@@ -504,6 +504,25 @@ export function createTaskFacade(deps) {
     },
 
     /**
+     * Every task, one read, no cap. The watch filters by project afterwards.
+     * Description, comment, overrides, and paths are not copied. A body past
+     * the list ceiling is `too_large`.
+     */
+    async listBoard() {
+      const result = await callTask(() => client.request('GET', '/api/tasks'));
+      if (result.status !== 200 || !isPlain(result.json)) throw taskHttpError(result.status, result.json);
+      const rows = /** @type {{ tasks?: unknown }} */ (result.json).tasks;
+      if (!Array.isArray(rows)) throw new PluginTaskError('invalid', 'daemon response was refused');
+      /** @type {Record<string, unknown>[]} */
+      const out = [];
+      for (const row of rows) {
+        if (!isPlain(row)) continue;
+        out.push(projectTaskList(row));
+      }
+      return out;
+    },
+
+    /**
      * One task, whether or not this host created it. A 404 is "not there".
      * @param {unknown} taskId
      */
