@@ -770,6 +770,176 @@ test('mission_complete drops that mission from the daemon buffer', async (t) => 
   assert.equal(twice.message, null);
 });
 
+test('ask_main after mission_complete watches the next turn', async (t) => {
+  const ctx = await open(t);
+  const prompt = `prompt-${Date.now()}`;
+  const started = payload((await post(ctx, rpc('tools/call', {
+    name: 'ask_main',
+    arguments: { message: prompt },
+  }))).json);
+  const mission = ctx.state.missions.get(started.mission_id);
+  daemonRow(mission);
+  ctx.missions.assistantText = async () => null;
+
+  emitTurn(ctx, started.mission_id, 'pong');
+  const first = payload((await post(ctx, rpc('tools/call', {
+    name: 'get_reply',
+    arguments: { mission_id: started.mission_id },
+  }))).json);
+  assert.equal(first.message, 'pong');
+  const firstWait = payload((await post(ctx, rpc('tools/call', {
+    name: 'wait',
+    arguments: { mission_id: started.mission_id, timeout_s: 5 },
+  }))).json);
+  assert.equal(firstWait.done, true);
+  assert.equal(firstWait.message, 'pong');
+
+  ctx.state.emit('mission_complete', {
+    missionId: started.mission_id,
+    status: 'terminated',
+    exitCode: 0,
+  });
+  emitTurn(ctx, started.mission_id, 'dropped');
+  const gone = payload((await post(ctx, rpc('tools/call', {
+    name: 'get_reply',
+    arguments: { mission_id: started.mission_id },
+  }))).json);
+  assert.equal(gone.message, null);
+  const idle = payload((await post(ctx, rpc('tools/call', {
+    name: 'wait',
+    arguments: { mission_id: started.mission_id, timeout_s: 0 },
+  }))).json);
+  assert.equal(idle.done, false);
+  assert.equal(idle.message, null);
+
+  const follow = `suite-${Date.now()}`;
+  const sent = payload((await post(ctx, rpc('tools/call', {
+    name: 'ask_main',
+    arguments: { message: follow, mission_id: started.mission_id },
+  }))).json);
+  assert.equal(sent.mission_id, started.mission_id);
+  daemonRow(mission);
+
+  emitTurn(ctx, started.mission_id, 'second');
+  const second = payload((await post(ctx, rpc('tools/call', {
+    name: 'get_reply',
+    arguments: { mission_id: started.mission_id },
+  }))).json);
+  assert.equal(second.message, 'second');
+  assert.equal(JSON.stringify(second).includes(prompt), false);
+  assert.equal(JSON.stringify(second).includes(follow), false);
+  assert.equal(JSON.stringify(second).includes('dropped'), false);
+  assert.equal(ctx.state.logs.some((entry) => String(entry.message).includes(prompt)), false);
+  assert.equal(ctx.state.logs.some((entry) => String(entry.message).includes(follow)), false);
+
+  const start = Date.now();
+  const waited = payload((await post(ctx, rpc('tools/call', {
+    name: 'wait',
+    arguments: { mission_id: started.mission_id, timeout_s: 5 },
+  }))).json);
+  assert.equal(waited.done, true);
+  assert.equal(waited.message, 'second');
+  assert.ok(Date.now() - start < 1000);
+});
+
+test('a live ask_main clears the previous turn before the next event', async (t) => {
+  const ctx = await open(t);
+  const prompt = `prompt-${Date.now()}`;
+  const started = payload((await post(ctx, rpc('tools/call', {
+    name: 'ask_main',
+    arguments: { message: prompt },
+  }))).json);
+  const mission = ctx.state.missions.get(started.mission_id);
+  daemonRow(mission);
+  ctx.missions.assistantText = async () => null;
+  emitTurn(ctx, started.mission_id, 'pong');
+  const first = payload((await post(ctx, rpc('tools/call', {
+    name: 'get_reply',
+    arguments: { mission_id: started.mission_id },
+  }))).json);
+  assert.equal(first.message, 'pong');
+
+  const prior = ctx.missions.send;
+  let refusal = 'turn_in_progress';
+  ctx.missions.send = async (missionId, text) => {
+    if (refusal) throw new PluginMissionError(refusal, 'refused');
+    return prior(missionId, text);
+  };
+  for (const code of ['turn_in_progress', 'not_found', 'forbidden']) {
+    refusal = code;
+    const refused = await post(ctx, rpc('tools/call', {
+      name: 'ask_main',
+      arguments: { message: 'encore', mission_id: started.mission_id },
+    }));
+    assert.equal(refused.json.result.isError, true);
+    const kept = payload((await post(ctx, rpc('tools/call', {
+      name: 'get_reply',
+      arguments: { mission_id: started.mission_id },
+    }))).json);
+    assert.equal(kept.message, 'pong', code);
+  }
+
+  refusal = '';
+  const follow = `suite-${Date.now()}`;
+  const sent = payload((await post(ctx, rpc('tools/call', {
+    name: 'ask_main',
+    arguments: { message: follow, mission_id: started.mission_id },
+  }))).json);
+  assert.equal(sent.mission_id, started.mission_id);
+  daemonRow(mission);
+  assert.equal(mission.events, undefined);
+  assert.equal(mission.turn_complete, undefined);
+
+  const start = Date.now();
+  const waited = payload((await post(ctx, rpc('tools/call', {
+    name: 'wait',
+    arguments: { mission_id: started.mission_id, timeout_s: 0.2 },
+  }))).json);
+  const elapsed = Date.now() - start;
+  assert.equal(waited.done, false);
+  assert.equal(waited.message, null);
+  assert.ok(elapsed >= 150, `elapsed ${elapsed}`);
+  assert.ok(elapsed < 1500, `elapsed ${elapsed}`);
+  assert.equal(JSON.stringify(waited).includes('pong'), false);
+  assert.equal(JSON.stringify(waited).includes(prompt), false);
+  assert.equal(JSON.stringify(waited).includes(follow), false);
+});
+
+/**
+ * The daemon row has no chat and no turn flags. The fake `send` pushes the
+ * prompt into `messages`; that is not the row.
+ * @param {object} mission
+ */
+function daemonRow(mission) {
+  mission.status = 'running';
+  mission.messages = [];
+  delete mission.events;
+  delete mission.turn_complete;
+  delete mission.turn_active;
+  delete mission.liveness;
+  delete mission.last_message;
+}
+
+/**
+ * One turn on the bus: a user row, an assistant row, then `turn_complete`.
+ * @param {{ state: { emit: Function } }} ctx
+ * @param {string} missionId
+ * @param {string} text
+ */
+function emitTurn(ctx, missionId, text) {
+  ctx.state.emit('event', {
+    missionId,
+    type: 'user',
+    payload: { message: { content: [{ type: 'text', text: 'user turn' }] } },
+  });
+  ctx.state.emit('event', {
+    missionId,
+    type: 'assistant',
+    payload: { message: { content: [{ type: 'text', text }] } },
+  });
+  ctx.state.emit('turn_complete', { missionId, outcome: 'completed' });
+}
+
 /**
  * Delivers one transcript the way the daemon does: `type` and `payload` on
  * the event, never as fields of the mission row.
