@@ -272,7 +272,7 @@ grok mcp add --transport http timon https://mcp.example/mcp \
   --header 'Authorization: Bearer ${TIMON_MCP_BEARER_TOKEN}'
 ```
 
-A header that is not a `${VAR}` reference is stored in clear in `~/.grok/config.toml` (`--scope user`) or `./.grok/config.toml` (`--scope project`). To keep the bearer out of that file, set `bearer_token_file` on the server entry to a path Grok can read. Grok reads the file on every request and sends `Authorization: Bearer` plus its contents, with surrounding whitespace trimmed. That key is not a flag of `grok mcp add`. The same `Authorization` header is the shape a local CLI (Claude Code, Codex, Cursor) puts in its MCP config. A fictitious host in that file stays `https://mcp.example/mcp`.
+A header that is not a `${VAR}` reference is stored in clear in `~/.grok/config.toml` (`--scope user`) or `./.grok/config.toml` (`--scope project`). To keep the bearer out of that file, set `bearer_token_env_var` on the server entry to the name of an environment variable. The settings reference (checked 2026-12-07) documents that key: Grok injects `Authorization: Bearer` from the variable. That key is not a flag of `grok mcp add` (Grok 1.0.70). The installed CLI stores it on the server entry. The `${VAR}` form in the header above is the other documented path, expanded when Grok loads the config. The same `Authorization` header is the shape a local CLI (Claude Code, Codex, Cursor) puts in its MCP config. A fictitious host in that file stays `https://mcp.example/mcp`.
 
 ## Tools
 
