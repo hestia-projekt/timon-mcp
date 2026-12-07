@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { APPROVAL_MESSAGE, BEARER_SECRET } from '../../lib/constants.js';
-import { DAEMON_ROUTES, createDaemonClient } from '../../host/daemon.js';
+import { DAEMON_ROUTES, RESPONSE_MAX_BYTES, createDaemonClient } from '../../host/daemon.js';
 import { openStack } from '../helpers/standalone.js';
 
 const ROUTES = [
@@ -354,6 +354,55 @@ test('get_reply and wait return the last assistant text and stop on turn_complet
   assert.equal(waited.text.includes('FULL PROMPT'), false);
 });
 
+test('a daemon failure on a chat tail is not cached as an oversized page', async (t) => {
+  const stack = await openStack(t, { env: { TIMON_MCP_SPAWN_MAX: '5' } });
+  const started = await call(stack, 'ask_main', { message: 'bonjour' });
+  assert.equal(started.body.result.isError, false);
+  const id = started.body.result.structuredContent.mission_id;
+  stack.daemon.setChatEvents(wideAnswerEvents());
+  stack.daemon.failNext({ redirect: true, search: '?tail=8' });
+
+  const missed = await call(stack, 'get_reply', { mission_id: id });
+  assert.equal(missed.body.result.isError, false);
+  assert.equal(missed.body.result.structuredContent.message, null);
+  assert.equal(missed.text.includes('wide-only'), false);
+  assert.equal(stack.logs.some((entry) => String(entry.message).includes('wide-only')), false);
+
+  const before = stack.daemon.requests.length;
+  const recovered = await call(stack, 'get_reply', { mission_id: id });
+  assert.equal(recovered.body.result.isError, false);
+  assert.equal(recovered.body.result.structuredContent.message, 'wide-only');
+  const tails = stack.daemon.requests.slice(before).map((row) => row.search);
+  assert.ok(tails.includes('?tail=24'), tails.join(' '));
+  assert.equal(recovered.text.includes('ask-wide'), false);
+});
+
+test('a chat tail past the read cap is cached and the next read skips it', async (t) => {
+  const stack = await openStack(t, { env: { TIMON_MCP_SPAWN_MAX: '5' } });
+  const started = await call(stack, 'ask_main', { message: 'bonjour' });
+  assert.equal(started.body.result.isError, false);
+  const id = started.body.result.structuredContent.mission_id;
+  stack.daemon.setChatEvents(wideAnswerEvents());
+  const huge = `{"events":[{"type":"user","payload":{"message":{"content":[{"type":"text","text":"${'z'.repeat(RESPONSE_MAX_BYTES)}"}]}}}]}`;
+  assert.ok(Buffer.byteLength(huge) > RESPONSE_MAX_BYTES);
+  stack.daemon.setRawTail('24', huge);
+
+  const first = await call(stack, 'get_reply', { mission_id: id });
+  assert.equal(first.body.result.isError, false);
+  assert.equal(first.body.result.structuredContent.message, null);
+  assert.equal(first.text.includes('zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'), false);
+  const firstTails = stack.daemon.requests.filter((row) => row.path === `/api/missions/${id}`).map((row) => row.search);
+  assert.ok(firstTails.includes('?tail=24'), firstTails.join(' '));
+
+  const before = stack.daemon.requests.length;
+  const second = await call(stack, 'get_reply', { mission_id: id });
+  assert.equal(second.body.result.isError, false);
+  assert.equal(second.body.result.structuredContent.message, null);
+  const tails = stack.daemon.requests.slice(before).map((row) => row.search);
+  assert.equal(tails.includes('?tail=24'), false, tails.join(' '));
+  assert.ok(tails.includes('?tail=3'), tails.join(' '));
+});
+
 test('launch, send, steer, and both stops share the quota; reads and interrupt do not', async (t) => {
   const stack = await openStack(t, { foreignId: 'foreignmission01', env: { TIMON_MCP_SPAWN_MAX: '1' } });
   const reserved = await call(stack, 'stop_mission', { mission_id: 'latest' });
@@ -441,6 +490,37 @@ test('an ephemeral agent filters missions and stops, and a path is not copied ou
   assert.equal(launched.body.result, undefined);
   assert.equal(launched.body.error.code, -32602);
 });
+
+/**
+ * Twenty-four events. The assistant text sits outside the last eight and the
+ * last three, and a later tool result does not open another turn.
+ * @returns {Array<Record<string, unknown>>}
+ */
+function wideAnswerEvents() {
+  /** @type {Array<Record<string, unknown>>} */
+  const events = [];
+  for (let index = 0; index < 14; index += 1) {
+    events.push({
+      type: 'user',
+      payload: { message: { content: [{ type: 'tool_result', content: 'noise' }] } },
+    });
+  }
+  events.push({
+    type: 'user',
+    payload: { message: { content: [{ type: 'text', text: 'ask-wide' }] } },
+  });
+  events.push({
+    type: 'assistant',
+    payload: { message: { content: [{ type: 'text', text: 'wide-only' }] } },
+  });
+  for (let index = 0; index < 8; index += 1) {
+    events.push({
+      type: 'user',
+      payload: { message: { content: [{ type: 'tool_result', content: 'noise' }] } },
+    });
+  }
+  return events;
+}
 
 /**
  * @param {Awaited<ReturnType<typeof openStack>>} stack

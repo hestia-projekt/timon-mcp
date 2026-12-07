@@ -511,7 +511,13 @@ export function createDaemonClient(options) {
       let text = '';
       try {
         const cap = readCap(route);
-        text = await readCappedText(response, cap.bytes, cap.overflow);
+        // A tail that does not fit is a body error, so the facade can try a
+        // shorter page. A timeout or an unreachable daemon stays
+        // `DaemonCallError` and must not be cached as an oversized tail.
+        const overflow = route.name === 'missions.get' && isPlain(query) && typeof query.tail === 'string'
+          ? new DaemonBodyError()
+          : cap.overflow;
+        text = await readCappedText(response, cap.bytes, overflow);
       } catch (err) {
         if (err instanceof DaemonCallError || err instanceof DaemonBodyError) throw err;
         throw new DaemonCallError();

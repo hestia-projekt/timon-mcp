@@ -1145,7 +1145,8 @@ function refuseKeys(record, allowed, reject) {
 
 /**
  * One chat page. `missing` is a 404. `overflow` is a body past the read cap.
- * Any other transport error is rethrown. A non-200 body is unreadable.
+ * A timeout or an unreachable daemon is rethrown and is not cached.
+ * A non-200 body is unreadable.
  * @param {{ request: Function }} client
  * @param {string} id
  * @param {string} tail
@@ -1157,9 +1158,7 @@ async function readChatTail(client, id, tail) {
   try {
     result = await client.request('GET', `/api/missions/${id}`, undefined, { tail });
   } catch (err) {
-    if (err instanceof DaemonCallError || err instanceof DaemonBodyError) {
-      return { text: null, overflow: err };
-    }
+    if (err instanceof DaemonBodyError) return { text: null, overflow: err };
     throw err;
   }
   if (result.status === 404) return { missing: true, text: null };

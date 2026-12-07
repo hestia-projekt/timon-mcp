@@ -905,6 +905,109 @@ test('a live ask_main clears the previous turn before the next event', async (t)
   assert.equal(JSON.stringify(waited).includes(follow), false);
 });
 
+test('get_reply does not reuse an earlier turn when the latest turn is unanswered', async (t) => {
+  const ctx = await open(t);
+  const started = payload((await post(ctx, rpc('tools/call', {
+    name: 'ask_main',
+    arguments: { message: 'bonjour' },
+  }))).json);
+  const mission = ctx.state.missions.get(started.mission_id);
+  daemonRow(mission);
+  mission.events = [
+    {
+      type: 'user',
+      payload: { message: { content: [{ type: 'text', text: 'OLDER PROMPT' }] } },
+    },
+    {
+      type: 'assistant',
+      payload: { message: { content: [{ type: 'text', text: 'older answer' }] } },
+    },
+    {
+      type: 'user',
+      payload: { message: { content: [{ type: 'text', text: 'NEWER PROMPT' }] } },
+    },
+  ];
+  ctx.missions.assistantText = async () => null;
+  const reply = payload((await post(ctx, rpc('tools/call', {
+    name: 'get_reply',
+    arguments: { mission_id: started.mission_id },
+  }))).json);
+  assert.equal(reply.message, null);
+  assert.equal(JSON.stringify(reply).includes('older answer'), false);
+  assert.equal(JSON.stringify(reply).includes('OLDER PROMPT'), false);
+  assert.equal(JSON.stringify(reply).includes('NEWER PROMPT'), false);
+
+  mission.turn_complete = true;
+  mission.turn_active = false;
+  const start = Date.now();
+  const waited = payload((await post(ctx, rpc('tools/call', {
+    name: 'wait',
+    arguments: { mission_id: started.mission_id, timeout_s: 0.25 },
+  }))).json);
+  assert.equal(JSON.stringify(waited).includes('older answer'), false);
+  assert.equal(waited.message, null);
+  assert.ok(Date.now() - start >= 150, 'wait stopped on the earlier turn');
+
+  mission.events = [
+    {
+      type: 'assistant',
+      payload: { message: { content: [{ type: 'text', text: 'still here' }] } },
+    },
+  ];
+  delete mission.turn_complete;
+  const scrolled = payload((await post(ctx, rpc('tools/call', {
+    name: 'get_reply',
+    arguments: { mission_id: started.mission_id },
+  }))).json);
+  assert.equal(scrolled.message, 'still here');
+});
+
+test('wait does not finish a new turn from an earlier turn_complete', async (t) => {
+  const ctx = await open(t);
+  const started = payload((await post(ctx, rpc('tools/call', {
+    name: 'ask_main',
+    arguments: { message: 'bonjour' },
+  }))).json);
+  const mission = ctx.state.missions.get(started.mission_id);
+  daemonRow(mission);
+  ctx.missions.assistantText = async () => null;
+
+  let release = () => {};
+  const hold = new Promise((resolve) => { release = resolve; });
+  let reads = 0;
+  const priorGet = ctx.missions.get.bind(ctx.missions);
+  ctx.missions.get = async (id) => {
+    reads += 1;
+    if (reads > 1) await hold;
+    return priorGet(id);
+  };
+
+  const pending = post(ctx, rpc('tools/call', {
+    name: 'wait',
+    arguments: { mission_id: started.mission_id, timeout_s: 0.4 },
+  }));
+  const turnListeners = () => ctx.state.listeners.filter((entry) => entry.kind === 'turn_complete').length;
+  const already = turnListeners();
+  await until(() => turnListeners() > already);
+  emitTurn(ctx, started.mission_id, 'pong');
+  ctx.state.emit('event', {
+    missionId: started.mission_id,
+    type: 'user',
+    payload: { message: { content: [{ type: 'text', text: 'suite' }] } },
+  });
+  ctx.state.emit('event', {
+    missionId: started.mission_id,
+    type: 'assistant',
+    payload: { message: { content: [{ type: 'text', text: 'partial' }] } },
+  });
+  release();
+  const body = payload((await pending).json);
+  assert.equal(body.done, false);
+  assert.equal(body.message, 'partial');
+  assert.equal(JSON.stringify(body).includes('pong'), false);
+  assert.equal(JSON.stringify(body).includes('suite'), false);
+});
+
 /**
  * The daemon row has no chat and no turn flags. The fake `send` pushes the
  * prompt into `messages`; that is not the row.

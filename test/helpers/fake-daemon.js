@@ -38,8 +38,14 @@ export async function startFakeDaemon(options) {
   const agents = new Map();
   /** @type {Record<string, unknown>[]} */
   const messages = [];
-  /** @type {{ status: number, body?: unknown, redirect?: boolean } | null} */
+  /** @type {{ status: number, body?: unknown, redirect?: boolean, search?: string, path?: string } | null} */
   let failNext = null;
+  /** Chat page used for `?tail=`. `null` keeps the built-in short page. */
+  /** @type {Array<Record<string, unknown>> | null} */
+  let chatEvents = null;
+  /** Raw JSON body for one tail size, instead of the chat page. */
+  /** @type {Map<string, string>} */
+  const rawTails = new Map();
   /** @type {unknown} */
   let taskListOverride = null;
   /** @type {unknown} */
@@ -154,7 +160,7 @@ export async function startFakeDaemon(options) {
       send(res, 401, { error: 'unauthorized' });
       return;
     }
-    if (failNext) {
+    if (failNext && failNextMatches(failNext, url)) {
       const next = failNext;
       failNext = null;
       if (next.redirect) {
@@ -253,9 +259,21 @@ export async function startFakeDaemon(options) {
         send(res, 404, { error: 'mission not found', code: 'mission_not_found' });
         return;
       }
+      const tail = url.searchParams.get('tail');
+      if (tail && rawTails.has(tail)) {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(rawTails.get(tail));
+        return;
+      }
       const payload = { ...mission };
       if (url.searchParams.get('view') !== 'status') {
-        payload.events = url.searchParams.get('tail') ? chatTail() : [{ payload: 'transcript' }];
+        if (tail) {
+          const source = chatEvents ?? chatTail();
+          const count = Number(tail);
+          payload.events = Number.isInteger(count) && count >= 0 ? source.slice(-count) : source;
+        } else {
+          payload.events = [{ payload: 'transcript' }];
+        }
       }
       send(res, 200, payload);
       return;
@@ -501,9 +519,26 @@ export async function startFakeDaemon(options) {
     routines,
     permissions,
     /**
-     * @param {{ status: number, body?: unknown, redirect?: boolean }} next
+     * Fails one later request. `search` or `path`, when set, leaves other
+     * requests alone until one matches.
+     * @param {{ status: number, body?: unknown, redirect?: boolean, search?: string, path?: string }} next
      */
     failNext(next) { failNext = next; },
+    /**
+     * Events returned for `?tail=`, sliced to that size. `null` restores the
+     * built-in short page.
+     * @param {Array<Record<string, unknown>> | null} events
+     */
+    setChatEvents(events) { chatEvents = events; },
+    /**
+     * Raw body of `GET /api/missions/:id?tail=`. `null` restores the chat page.
+     * @param {string} tail
+     * @param {string | null} body
+     */
+    setRawTail(tail, body) {
+      if (body == null) rawTails.delete(tail);
+      else rawTails.set(tail, body);
+    },
     /**
      * Body of the next `GET /api/tasks`, instead of the stored rows.
      * `null` restores the stored rows. The status query is still recorded.
@@ -840,6 +875,16 @@ function parseBody(text) {
  * @param {number} status
  * @param {unknown} body
  */
+/**
+ * @param {{ search?: string, path?: string }} next
+ * @param {URL} url
+ */
+function failNextMatches(next, url) {
+  if (typeof next.search === 'string' && url.search !== next.search) return false;
+  if (typeof next.path === 'string' && url.pathname !== next.path) return false;
+  return true;
+}
+
 function send(res, status, body) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(body));
