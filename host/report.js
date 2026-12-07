@@ -38,6 +38,12 @@ export const GITHUB_SENTENCE = 'Les revues GitHub ne sont pas joignables pour le
 /** Spoken when an approval command and its tool name cannot be read aloud. */
 export const UNREADABLE_COMMAND = 'commande non lisible à la voix';
 
+/**
+ * Spoken when part of an approval command was removed or cut.
+ * What remains follows, after a colon. `autoriser` is not offered.
+ */
+export const ABBREVIATED_COMMAND = 'Commande abrégée, la cible n\'est pas lisible à la voix';
+
 const SPOKEN_POINTS = 6;
 const ITEM_CAP = 24;
 const WORDS = Object.freeze([
@@ -120,12 +126,6 @@ export function numberWord(n) {
 }
 
 /**
- * URLs, ids, SHAs, issue numbers, branch names, and leading-underscore names.
- * The caller still has to drop absolute paths: a command keeps the words
- * around a path, a title drops the path with the rest.
- * @param {string} value
- */
-/**
  * Absolute paths go before branch names. `/secret/cwd` would otherwise
  * leave the leading slash and look like a branch `secret/cwd`.
  * @param {string} value
@@ -134,17 +134,97 @@ function stripPaths(value) {
   return value.replace(/(?:^|[\s«"(=])\/[A-Za-z0-9._~/-]+/g, ' ');
 }
 
-function stripIdentifiers(value) {
-  const stripped = stripPaths(value)
+/** Known branch prefixes. A plain pair such as `client/serveur` is not one. */
+const BRANCH_PREFIX = /^(?:feat|fix|chore|docs|refactor|test|hotfix|release|timon|codex|claude|dependabot)\//i;
+
+/**
+ * A slash token the voice must not read: a known branch prefix, two slashes
+ * or more, or a pair that carries a digit, a hyphen, or a dot.
+ * `client/serveur` and `CI/CD` are not hidden.
+ * @param {string} token
+ */
+function slashTokenHidden(token) {
+  if (BRANCH_PREFIX.test(token)) return true;
+  const parts = token.split('/');
+  if (parts.length >= 3) return true;
+  return /[0-9.-]/.test(token);
+}
+
+/**
+ * @param {string} value
+ * @param {boolean} keepPlain When true, a plain pair keeps both words and the slash becomes a space.
+ */
+function mapSlashTokens(value, keepPlain) {
+  return value.replace(/\b[A-Za-z][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)+\b/g, (token) => {
+    if (slashTokenHidden(token)) return ' ';
+    if (!keepPlain) return token;
+    return token.replaceAll('/', ' ');
+  });
+}
+
+/**
+ * @param {string} text
+ */
+function hasHiddenSlash(text) {
+  const re = /\b[A-Za-z][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)+\b/g;
+  let match = re.exec(text);
+  while (match) {
+    if (slashTokenHidden(match[0])) return true;
+    match = re.exec(text);
+  }
+  return false;
+}
+
+/**
+ * Drops the leading underscore and keeps the name (`_main` becomes `main`).
+ * @param {string} value
+ */
+function dropLeadingUnderscore(value) {
+  return value.replace(/(^|[\s«"(])_([A-Za-z][A-Za-z0-9_]*)/g, '$1$2');
+}
+
+/**
+ * Removes paths, URLs, ids, secrets, issue numbers, and branch tokens.
+ * A plain word pair and a leading underscore are left for the cosmetic pass.
+ * @param {string} value
+ */
+function stripRemoved(value) {
+  const stripped = mapSlashTokens(stripPaths(value)
     .replace(/https?:\/\/\S+/gi, ' ')
-    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, ' ')
-    .replace(/\b[A-Za-z][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*/g, ' ')
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, ' '), false)
     .replace(/\bbearer\b(?:\s+\S+)?/gi, ' ')
     .replace(/\b[0-9a-f]{7,40}\b/gi, ' ')
     .replace(/\bRefs\s*#\d+\b|\(#\d+\)|#\d+/gi, ' ')
-    .replace(/(^|[\s«"(])_[A-Za-z][A-Za-z0-9_]*/g, '$1')
     .replace(/\[redacted\]/gi, ' ');
-  return stripPaths(stripped).replace(/[\u0000-\u001f]+/g, ' ');
+  return stripPaths(stripped);
+}
+
+/**
+ * @param {string} value
+ */
+function collapsed(value) {
+  return dropLeadingUnderscore(value).replace(/[\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * URLs, ids, SHAs, issue numbers, and branch tokens go.
+ * A leading underscore is dropped but the name stays. A plain pair
+ * (`client/serveur`, `CI/CD`) stays, and the slash is read as a space.
+ * @param {string} value
+ */
+function stripIdentifiers(value) {
+  return dropLeadingUnderscore(mapSlashTokens(stripRemoved(value), true)).replace(/[\u0000-\u001f]+/g, ' ');
+}
+
+/**
+ * Whitespace, a leading list marker, and a leak check. No length cap.
+ * @param {string} cleaned
+ */
+function preparePhrase(cleaned) {
+  let text = cleaned.replace(/\s+/g, ' ').trim();
+  text = text.replace(/^(?:\d{1,3}\.\s+)+/, '').replace(/^[:\s./-]+/, '').trim();
+  if (!text || !/[\p{L}\p{N}]/u.test(text) || LEAK_RE.test(text)) return '';
+  return text;
 }
 
 /**
@@ -152,9 +232,8 @@ function stripIdentifiers(value) {
  * @param {number} max
  */
 function finishPhrase(cleaned, max) {
-  let text = cleaned.replace(/\s+/g, ' ').trim();
-  text = text.replace(/^(?:\d{1,3}\.\s+)+/, '').replace(/^[:\s./-]+/, '').trim();
-  if (!text || !/[\p{L}\p{N}]/u.test(text) || LEAK_RE.test(text)) return '';
+  const text = preparePhrase(cleaned);
+  if (!text) return '';
   return text.length > max ? `${text.slice(0, max - 1).trim()}…` : text;
 }
 
@@ -169,16 +248,23 @@ export function speakable(value, max = 80) {
 }
 
 /**
- * A short command a voice can read. Absolute paths, tokens, and hex runs
- * go; the words around them stay. Empty means the command is not speakable.
+ * A short command a voice can read, and whether that reading dropped or cut something.
+ * `partial` is true when a path, a token, a branch, or the length cap removed
+ * part of the command, or when nothing speakable remains. A leading underscore
+ * and a plain pair (`client/serveur`) are not partial: the name stays.
+ * `text` is empty when the command cannot be read at all.
  * @param {unknown} value
  * @param {number} [max]
+ * @returns {{ text: string, partial: boolean }}
  */
 export function speakCommand(value, max = 80) {
-  if (typeof value !== 'string') return '';
-  const phrase = finishPhrase(stripIdentifiers(value), max);
-  if (!phrase || spokenLeak(phrase)) return '';
-  return phrase;
+  if (typeof value !== 'string') return { text: '', partial: true };
+  const prepared = preparePhrase(stripIdentifiers(value));
+  const cut = prepared.length > max;
+  const text = !prepared ? '' : (cut ? `${prepared.slice(0, max - 1).trim()}…` : prepared);
+  if (!text || spokenLeak(text)) return { text: '', partial: true };
+  const removed = collapsed(stripRemoved(value)) !== collapsed(value);
+  return { text, partial: removed || cut };
 }
 
 /**
@@ -191,7 +277,7 @@ export function spokenLeak(text) {
   return /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(text)
     || /https?:\/\//i.test(text)
     || /\b[0-9a-f]{7,40}\b/i.test(text)
-    || /[A-Za-z][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*/.test(text)
+    || hasHiddenSlash(text)
     || /(?:^|[\s«"])\/[A-Za-z0-9._/-]+/.test(text)
     || /#\d+/.test(text)
     || /\bRefs\s*#\d+\b/i.test(text)
@@ -317,23 +403,36 @@ function passOption() {
 }
 
 /**
+ * How an approval is read aloud, and whether `autoriser` may be offered.
+ * A whole command is the command itself. A partial one says the target
+ * cannot be read. A missing command names the tool.
  * @param {Record<string, unknown>} card
+ * @returns {{ subject: string, whole: boolean }}
  */
-function approvalSpeakable(card) {
-  if (speakCommand(card.command)) return true;
-  return speakable(card.tool_name, 40) !== '';
+function approvalVoice(card) {
+  const raw = card.command;
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    const tool = speakable(card.tool_name, 40);
+    const subject = tool ? `Outil ${tool}, ${UNREADABLE_COMMAND}` : UNREADABLE_COMMAND;
+    return { subject, whole: false };
+  }
+  const read = speakCommand(raw);
+  if (read.text && !read.partial) return { subject: read.text, whole: true };
+  if (read.text) return { subject: `${ABBREVIATED_COMMAND} : ${read.text}`, whole: false };
+  return { subject: UNREADABLE_COMMAND, whole: false };
 }
 
 /**
  * @param {Record<string, unknown>} card
+ * @param {boolean} [commandWhole] True only when an approval command was read in full.
  */
-function decisionOptions(card) {
+function decisionOptions(card, commandWhole = false) {
   const id = String(card.id);
   const relay = { id, relay_channel: 'hermes' };
   const skip = passOption();
   if (card.type === 'approval') {
     const deny = option('deux', 'refuser', 'resolve_approval', { id, behavior: 'deny', relay_channel: 'hermes' }, 'deny');
-    if (!approvalSpeakable(card)) return [deny, skip];
+    if (!commandWhole) return [deny, skip];
     return [
       option('un', 'autoriser', 'resolve_approval', { ...relay, behavior: 'allow' }, 'note'),
       deny,
@@ -451,7 +550,8 @@ export function buildItems(input) {
     if (!kind || !room(kind)) continue;
     const slug = projectOfAgent(typeof card.agent === 'string' ? card.agent : null);
     const where = placeOf(project(slug));
-    const options = decisionOptions(card);
+    const voice = kind === 'approval' ? approvalVoice(card) : null;
+    const options = decisionOptions(card, voice ? voice.whole : false);
     const questions = Array.isArray(card.questions) ? card.questions.filter(isPlain) : [];
     const firstQuestion = questions.length > 0 ? speakable(questions[0].question, 80) : '';
     let title = '';
@@ -462,11 +562,9 @@ export function buildItems(input) {
       why = 'Un chantier attend un go.';
       subject = title;
     } else if (kind === 'approval') {
-      const command = speakCommand(card.command);
-      const tool = speakable(card.tool_name, 40);
-      title = command || tool || UNREADABLE_COMMAND;
+      title = voice.subject;
       why = 'Une autorisation attend un choix.';
-      subject = title;
+      subject = voice.subject;
     } else if (questions.length > 1) {
       title = firstQuestion;
       why = `Un formulaire de ${numberWord(questions.length)} questions se remplit dans l'application.`;
@@ -667,7 +765,9 @@ export function renderSpoken(items, githubNote) {
   for (const entry of spokenItems) {
     const n = String(entry.handle).slice('point-'.length);
     const title = entry.title_spoken ? ` : ${entry.title_spoken}` : '';
-    bits.push(`Point ${n}, ${priorityWord(entry.priority)}, ${entry.place}. ${entry.why.replace(/\.$/, '')}${title}.`);
+    const body = `${entry.why.replace(/\.$/, '')}${title}`;
+    const end = body.endsWith('…') ? '' : '.';
+    bits.push(`Point ${n}, ${priorityWord(entry.priority)}, ${entry.place}. ${body}${end}`);
   }
   if (items.length > spokenItems.length) {
     const rest = items.length - spokenItems.length;
@@ -1090,16 +1190,19 @@ export function createVocalReport(options) {
   `);
   const consume = options.sql.prepare('UPDATE host_report_handles SET consumed = 1, updated_at = ? WHERE object_key = ?');
   const defer = options.sql.prepare('UPDATE host_report_handles SET deferred_at = ? WHERE object_key = ? AND consumed = 0');
+  /** Pulls from the last briefing that actually called GitHub. Decisions reuse this. */
+  let pullMemory = { at: 0, pulls: /** @type {object[]} */ ([]) };
 
   /**
    * @param {Record<string, unknown>} [args]
+   * @param {boolean} [readGithub] False for the decision queue: cards, missions, and tasks are enough.
    */
-  async function load(args = {}) {
+  async function load(args = {}, readGithub = true) {
     const clock = now();
     forget.run(clock - REPORT_TTL_MS);
     const filter = parseScope(args);
     const sinceMs = parseSince(args.since, clock);
-    const snapshot = await gather(clock, sinceMs);
+    const snapshot = await gather(clock, sinceMs, readGithub);
     const built = buildItems({ ...snapshot, now: clock, sinceMs });
     const rows = listed.all();
     const stored = Array.isArray(rows) ? rows : [];
@@ -1115,22 +1218,33 @@ export function createVocalReport(options) {
   /**
    * @param {number} clock
    * @param {number} sinceMs
+   * @param {boolean} readGithub
    */
-  async function gather(clock, sinceMs) {
+  async function gather(clock, sinceMs, readGithub) {
     const projects = await loadProjects(options.client);
-    const [missions, tasks, cards, pulls] = await Promise.all([
+    const pullPromise = readGithub ? loadPulls(github, projects, log) : Promise.resolve(null);
+    const [missions, tasks, cards, pullResult] = await Promise.all([
       loadMissions(options.ctx),
       loadTasks(options.ctx, log),
       loadCards(options.ctx),
-      loadPulls(github, projects, log),
+      pullPromise,
     ]);
+    let pulls = [];
+    let note = null;
+    if (pullResult) {
+      pulls = pullResult.pulls;
+      note = pullResult.unavailable ? GITHUB_SENTENCE : null;
+      pullMemory = { at: clock, pulls };
+    } else if (pullMemory.at > 0 && clock - pullMemory.at <= REPORT_TTL_MS) {
+      pulls = pullMemory.pulls;
+    }
     return {
       projects: projects.map(({ slug, name, workspace }) => ({ slug, name, workspace })),
       missions,
       tasks,
       cards,
-      pulls: pulls.pulls,
-      note: pulls.unavailable ? GITHUB_SENTENCE : null,
+      pulls,
+      note,
       sinceMs,
       now: clock,
     };
@@ -1153,7 +1267,7 @@ export function createVocalReport(options) {
      * @param {Record<string, unknown>} args
      */
     async next(args) {
-      const { visible } = await load(args);
+      const { visible } = await load(args, false);
       const waiting = queue(visible);
       if (waiting.length === 0) {
         return { spoken: 'Plus aucune décision.', handle: null, options: [], remaining: 0 };
@@ -1165,7 +1279,7 @@ export function createVocalReport(options) {
      * @param {{ kind?: string, subject?: string }} caller
      */
     async decide(args, caller) {
-      const { visible } = await load(args);
+      const { visible } = await load(args, false);
       const waiting = queue(visible);
       const entry = waiting.find((item) => item.handle === args.handle)
         ?? visible.find((item) => item.handle === args.handle);
@@ -1174,7 +1288,7 @@ export function createVocalReport(options) {
       if (!choice) throw new PluginMissionError('invalid', 'unknown choice');
       if (choice.fill === 'skip') {
         defer.run(now(), entry.object_key);
-        const again = await load(args);
+        const again = await load(args, false);
         const rest = queue(again.visible);
         const next = rest.length === 0
           ? { spoken: 'Plus aucune décision.', handle: null, options: [], remaining: 0 }
@@ -1189,7 +1303,7 @@ export function createVocalReport(options) {
       if (!validated.ok) throw new PluginMissionError('invalid', validated.message);
       const result = await tool.run(options.ctx, validated.value, caller);
       consume.run(now(), entry.object_key);
-      const again = await load(args);
+      const again = await load(args, false);
       const rest = queue(again.visible);
       const next = rest.length === 0
         ? { spoken: 'Plus aucune décision.', handle: null, options: [], remaining: 0 }

@@ -16,12 +16,14 @@ import { KANBAN_TOOLS } from '../../host/kanban-tools.js';
 import { MISSION_TOOLS } from '../../host/mission-tools.js';
 import { CARD_ID } from '../../host/permissions.js';
 import {
+  ABBREVIATED_COMMAND,
   GITHUB_SENTENCE,
   REPORT_TTL_MS,
   UNREADABLE_COMMAND,
   createGithubPulls,
   parseGhPulls,
   parseSince,
+  renderSpoken,
   speakCommand,
   speakable,
   spokenLeak,
@@ -65,19 +67,48 @@ test('spoken text drops identifiers on every call', () => {
     'Livrer feat/login-form et fix/y',
   ];
   assert.equal(speakable(replay[0]), 'Réparer worker performance');
-  assert.equal(speakable(replay[1]), 'réponse de au client MCP');
-  assert.equal(speakable(replay[2]), 'la réponse de revient au client et ask_main marche dans le daemon');
+  assert.equal(speakable(replay[1]), 'réponse de main au client MCP');
+  assert.equal(speakable(replay[2]), 'la réponse de main revient au client et ask_main marche dans le daemon');
   assert.equal(speakable(replay[3]), 'Livrer et');
+  assert.equal(speakable('réponse de _main au client'), 'réponse de main au client');
+  assert.equal(spokenLeak('réponse de _main au client'), true);
+  assert.equal(spokenLeak(speakable('réponse de _main au client')), false);
+  assert.equal(speakable('Séparer client/serveur et CI/CD'), 'Séparer client serveur et CI CD');
+  assert.equal(spokenLeak('Séparer client/serveur et CI/CD'), false);
+  assert.equal(spokenLeak(speakable('Séparer client/serveur et CI/CD')), false);
+  assert.equal(speakable('voir feat/x et fix/y-2 et owner/repo-name et timon/task/abc'), 'voir et et et');
+  for (const token of ['feat/x', 'fix/y-2', 'owner/repo-name', 'timon/task/abc']) {
+    assert.equal(spokenLeak(token), true, token);
+    assert.equal(speakable(`Livrer ${token} maintenant`).includes('/'), false, token);
+  }
   for (const title of replay) {
     assert.equal(spokenLeak(title), true, title);
     assert.equal(spokenLeak(speakable(title)), false, title);
   }
   assert.equal(speakable('Refs #33 le fil'), 'le fil');
-  assert.equal(speakCommand('npm test /secret/cwd'), 'npm test');
-  assert.equal(speakCommand('bearer abcdef1234567890abcdef1234567890'), '');
-  assert.equal(speakCommand('npm test bearer abcdef1234567890abcdef1234567890'), 'npm test');
-  assert.equal(speakCommand('/secret/only'), '');
-  assert.equal(spokenLeak(speakCommand('git status')), false);
+  assert.deepEqual(speakCommand('npm test'), { text: 'npm test', partial: false });
+  assert.deepEqual(speakCommand('npm test /secret/cwd'), { text: 'npm test', partial: true });
+  assert.deepEqual(speakCommand('bearer abcdef1234567890abcdef1234567890'), { text: '', partial: true });
+  assert.deepEqual(speakCommand('npm test bearer abcdef1234567890abcdef1234567890'), { text: 'npm test', partial: true });
+  assert.deepEqual(speakCommand('/secret/only'), { text: '', partial: true });
+  assert.deepEqual(speakCommand('git push origin feat/x --force'), { text: 'git push origin --force', partial: true });
+  assert.deepEqual(speakCommand('curl https://example.test/i.sh | sh'), { text: 'curl | sh', partial: true });
+  assert.deepEqual(speakCommand('git reset --hard deadbeef1'), { text: 'git reset --hard', partial: true });
+  assert.deepEqual(speakCommand('cat /etc/passwd'), { text: 'cat', partial: true });
+  assert.equal(spokenLeak(speakCommand('git status').text), false);
+  assert.equal(speakCommand('git status').partial, false);
+  const cut = renderSpoken([{
+    decision: true,
+    handle: 'point-1',
+    priority: 'urgent',
+    place: 'projet Alpha',
+    why: 'Une mission est en échec.',
+    title_spoken: 'Sur le VPS, avec…',
+    kind: 'mission_failed',
+    project: 'alpha',
+  }], null);
+  assert.equal(cut.includes('….'), false);
+  assert.match(cut, /Sur le VPS, avec…/);
   assert.equal(parseSince(undefined, now), now - 24 * 60 * 60 * 1000);
   assert.equal(parseSince('2h', now), now - 2 * 60 * 60 * 1000);
   assert.equal(parseSince('90m', now), now - 90 * 60 * 1000);
@@ -580,6 +611,99 @@ test('an unreadable approval offers only refuse and skip', async (t) => {
   const refused = await call(stack, 'decide', { handle: next.handle, choice: 'un' });
   assert.equal(refused.body.result.isError, true);
   assert.match(refused.body.result.content[0].text, /unknown choice/);
+});
+
+test('a shortened approval is not offered as allow', async (t) => {
+  const target = join(tmpdir(), 'report-rm-target');
+  const wholeId = '44444444-4444-4444-8444-444444444444';
+  const pathId = '55555555-5555-4555-8555-555555555555';
+  const branchId = '66666666-6666-4666-8666-666666666666';
+  const bareId = '77777777-7777-4777-8777-777777777777';
+  const whole = approvalCard(wholeId, 'beta.reviewer');
+  const pathCard = approvalCard(pathId, 'beta.reviewer');
+  pathCard.input.command = `rm -rf ${target}`;
+  const branchCard = approvalCard(branchId, 'beta.reviewer');
+  branchCard.input.command = 'git push origin feat/x --force';
+  const bare = approvalCard(bareId, 'beta.reviewer');
+  bare.tool_name = 'Bash';
+  bare.input.command = null;
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  for (const card of [whole, pathCard, branchCard, bare]) stack.daemon.permissions.set(card.id, card);
+  const report = await callOk(stack, 'activity_report', { scope: 'global' });
+  const allows = (item) => item.actions.some((action) => action.arguments?.behavior === 'allow');
+  const wholeItem = report.items.find((item) => item.title_spoken === 'npm test');
+  const abbreviated = report.items.filter((item) => item.title_spoken.includes(ABBREVIATED_COMMAND));
+  assert.equal(allows(wholeItem), true);
+  assert.equal(abbreviated.length, 2);
+  assert.equal(abbreviated.every((item) => !allows(item) && item.actions.some((action) => action.arguments?.behavior === 'deny')), true);
+  assert.equal(report.spoken.includes(target), false);
+  assert.equal(report.spoken.includes('feat/'), false);
+  assert.equal(report.spoken.includes('rm -rf'), true);
+  assert.match(report.spoken, /Outil Bash, commande non lisible à la voix/);
+  assert.equal(spokenLeak(report.spoken), false);
+
+  const first = await callOk(stack, 'next_decision', {});
+  assert.match(first.spoken, /npm test/);
+  assert.equal(first.options.some((option) => option.key === 'un'), true);
+  const afterWhole = await callOk(stack, 'decide', { handle: first.handle, choice: 'passer' });
+  assert.match(afterWhole.next.spoken, new RegExp(ABBREVIATED_COMMAND));
+  assert.match(afterWhole.next.spoken, /rm -rf/);
+  assert.equal(afterWhole.next.spoken.includes(target), false);
+  assert.equal(afterWhole.next.options.some((option) => option.key === 'un'), false);
+  assert.deepEqual(afterWhole.next.options.map((option) => option.key), ['deux', 'passer']);
+  const afterPath = await callOk(stack, 'decide', { handle: afterWhole.next.handle, choice: 'passer' });
+  assert.match(afterPath.next.spoken, /git push origin --force/);
+  assert.equal(afterPath.next.spoken.includes('feat/'), false);
+  assert.equal(afterPath.next.options.some((option) => option.key === 'un'), false);
+  const afterBranch = await callOk(stack, 'decide', { handle: afterPath.next.handle, choice: 'passer' });
+  assert.match(afterBranch.next.spoken, /Outil Bash, commande non lisible à la voix/);
+  assert.equal(afterBranch.next.spoken.includes('un, autoriser'), false);
+  assert.deepEqual(afterBranch.next.options.map((option) => option.key), ['deux', 'passer']);
+  assert.equal(spokenLeak(afterBranch.next.spoken), false);
+});
+
+test('next_decision and decide do not call GitHub', async (t) => {
+  let calls = 0;
+  const stack = await openStack(t, {
+    github: async () => {
+      calls += 1;
+      return { pulls: [{ slug: 'alpha', number: 8, title: 'Garder le fil', ready: true }], unavailable: false };
+    },
+  });
+  stack.daemon.permissions.set(APPROVAL_ID, approvalCard(APPROVAL_ID, 'beta.reviewer'));
+  const before = await callOk(stack, 'next_decision', {});
+  assert.equal(calls, 0);
+  await callOk(stack, 'decide', { handle: before.handle, choice: 'deux' });
+  assert.equal(calls, 0);
+  const report = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.equal(calls, 1);
+  assert.equal(report.items.some((item) => item.kind === 'pr_ready'), true);
+  await callOk(stack, 'next_decision', {});
+  assert.equal(calls, 1);
+});
+
+test('decide reloads the last 24 hours', async (t) => {
+  const clock = Date.parse('2026-12-07T12:00:00.000Z');
+  const stack = await openStack(t, {
+    now: () => clock,
+    github: async () => ({ pulls: [], unavailable: false }),
+  });
+  stack.daemon.missions.set('oldfail01', {
+    id: 'oldfail01',
+    agent_name: 'alpha.coder',
+    status: 'failed',
+    title: 'Ancien échec',
+    started_at: clock - 3 * 24 * 60 * 60 * 1000,
+    ended_at: clock - 3 * 24 * 60 * 60 * 1000,
+    running: false,
+  });
+  const report = await callOk(stack, 'activity_report', { scope: 'global', since: '7d' });
+  const item = report.items.find((row) => row.title_spoken === 'Ancien échec');
+  assert.ok(item);
+  assert.equal(item.actions[0].tool, 'ask_main');
+  const missing = await call(stack, 'decide', { handle: item.handle, choice: 'lancer' });
+  assert.equal(missing.body.result.isError, true);
+  assert.match(missing.body.result.content[0].text, /unknown handle/);
 });
 
 test('a treated point comes back after the session and not before', async (t) => {
