@@ -982,13 +982,14 @@ test('migrations apply once and the state file reopens', async (t) => {
   });
   t.after(() => again.close());
   const count = again.ctx.sql.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get();
-  assert.equal(Number(count.n), 6);
+  assert.equal(Number(count.n), 7);
   const applied = again.ctx.sql.prepare('SELECT name FROM schema_migrations ORDER BY name').all().map((row) => row.name);
   assert.deepEqual(applied, [
     '001-oauth.sql',
     '002-list-index.sql',
     '002-watches.sql',
     '003-pending-cards.sql',
+    '003-watch-occurrence.sql',
     '004-decisions.sql',
     '005-pending-webhook-seq.sql',
   ]);

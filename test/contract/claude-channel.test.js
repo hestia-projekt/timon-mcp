@@ -15,6 +15,7 @@ test('the Claude Code channel advertises the capability and speaks one notificat
       };
     },
   });
+  assert.deepEqual(channel.handle({ method: 'ping', id: 1 }), {});
   const init = channel.handle({ method: 'initialize' });
   assert.equal(init.protocolVersion, LATEST_PROTOCOL_VERSION);
   assert.deepEqual(init.capabilities.experimental['claude/channel'], {});

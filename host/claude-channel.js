@@ -26,6 +26,7 @@ export function createChannel(options = {}) {
      */
     handle(message) {
       const method = typeof message.method === 'string' ? message.method : '';
+      if (method === 'ping') return {};
       if (method === 'initialize') {
         return {
           protocolVersion: LATEST_PROTOCOL_VERSION,

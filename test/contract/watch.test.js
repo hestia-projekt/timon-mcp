@@ -5,8 +5,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { sha256Hex } from '../../lib/auth/crypto.js';
 import { BEARER_SECRET } from '../../lib/constants.js';
-import { resolveTelegramConfig } from '../../lib/mcp/watch-deliver.js';
+import { deliverWatch, resolveTelegramConfig } from '../../lib/mcp/watch-deliver.js';
+import { resolveSubscriber } from '../../lib/mcp/watch.js';
 import { startStandalone } from '../../host/standalone.js';
 import { openStack } from '../helpers/standalone.js';
 
@@ -459,6 +461,382 @@ test('the static bearer is one subscriber when no session is sent', async (t) =>
   assert.equal(listed.body.result.structuredContent.watches.some((row) => row.kind === 'task' && row.id === taskId), true);
 });
 
+test('a second block is a new event, and a restart does not repeat it', async (t) => {
+  const receiver = await startReceiver();
+  t.after(() => receiver.close());
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    env: webhookEnv(receiver.url),
+  });
+  const created = await call(stack, 'add_task', {
+    project: 'alpha',
+    title: 'Hold twice',
+    agent: 'alpha.coder',
+    type: 'chore',
+    alert: { on: ['blocked'], channel: 'webhook' },
+  });
+  const taskId = created.body.result.structuredContent.id;
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, { status: 'BLOCKED', blocked_reason: 'first' });
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+  assert.equal(header(receiver.requests[0].headers, 'webhook-id'), `task_blocked_${taskId}_1`);
+  const delivered = await call(stack, 'get_updates', {});
+  assert.equal(delivered.body.result.structuredContent.events.length, 1);
+
+  const first = await reopen(t, stack, { env: webhookEnv(receiver.url) });
+  await first.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+  const quiet = await call(hostOf(stack, first), 'get_updates', {});
+  assert.deepEqual(quiet.body.result.structuredContent.events, []);
+
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, { status: 'IN_PROGRESS' });
+  await first.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, { status: 'BLOCKED', blocked_reason: 'second' });
+  await first.pollWatch();
+  assert.equal(receiver.requests.length, 2);
+  assert.equal(header(receiver.requests[1].headers, 'webhook-id'), `task_blocked_${taskId}_2`);
+  const second = await call(hostOf(stack, first), 'get_updates', {});
+  assert.equal(second.body.result.structuredContent.events.length, 1);
+  assert.equal(second.body.result.structuredContent.events[0].data.summary, 'second');
+
+  await first.close();
+  const again = await reopen(t, stack, { env: webhookEnv(receiver.url) });
+  await again.pollWatch();
+  assert.equal(receiver.requests.length, 2);
+  const after = await call(hostOf(stack, again), 'get_updates', {});
+  assert.deepEqual(after.body.result.structuredContent.events, []);
+  const watches = await call(hostOf(stack, again), 'list_watches', {});
+  assert.equal(watches.body.result.structuredContent.watches.some((row) => row.id === taskId), true);
+});
+
+test('a resumed mission completion is a second event', async (t) => {
+  const receiver = await startReceiver();
+  t.after(() => receiver.close());
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    env: webhookEnv(receiver.url),
+  });
+  const watched = await call(stack, 'watch', {
+    mission_id: 'ephmission01',
+    alert: { on: ['done'], channel: 'webhook' },
+  });
+  assert.equal(watched.body.result.isError, false);
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 0);
+
+  stack.daemon.missions.get('ephmission01').status = 'completed';
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+  assert.equal(header(receiver.requests[0].headers, 'webhook-id'), 'mission_completed_ephmission01_1');
+  assert.equal(JSON.parse(receiver.requests[0].body).watch.summary, null);
+
+  stack.daemon.missions.get('ephmission01').status = 'running';
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+  stack.daemon.missions.get('ephmission01').status = 'completed';
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 2);
+  assert.equal(header(receiver.requests[1].headers, 'webhook-id'), 'mission_completed_ephmission01_2');
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 2);
+  const watches = await call(stack, 'list_watches', {});
+  assert.equal(watches.body.result.structuredContent.watches.some((row) => row.kind === 'mission' && row.id === 'ephmission01'), true);
+});
+
+test('a project alert does not replay tasks that were already done', async (t) => {
+  const receiver = await startReceiver();
+  t.after(() => receiver.close());
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    env: webhookEnv(receiver.url),
+  });
+  seedTasks(stack, 'alpha', 120, 'DONE');
+  const set = await call(stack, 'set_alert', {
+    project: 'alpha',
+    on: ['done'],
+    channel: 'webhook',
+  });
+  assert.equal(set.body.result.isError, false);
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 0);
+  const inbox = await call(stack, 'get_updates', {});
+  assert.deepEqual(inbox.body.result.structuredContent.events, []);
+
+  const created = await daemonSend(stack, 'POST', '/api/tasks', {
+    title: 'After the alert',
+    project: 'alpha',
+    agent_name: 'alpha.coder',
+    type: 'chore',
+  });
+  const taskId = created.task.id;
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, { status: 'DONE' });
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+  assert.equal(JSON.parse(receiver.requests[0].body).watch.id, taskId);
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+});
+
+test('a project alert sees a new task past a long board of another project', async (t) => {
+  const receiver = await startReceiver();
+  t.after(() => receiver.close());
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    env: webhookEnv(receiver.url),
+  });
+  seedTasks(stack, 'beta', 120, 'PENDING');
+  const set = await call(stack, 'set_alert', {
+    project: 'alpha',
+    on: ['done'],
+    channel: 'webhook',
+  });
+  assert.equal(set.body.result.isError, false);
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 0);
+
+  const created = await daemonSend(stack, 'POST', '/api/tasks', {
+    title: 'Outside MCP',
+    description: SECRET_DESCRIPTION,
+    project: 'alpha',
+    agent_name: 'alpha.coder',
+    type: 'chore',
+  });
+  const taskId = created.task.id;
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, { status: 'DONE' });
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+  const body = JSON.parse(receiver.requests[0].body);
+  assert.equal(body.event, 'task_done');
+  assert.equal(body.watch.id, taskId);
+  assert.equal(body.watch.project, 'alpha');
+  assert.equal(receiver.requests[0].body.includes(SECRET_DESCRIPTION), false);
+});
+
+test('a finished direct watch is not read again', async (t) => {
+  const stack = await openStack(t);
+  const created = await call(stack, 'add_task', {
+    project: 'alpha',
+    title: 'Ship once',
+    agent: 'alpha.coder',
+    type: 'chore',
+  });
+  const taskId = created.body.result.structuredContent.id;
+  const keeper = await call(stack, 'add_task', {
+    project: 'alpha',
+    title: 'Still open',
+    agent: 'alpha.coder',
+    type: 'chore',
+  });
+  assert.equal(keeper.body.result.isError, false);
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, { status: 'DONE' });
+  await stack.host.pollWatch();
+  const updates = await call(stack, 'get_updates', {});
+  assert.equal(updates.body.result.structuredContent.events.length, 1);
+  assert.equal(updates.body.result.structuredContent.events[0].data.id, taskId);
+  const listed = await call(stack, 'list_watches', {});
+  const watches = listed.body.result.structuredContent.watches;
+  assert.equal(watches.some((row) => row.id === taskId), false);
+  assert.equal(watches.some((row) => row.id === keeper.body.result.structuredContent.id), true);
+
+  const reads = () => stack.daemon.requests.filter((row) => row.method === 'GET' && row.path === `/api/tasks/${taskId}`).length;
+  const before = reads();
+  await stack.host.pollWatch();
+  assert.equal(reads(), before);
+});
+
+test('an alert on a channel that is not configured is refused before the launch', async (t) => {
+  const stack = await openStack(t);
+  const before = stack.daemon.requests.filter((row) => row.method === 'POST' && row.path === '/api/tasks').length;
+  const launched = await call(stack, 'add_task', {
+    project: 'alpha',
+    title: 'No bot',
+    agent: 'alpha.coder',
+    type: 'chore',
+    alert: true,
+  });
+  assert.equal(launched.body.error.code, -32602);
+  assert.equal(launched.body.error.message, 'channel is not configured');
+  const after = stack.daemon.requests.filter((row) => row.method === 'POST' && row.path === '/api/tasks').length;
+  assert.equal(after, before);
+
+  const hooked = await call(stack, 'set_alert', {
+    project: 'alpha',
+    on: ['done'],
+    channel: 'webhook',
+  });
+  assert.equal(hooked.body.error.code, -32602);
+  assert.equal(hooked.body.error.message, 'channel is not configured');
+  const watched = await call(stack, 'watch', {
+    task_id: 'ephtask0001',
+    alert: { on: ['done'], channel: 'telegram' },
+  });
+  assert.equal(watched.body.error.message, 'channel is not configured');
+  const listed = await call(stack, 'list_watches', {});
+  assert.deepEqual(listed.body.result.structuredContent.watches, []);
+});
+
+test('tools/list shows the alert shape', async (t) => {
+  const stack = await openStack(t);
+  const listed = await listTools(stack);
+  const tools = new Map(listed.body.result.tools.map((tool) => [tool.name, tool]));
+  for (const name of ['add_task', 'create_task', 'ask_main', 'watch']) {
+    const alert = tools.get(name).inputSchema.properties.alert;
+    assert.equal(alert.oneOf[0].const, true);
+    assert.deepEqual(alert.oneOf[1].properties.on.items.enum, ['done', 'blocked', 'failed', 'question', 'pr_ready']);
+    assert.equal(alert.oneOf[1].additionalProperties, false);
+    assert.ok(alert.oneOf[1].properties.channel.enum.includes('telegram'));
+    assert.ok(alert.oneOf[1].properties.channel.enum.includes('webhook'));
+  }
+  const set = tools.get('set_alert').inputSchema.properties;
+  assert.deepEqual(set.on.items.enum, ['done', 'blocked', 'failed', 'question', 'pr_ready']);
+  assert.ok(set.channel.enum.includes('telegram'));
+  assert.ok(set.channel.enum.includes('webhook'));
+  assert.ok(set.channel.enum.includes('email'));
+  assert.ok(set.channel.enum.includes('ntfy'));
+});
+
+test('the same session id does not join two authenticated callers', async (t) => {
+  const stack = await openStack(t);
+  const subjectA = 'a'.repeat(64);
+  const subjectB = 'b'.repeat(64);
+  const tokenA = 'oauth-token-a-value';
+  const tokenB = 'oauth-token-b-value';
+  const insert = stack.host.ctx.sql.prepare(`
+    INSERT INTO oauth_tokens (token_hash, kind, client_id, resource, subject, family_id, expires_at, revoked_at, created_at)
+    VALUES (?, 'access', 'client', 'https://example.test', ?, 'family', ?, NULL, ?)
+  `);
+  const now = Date.now();
+  insert.run(sha256Hex(tokenA), subjectA, now + 60_000, now);
+  insert.run(sha256Hex(tokenB), subjectB, now + 60_000, now);
+  const subA = await resolveSubscriber(bearerReq(tokenA, 'shared'), stack.host.ctx);
+  const subB = await resolveSubscriber(bearerReq(tokenB, 'shared'), stack.host.ctx);
+  assert.equal(subA, `session:oauth:${subjectA}:shared`);
+  assert.equal(subB, `session:oauth:${subjectB}:shared`);
+  assert.notEqual(subA, subB);
+  assert.equal(await resolveSubscriber({ headers: { 'mcp-session-id': 'shared' } }, stack.host.ctx), null);
+  const staticSub = await resolveSubscriber(bearerReq(stack.bearer, 'alice'), stack.host.ctx);
+  assert.equal(staticSub, 'session:token:static:alice');
+  assert.equal(staticSub.includes(stack.bearer), false);
+
+  const created = await daemonSend(stack, 'POST', '/api/tasks', {
+    title: 'Shared header',
+    project: 'alpha',
+    agent_name: 'alpha.coder',
+    type: 'chore',
+  });
+  const taskId = created.task.id;
+  stack.host.ctx.watchEngine.note(subA, { kind: 'task', target: taskId, label: 'A', project: 'alpha' }, null);
+  stack.host.ctx.watchEngine.note(subB, { kind: 'task', target: taskId, label: 'B', project: 'alpha' }, null);
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, { status: 'DONE' });
+  await stack.host.pollWatch();
+  const gotA = stack.host.ctx.watchEngine.take(subA, {});
+  const gotB = stack.host.ctx.watchEngine.take(subB, {});
+  assert.equal(gotA.events.length, 1);
+  assert.equal(gotB.events.length, 1);
+  assert.equal(gotA.events[0].data.id, taskId);
+  assert.equal(gotB.events[0].data.id, taskId);
+});
+
+test('telegram sends the spoken sentence, retries once, and does not log the token', async (t) => {
+  const token = '1234567890:AAHtelegramToken';
+  const warnings = [];
+  const limited = [];
+  await deliverWatch({
+    watchTelegram: { token, chatId: '4242' },
+    watchFetch: async (_url, init) => {
+      limited.push(init.body);
+      return { status: 200 };
+    },
+    watchSleep: async () => {},
+    log: { warn(message) { warnings.push(message); } },
+  }, {
+    event: 'task_done',
+    id: 'task-1',
+    spoken: 'z'.repeat(600),
+    channels: ['telegram'],
+    occurrence: 1,
+    document: { event: 'task_done', watch: { summary: SECRET_DESCRIPTION } },
+  });
+  const sent = JSON.parse(limited[0]);
+  assert.equal(sent.chat_id, '4242');
+  assert.equal(sent.text.length, 500);
+  assert.equal(Object.keys(sent).length, 2);
+  assert.equal(limited[0].includes(token), false);
+  assert.equal(limited[0].includes(SECRET_DESCRIPTION), false);
+
+  const refused = [];
+  await deliverWatch({
+    watchTelegram: { token, chatId: '4242' },
+    watchFetch: async () => {
+      refused.push(1);
+      return { status: 400 };
+    },
+    watchSleep: async () => {},
+    log: { warn(message) { warnings.push(message); } },
+  }, {
+    event: 'task_done',
+    id: 'task-1',
+    spoken: `down ${token}`,
+    channels: ['telegram'],
+    document: { event: 'task_done', watch: {} },
+  });
+  assert.equal(refused.length, 1);
+  assert.deepEqual(warnings, ['watch telegram failed']);
+  assert.equal(warnings.some((line) => line.includes(token)), false);
+
+  /** @type {string[]} */
+  const bodies = [];
+  let fails = 1;
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    fetch: async (_url, init) => {
+      bodies.push(init.body);
+      if (fails > 0) {
+        fails -= 1;
+        throw new Error('transient');
+      }
+      return { status: 200 };
+    },
+    env: {
+      TIMON_MCP_TELEGRAM_BOT_TOKEN: token,
+      TIMON_MCP_TELEGRAM_CHAT_ID: '4242',
+    },
+  });
+  const created = await call(stack, 'add_task', {
+    project: 'alpha',
+    title: 'Ping the bot',
+    description: SECRET_DESCRIPTION,
+    agent: 'alpha.coder',
+    type: 'chore',
+    alert: true,
+  });
+  assert.equal(created.body.result.isError, false);
+  const taskId = created.body.result.structuredContent.id;
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, { status: 'DONE' });
+  await stack.host.pollWatch();
+  assert.equal(bodies.length, 2);
+  const payload = JSON.parse(bodies[1]);
+  assert.equal(payload.chat_id, '4242');
+  assert.equal(payload.text, 'la tâche Ping the bot est terminée');
+  assert.equal(bodies.some((body) => body.includes(token) || body.includes(SECRET_DESCRIPTION)), false);
+  assert.equal(JSON.stringify(stack.logs).includes(token), false);
+  assert.equal(JSON.stringify(stack.journal).includes(token), false);
+
+  const again = await reopen(t, stack, {
+    fetch: async () => {
+      bodies.push('restart');
+      return { status: 200 };
+    },
+    env: {
+      TIMON_MCP_TELEGRAM_BOT_TOKEN: token,
+      TIMON_MCP_TELEGRAM_CHAT_ID: '4242',
+    },
+  });
+  await again.pollWatch();
+  assert.equal(bodies.some((body) => body === 'restart'), false);
+});
+
 /**
  * @param {string} url
  */
@@ -467,6 +845,79 @@ function webhookEnv(url) {
     TIMON_MCP_PENDING_WEBHOOK_URL: url,
     TIMON_MCP_PENDING_WEBHOOK_SECRET: HOOK_SECRET,
   };
+}
+
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ * @param {{ env?: Record<string, string>, fetch?: typeof fetch }} extra
+ */
+async function reopen(t, stack, extra = {}) {
+  await stack.host.close();
+  const again = await startStandalone({
+    port: 0,
+    daemonUrl: stack.daemon.origin,
+    tokenFile: stack.tokenFile,
+    dbFile: stack.dbFile,
+    env: { [BEARER_SECRET]: stack.bearer, ...(extra.env ?? {}) },
+    journal: [],
+    logs: [],
+    pendingPoll: false,
+    watchPoll: false,
+    sleep: async () => {},
+    fetch: extra.fetch,
+  });
+  t.after(() => again.close());
+  return again;
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ * @param {{ baseUrl: string }} host
+ */
+function hostOf(stack, host) {
+  return { host, bearer: stack.bearer };
+}
+
+/**
+ * @param {string} token
+ * @param {string} session
+ */
+function bearerReq(token, session) {
+  return {
+    headers: {
+      authorization: `Bearer ${token}`,
+      'mcp-session-id': session,
+    },
+  };
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ * @param {string} project
+ * @param {number} count
+ * @param {string} status
+ */
+function seedTasks(stack, project, count, status) {
+  for (let i = 0; i < count; i += 1) {
+    const id = `${project}old${String(i).padStart(4, '0')}`;
+    stack.daemon.tasks.set(id, {
+      id,
+      title: `Old ${i}`,
+      description: '',
+      status,
+      agent_name: `${project}.coder`,
+      project,
+      type: 'chore',
+      priority: 1,
+      deps: '[]',
+      base_branch: null,
+      blocked_reason: null,
+      done_comment: null,
+      created_at: 100 + i,
+      updated_at: 100 + i,
+    });
+  }
 }
 
 /**
@@ -483,6 +934,20 @@ function leadOf(text) {
  * @param {Record<string, unknown>} args
  * @param {Record<string, string>} [extra]
  */
+async function listTools(stack) {
+  const response = await fetch(`${stack.host.baseUrl}/api/plugins/timon-mcp/mcp`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${stack.bearer}`,
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+  });
+  const text = await response.text();
+  return { httpStatus: response.status, text, body: JSON.parse(text) };
+}
+
 async function call(stack, name, args, extra = {}) {
   const response = await fetch(`${stack.host.baseUrl}/api/plugins/timon-mcp/mcp`, {
     method: 'POST',

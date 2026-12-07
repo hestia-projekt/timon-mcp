@@ -39,7 +39,7 @@ const OVERSIZED_TAIL_MAX = 200;
 const oversizedTails = new Set();
 const LIST_STATUS = new Set(['running', 'completed', 'failed', 'terminated']);
 const LIST_FILTERS = new Set(['project', 'agent', 'status', 'limit']);
-const TASK_LIST_FILTERS = new Set(['project', 'agent', 'status', 'type', 'limit']);
+const TASK_LIST_FILTERS = new Set(['project', 'agent', 'status', 'type', 'limit', 'omit']);
 const OPEN_TASK_KEYS = new Set(['project', 'title', 'description', 'agent', 'type', 'base', 'deps', 'priority']);
 const UPDATE_TASK_KEYS = new Set(['title', 'description', 'priority', 'deps', 'agent']);
 const MOVE_TASK_KEYS = new Set(['status', 'reason', 'comment']);
@@ -474,8 +474,11 @@ export function createTaskFacade(deps) {
     /**
      * Every task on the install. Release 0.1.8 is asked for `status` only:
      * it has no limit, project, agent, type, or pagination. Those three filters
-     * are applied here, after the body is read. A body past the list ceiling
-     * is `too_large`, not an unreachable daemon. Overrides and paths are dropped.
+     * are applied here, after the body is read, and before `limit`. `omit` is
+     * an internal id list (not a tool argument): those rows are skipped before
+     * the cap, so a finished task does not hide a newer one. A body past the
+     * list ceiling is `too_large`, not an unreachable daemon. Overrides and
+     * paths are dropped.
      * @param {Record<string, unknown>} [opts]
      */
     async listAll(opts = {}) {
@@ -493,6 +496,7 @@ export function createTaskFacade(deps) {
         if (filter.agent && row.agent_name !== filter.agent) continue;
         if (filter.status && row.status !== filter.status) continue;
         if (filter.type && row.type !== filter.type) continue;
+        if (filter.omit && filter.omit.has(row.id)) continue;
         out.push(projectTaskList(row));
         if (out.length >= filter.limit) break;
       }
@@ -981,9 +985,10 @@ function requireTaskId(id) {
 function taskListFilter(opts) {
   const record = isPlain(opts) ? opts : {};
   refuseTaskKeys(record, TASK_LIST_FILTERS);
-  /** @type {{ limit: number, project?: string, agent?: string, status?: string, type?: string }} */
+  /** @type {{ limit: number, project?: string, agent?: string, status?: string, type?: string, omit: Set<string> | null }} */
   const filter = {
     limit: boundedLimit(record.limit, 50, () => new PluginTaskError('invalid', 'limit is invalid')),
+    omit: omitIds(record.omit),
   };
   if (record.project !== undefined) {
     if (!isProject(record.project)) throw new PluginTaskError('invalid', 'project is invalid');
@@ -1002,6 +1007,25 @@ function taskListFilter(opts) {
     filter.type = record.type;
   }
   return filter;
+}
+
+/**
+ * Ids left out before the list cap. Absent means keep every matching row.
+ * @param {unknown} value
+ * @returns {Set<string> | null}
+ */
+function omitIds(value) {
+  if (value === undefined) return null;
+  if (!Array.isArray(value) || value.length > 5000) {
+    throw new PluginTaskError('invalid', 'omit is invalid');
+  }
+  /** @type {Set<string>} */
+  const ids = new Set();
+  for (const id of value) {
+    if (!isMissionId(id)) throw new PluginTaskError('invalid', 'omit is invalid');
+    ids.add(id);
+  }
+  return ids;
 }
 
 /**

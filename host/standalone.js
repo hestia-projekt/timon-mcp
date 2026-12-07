@@ -94,6 +94,7 @@ const SETTING_KEYS = [
  * @param {boolean} [options.recordReads] When true, `ctx.sql` keeps the last 64 `.all()` row counts. Off in production.
  * @param {boolean} [options.pendingPoll] When false, the permissions poller does not start. A call to `pollPending` still runs one pass. Default true.
  * @param {(ms: number) => Promise<void>} [options.sleep] Wait used between webhook retries. Tests pass a function that does not delay.
+ * @param {typeof fetch} [options.fetch] Telegram sender. Tests pass a stand-in. Production uses `fetch`.
  */
 export async function startStandalone(options = {}) {
   const env = options.env ?? process.env;
@@ -297,6 +298,7 @@ export async function startStandalone(options = {}) {
   ctx.watchWebhookEvents = watchWebhookEvents;
   ctx.watchSleep = typeof options.sleep === 'function' ? options.sleep : undefined;
   ctx.watchNow = typeof options.now === 'function' ? options.now : undefined;
+  ctx.watchFetch = typeof options.fetch === 'function' ? options.fetch : undefined;
 
   try {
     apply(ctx);

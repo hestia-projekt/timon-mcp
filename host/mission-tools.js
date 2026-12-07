@@ -23,7 +23,7 @@ import { acceptsJson, foreignOrigin, header } from '../lib/mcp/origin.js';
 import { publishedTool } from '../lib/mcp/annotations.js';
 import { noteInternalFailure } from '../lib/mcp/note.js';
 import { TOOLS, explainToolError, toolError, validateInput } from '../lib/mcp/tools.js';
-import { noteLaunchFromResult, parseAlert, resolveSubscriber, withUpdates } from '../lib/mcp/watch.js';
+import { assertAlertConfigured, noteLaunchFromResult, parseAlert, resolveSubscriber, withUpdates } from '../lib/mcp/watch.js';
 import { installLaunchAlerts } from './watch-tools.js';
 import { AUTOMATION_TOOLS } from './automation-tools.js';
 import { PILOT_TOOLS } from './pilot-tools.js';
@@ -277,6 +277,7 @@ async function handle(req, res, next, ctx) {
     if (Object.prototype.hasOwnProperty.call(validated.value, 'alert')) {
       alert = parseAlert(validated.value.alert);
     }
+    if (alert) assertAlertConfigured(ctx, alert);
     const args = { ...validated.value };
     delete args.alert;
     const caller = target.tool.needsCaller ? await resolveCaller(req, ctx) : undefined;
