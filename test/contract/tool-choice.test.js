@@ -6,7 +6,9 @@ import { DECISION_TOOLS } from '../../host/decision-tools.js';
 import { KANBAN_TOOLS } from '../../host/kanban-tools.js';
 import { MISSION_TOOLS } from '../../host/mission-tools.js';
 import { PENDING_TOOLS } from '../../host/pending-tools.js';
-import { publishTool, TOOLS } from '../../lib/mcp/tools.js';
+import { PILOT_TOOLS } from '../../host/pilot-tools.js';
+import { publishedTool } from '../../lib/mcp/annotations.js';
+import { TOOLS } from '../../lib/mcp/tools.js';
 
 const ALL = [
   ...TOOLS,
@@ -16,6 +18,7 @@ const ALL = [
   ...AUTOMATION_TOOLS,
   ...PENDING_TOOLS,
   ...DECISION_TOOLS,
+  ...PILOT_TOOLS,
 ];
 
 const READ_ONLY = new Set([
@@ -27,20 +30,27 @@ const READ_ONLY = new Set([
   'list_workflows', 'get_workflow', 'list_workflow_runs',
   'list_routines', 'get_routine',
   'list_pending', 'list_decisions',
+  'search_missions', 'get_mission_trace',
+  'list_project_todos', 'search_memory', 'list_memory_rules',
+  'list_triggers', 'list_workspaces',
+]);
+
+const DESTRUCTIVE = new Set([
+  'stop_mission', 'stop_scope', 'kill_mission', 'delete_task', 'remove_memory_rule',
 ]);
 
 test('every tool tells a model when to use it and whether it writes', () => {
   const names = ALL.map((tool) => tool.name);
   assert.equal(new Set(names).size, names.length);
-  assert.equal(names.length, 38);
+  assert.equal(names.length, 58);
   for (const tool of ALL) {
     assert.equal(typeof tool.description, 'string');
     assert.equal(tool.description.length > 40, true, tool.name);
-    const listed = publishTool(tool);
+    const listed = publishedTool(tool);
     assert.equal(typeof listed.annotations, 'object', tool.name);
     assert.equal(listed.annotations.readOnlyHint, READ_ONLY.has(tool.name), tool.name);
     assert.equal(listed.annotations.openWorldHint, true, tool.name);
-    assert.equal(listed.annotations.destructiveHint, READ_ONLY.has(tool.name) ? false : listed.annotations.destructiveHint, tool.name);
+    assert.equal(listed.annotations.destructiveHint, DESTRUCTIVE.has(tool.name), tool.name);
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
   }
   const text = Object.fromEntries(ALL.map((tool) => [tool.name, tool.description]));

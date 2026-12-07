@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { DIRECT_FROM_AGENT, DIRECT_FROM_MISSION } from '../../host/names.js';
 import { CARD_ID } from '../../host/permissions.js';
+import { servePilot } from './fake-pilot.js';
 
 /** Account id the fake `GET /api/auth/me` returns unless a test replaces it. */
 export const FAKE_ACCOUNT_ID = 'operator-1';
@@ -48,6 +49,20 @@ export async function startFakeDaemon(options) {
   const rawTails = new Map();
   /** @type {unknown} */
   let taskListOverride = null;
+  /** @type {unknown} */
+  let todoListOverride = null;
+  /** @type {unknown} */
+  let ruleListOverride = null;
+  /** @type {unknown} */
+  let missionSearchOverride = null;
+  /** @type {unknown} */
+  let memorySearchOverride = null;
+  /** @type {unknown} */
+  let traceOverride = null;
+  /** @type {unknown} */
+  let triggerListOverride = null;
+  /** @type {unknown} */
+  let workspaceListOverride = null;
   /** @type {unknown} */
   let pipelinesListOverride = null;
   /** @type {unknown} */
@@ -172,6 +187,35 @@ export async function startFakeDaemon(options) {
       return;
     }
     const method = req.method || 'GET';
+    if (method === 'GET' && url.pathname === '/api/project-todo' && todoListOverride !== null) {
+      send(res, 200, todoListOverride);
+      return;
+    }
+    if (method === 'GET' && url.pathname === '/api/memory/rules' && ruleListOverride !== null) {
+      send(res, 200, ruleListOverride);
+      return;
+    }
+    if (method === 'GET' && url.pathname === '/api/missions/search' && missionSearchOverride !== null) {
+      send(res, 200, missionSearchOverride);
+      return;
+    }
+    if (method === 'GET' && url.pathname === '/api/memory/search' && memorySearchOverride !== null) {
+      send(res, 200, memorySearchOverride);
+      return;
+    }
+    if (method === 'GET' && url.pathname.startsWith('/api/trace/') && traceOverride !== null) {
+      send(res, 200, traceOverride);
+      return;
+    }
+    if (method === 'GET' && url.pathname === '/api/triggers' && triggerListOverride !== null) {
+      send(res, 200, triggerListOverride);
+      return;
+    }
+    if (method === 'GET' && url.pathname === '/api/workspaces' && workspaceListOverride !== null) {
+      send(res, 200, workspaceListOverride);
+      return;
+    }
+    if (servePilot(method, url, bodyText, res, { tasks, routines, missions })) return;
     if (method === 'POST' && url.pathname === '/api/missions') {
       const body = parseBody(bodyText);
       const id = randomUUID();
@@ -545,6 +589,48 @@ export async function startFakeDaemon(options) {
      * @param {unknown} body
      */
     setTaskList(body) { taskListOverride = body; },
+    /**
+     * Body of `GET /api/project-todo`, instead of the built-in idea.
+     * `null` restores that idea.
+     * @param {unknown} body
+     */
+    setTodoList(body) { todoListOverride = body; },
+    /**
+     * Body of `GET /api/memory/rules`, instead of the built-in rule.
+     * `null` restores that rule.
+     * @param {unknown} body
+     */
+    setRuleList(body) { ruleListOverride = body; },
+    /**
+     * Body of `GET /api/missions/search`, instead of the built-in hit.
+     * `null` restores that hit.
+     * @param {unknown} body
+     */
+    setMissionSearch(body) { missionSearchOverride = body; },
+    /**
+     * Body of `GET /api/memory/search`, instead of the built-in hit.
+     * `null` restores that hit.
+     * @param {unknown} body
+     */
+    setMemorySearch(body) { memorySearchOverride = body; },
+    /**
+     * Body of `GET /api/trace/:id`, instead of the built-in trace.
+     * `null` restores that trace.
+     * @param {unknown} body
+     */
+    setTrace(body) { traceOverride = body; },
+    /**
+     * Body of `GET /api/triggers`, instead of the built-in triggers.
+     * `null` restores those triggers.
+     * @param {unknown} body
+     */
+    setTriggerList(body) { triggerListOverride = body; },
+    /**
+     * Body of `GET /api/workspaces`, instead of the built-in workspaces.
+     * `null` restores those workspaces.
+     * @param {unknown} body
+     */
+    setWorkspaceList(body) { workspaceListOverride = body; },
     /**
      * Body of the next `GET /api/pipelines`, instead of the stored rows.
      * `null` restores the stored rows.

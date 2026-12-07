@@ -6,7 +6,7 @@
  * `done_comment` is the comment field `PUT /api/tasks/:id` accepts in release
  * 0.1.8. That release stores it only when the same request changes the status,
  * so a comment is a field of `move_task` and not its own tool.
- * `blocked_reason` is the reason stored for `BLOCKED`. There is no delete.
+ * `blocked_reason` is the reason stored for `BLOCKED`. Delete is `delete_task`.
  */
 import { MESSAGE_MAX_CHARS } from '../lib/constants.js';
 import { READ_ONLY_ANNOTATIONS, writeAnnotations } from '../lib/mcp/tools.js';
@@ -107,7 +107,7 @@ export const KANBAN_TOOLS = [
   },
   {
     name: 'update_task',
-    annotations: writeAnnotations(),
+    annotations: writeAnnotations({ idempotent: true }),
     ...schema(
       'Changes the title, description, priority, dependencies, or agent of one task. Does not change the status: use `move_task` for that. At least one field. Does not count against the host spawn window. No override is accepted.',
       {
@@ -133,7 +133,7 @@ export const KANBAN_TOOLS = [
   },
   {
     name: 'move_task',
-    annotations: writeAnnotations({ destructive: true }),
+    annotations: writeAnnotations({ idempotent: true }),
     ...schema(
       'Changes the status of one task. Use `update_task` to change the title or the description without moving it. BLOCKED requires reason (stored as blocked_reason). Optional comment is sent as done_comment in the same request. Release 0.1.8 stores that field only when the status value changes. Does not count against the host spawn window.',
       {

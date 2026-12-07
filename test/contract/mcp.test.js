@@ -105,6 +105,9 @@ test('tools/list returns exactly the six tools, each with a strict schema', asyn
   for (const tool of listed.json.result.tools) {
     assert.equal(tool.inputSchema.additionalProperties, false);
     assert.equal(tool.inputSchema.type, 'object');
+    assert.equal(typeof tool.annotations.readOnlyHint, 'boolean');
+    assert.equal(typeof tool.annotations.destructiveHint, 'boolean');
+    assert.equal(typeof tool.annotations.idempotentHint, 'boolean');
   }
   assert.equal(ctx.state.calls.length, 0);
 });

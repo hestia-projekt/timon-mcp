@@ -36,7 +36,7 @@ export const DECISION_TOOLS = [
   {
     name: 'answer_question',
     needsCaller: true,
-    annotations: writeAnnotations(),
+    annotations: writeAnnotations({ idempotent: true }),
     ...schema(
       'Answers a waiting question or kanban plan. For a tool approval, use `resolve_approval`. id is the card id from `list_pending`. A question takes answers, an object keyed by the question text, and an optional note. Each choice must be one of the options the question offered, and choices is accepted only when that question is multi-select. A plan takes plan (mode, roles, and optional groups and note). cancel set to true closes the form and sends no answer. Give only one of answers, plan, or cancel. Optional relay_channel defaults to hermes. The host reads the card from the daemon before it answers and refuses a tool approval. The status is the one the daemon accepted. decided_by is not a parameter. Does not count against the host spawn window. Does not emit the pending webhook.',
       {
@@ -61,7 +61,7 @@ export const DECISION_TOOLS = [
   {
     name: 'resolve_approval',
     needsCaller: true,
-    annotations: writeAnnotations(),
+    annotations: writeAnnotations({ idempotent: true }),
     ...schema(
       'Allows or denies a waiting tool approval. For a question or a kanban plan, use `answer_question`. id is the card id from `list_pending`. behavior is allow or deny. deny takes an optional message of at most 2000 characters. scope, paste, and updatedInput are not parameters and are refused. The host reads the card from the daemon before it answers and refuses a question or a kanban plan. Optional relay_channel defaults to hermes. The status is the one the daemon accepted. decided_by is not a parameter. Does not count against the host spawn window. Does not emit the pending webhook.',
       {
