@@ -254,7 +254,9 @@ export async function startFakeDaemon(options) {
         return;
       }
       const payload = { ...mission };
-      if (url.searchParams.get('view') !== 'status') payload.events = [{ payload: 'transcript' }];
+      if (url.searchParams.get('view') !== 'status') {
+        payload.events = url.searchParams.get('tail') ? chatTail() : [{ payload: 'transcript' }];
+      }
       send(res, 200, payload);
       return;
     }
@@ -719,6 +721,53 @@ function missionRow(id, agent, echoed) {
     tokens_in: 9,
     children: [],
   };
+}
+
+/**
+ * One short chat page. The assistant text of the last turn is `pong`.
+ * The older turn, the user prompt and the thinking block must not be copied.
+ */
+function chatTail() {
+  return [
+    {
+      id: 1,
+      type: 'user',
+      timestamp: 1,
+      payload: { message: { role: 'user', content: [{ type: 'text', text: 'OLDER PROMPT' }] } },
+    },
+    {
+      id: 2,
+      type: 'assistant',
+      timestamp: 2,
+      payload: { message: { role: 'assistant', content: [{ type: 'text', text: 'older answer' }] } },
+    },
+    {
+      id: 3,
+      type: 'user',
+      timestamp: 3,
+      payload: { message: { role: 'user', content: [{ type: 'tool_result', content: 'TOOL OUTPUT' }] } },
+    },
+    {
+      id: 4,
+      type: 'user',
+      timestamp: 4,
+      payload: { message: { role: 'user', content: [{ type: 'text', text: 'NEWER PROMPT' }] } },
+    },
+    {
+      id: 5,
+      type: 'assistant',
+      timestamp: 5,
+      payload: {
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'HIDDEN THOUGHT' },
+            { type: 'text', text: 'pong' },
+          ],
+        },
+      },
+    },
+  ];
 }
 
 /**

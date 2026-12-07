@@ -228,6 +228,7 @@ test('spawn policy and kanban spawn_policy are readable tool errors, once', asyn
   assert.equal(refused.json.result.isError, true);
   assert.equal(refused.json.result.content[0].text, APPROVAL_MESSAGE);
   assert.equal(ctx.state.calls.filter((call) => call.method === 'spawn').length, 1);
+  assert.equal(ctx.state.logs.some((entry) => String(entry.message).startsWith('mcp: tool failed')), false);
 
   ctx.kanban.add = async () => {
     throw new PluginTaskError('forbidden', 'needs approval', 'spawn_policy');
@@ -352,6 +353,257 @@ test('wait returns immediately when the mission is finished and bounds a running
   assert.ok(elapsed < 1500, `elapsed ${elapsed}`);
 });
 
+test('wait is done when the turn is complete and the process is still running', async (t) => {
+  const ctx = await open(t);
+  const started = payload((await post(ctx, rpc('tools/call', {
+    name: 'ask_main',
+    arguments: { message: 'bonjour' },
+  }))).json);
+  const mission = ctx.state.missions.get(started.mission_id);
+  mission.status = 'running';
+  mission.turn_complete = true;
+  mission.turn_active = false;
+  mission.liveness = 'idle';
+  mission.messages = [];
+  mission.events = chatEvents();
+  const start = Date.now();
+  const body = payload((await post(ctx, rpc('tools/call', {
+    name: 'wait',
+    arguments: { mission_id: started.mission_id, timeout_s: 5 },
+  }))).json);
+  assert.equal(body.done, true);
+  assert.equal(body.status, 'running');
+  assert.equal(body.message, 'pong');
+  assert.equal(JSON.stringify(body).includes('NEWER PROMPT'), false);
+  assert.equal(JSON.stringify(body).includes('HIDDEN THOUGHT'), false);
+  assert.equal(JSON.stringify(body).includes('TOOL OUTPUT'), false);
+  assert.equal(JSON.stringify(body).includes('older answer'), false);
+  assert.ok(Date.now() - start < 1000);
+
+  mission.turn_complete = false;
+  mission.turn_active = false;
+  mission.liveness = 'turn_done';
+  const byLiveness = payload((await post(ctx, rpc('tools/call', {
+    name: 'wait',
+    arguments: { mission_id: started.mission_id, timeout_s: 5 },
+  }))).json);
+  assert.equal(byLiveness.done, true);
+  assert.equal(byLiveness.message, 'pong');
+
+  mission.liveness = 'turn_done';
+  mission.turn_complete = true;
+  mission.turn_active = true;
+  const still = payload((await post(ctx, rpc('tools/call', {
+    name: 'wait',
+    arguments: { mission_id: started.mission_id, timeout_s: 0.2 },
+  }))).json);
+  assert.equal(still.done, false);
+  assert.equal(still.message, 'pong');
+});
+
+test('wait keeps polling a finished turn until the assistant text appears', async (t) => {
+  const ctx = await open(t);
+  const started = payload((await post(ctx, rpc('tools/call', {
+    name: 'ask_main',
+    arguments: { message: 'bonjour' },
+  }))).json);
+  const mission = ctx.state.missions.get(started.mission_id);
+  mission.status = 'running';
+  mission.turn_complete = true;
+  mission.turn_active = false;
+  mission.messages = [];
+  let reads = 0;
+  ctx.missions.assistantText = async () => {
+    reads += 1;
+    return reads === 1 ? null : 'pong';
+  };
+  const body = payload((await post(ctx, rpc('tools/call', {
+    name: 'wait',
+    arguments: { mission_id: started.mission_id, timeout_s: 5 },
+  }))).json);
+  assert.equal(body.done, true);
+  assert.equal(body.status, 'running');
+  assert.equal(body.message, 'pong');
+  assert.ok(reads >= 2);
+
+  reads = 0;
+  mission.status = 'completed';
+  ctx.missions.assistantText = async () => {
+    reads += 1;
+    return null;
+  };
+  const fastStart = Date.now();
+  const fast = payload((await post(ctx, rpc('tools/call', {
+    name: 'wait',
+    arguments: { mission_id: started.mission_id, timeout_s: 5 },
+  }))).json);
+  assert.equal(fast.done, true);
+  assert.equal(fast.message, null);
+  assert.equal(reads, 1);
+  assert.ok(Date.now() - fastStart < 1000);
+});
+
+test('get_reply returns the assistant text and not the prompt', async (t) => {
+  const ctx = await open(t);
+  const prompt = `prompt-${Date.now()}`;
+  const started = payload((await post(ctx, rpc('tools/call', {
+    name: 'ask_main',
+    arguments: { message: prompt },
+  }))).json);
+  const mission = ctx.state.missions.get(started.mission_id);
+  mission.messages = [];
+  mission.events = chatEvents();
+  const reply = payload((await post(ctx, rpc('tools/call', {
+    name: 'get_reply',
+    arguments: { mission_id: started.mission_id },
+  }))).json);
+  assert.equal(reply.message, 'pong');
+  assert.equal(JSON.stringify(reply).includes(prompt), false);
+  assert.equal(JSON.stringify(reply).includes('FULL PROMPT'), false);
+
+  mission.events = [];
+  ctx.missions.assistantText = async () => `${'é'.repeat(20_001)}`;
+  const bounded = payload((await post(ctx, rpc('tools/call', {
+    name: 'get_reply',
+    arguments: { mission_id: started.mission_id },
+  }))).json);
+  assert.equal(bounded.message.length, 20_000);
+  assert.equal(bounded.message.includes(prompt), false);
+
+  ctx.missions.assistantText = async () => {
+    const err = new Error(`${prompt} /secret/tail`);
+    err.name = 'DaemonCallError';
+    throw err;
+  };
+  const missed = payload((await post(ctx, rpc('tools/call', {
+    name: 'get_reply',
+    arguments: { mission_id: started.mission_id },
+  }))).json);
+  assert.equal(missed.message, null);
+  const transcript = ctx.state.logs.filter((entry) => String(entry.message).startsWith('mcp: transcript'));
+  assert.deepEqual(transcript.map((entry) => entry.message), ['mcp: transcript read failed (DaemonCallError)']);
+  assert.equal(ctx.state.logs.some((entry) => String(entry.message).includes(prompt)), false);
+  assert.equal(ctx.state.logs.some((entry) => String(entry.message).includes('/secret')), false);
+});
+
+test('ask_main succeeds when the pump identity is refused by the free-account check', async (t) => {
+  const ctx = await open(t);
+  const prompt = 'réponds pong, ne lance rien';
+  ctx.missions.spawn = async (input) => {
+    if (requestContext.getStore() == null) {
+      const err = new Error(`${prompt} /secret/owner`);
+      err.name = 'LicenseCapabilityError';
+      err.code = 'free_account_restricted';
+      throw err;
+    }
+    const missionId = 'free-mission-1';
+    ctx.state.missions.set(missionId, {
+      id: missionId,
+      agent_name: input.agent,
+      mission: input.mission,
+      status: 'running',
+      messages: [],
+    });
+    return missionId;
+  };
+  ctx.missions.get = async (id) => {
+    if (requestContext.getStore() == null) return undefined;
+    return ctx.state.missions.get(id);
+  };
+  ctx.missions.send = async () => {
+    const err = new PluginMissionError('not_found', 'mission not found');
+    if (requestContext.getStore() == null) throw err;
+    return { resumed: false };
+  };
+  const before = ctx.state.calls.length;
+  const sent = await post(ctx, rpc('tools/call', {
+    name: 'ask_main',
+    arguments: { message: prompt, project: 'timon-mcp' },
+  }));
+  assert.equal(sent.json.error, undefined);
+  const body = payload(sent.json);
+  assert.equal(body.mission_id, 'free-mission-1');
+  assert.equal(body.agent, 'timon-mcp.main');
+  assert.equal(body.status, 'running');
+  const spawns = callsSince(ctx, before).filter((call) => call.method === 'spawn');
+  assert.equal(spawns.length, 2);
+  assert.equal(spawns[0].store, null);
+  assert.equal(spawns[1].store.scope, 'request');
+  assert.equal(JSON.stringify(sent.json).includes('/secret'), false);
+  assert.equal(ctx.state.logs.some((entry) => String(entry.message).includes(prompt)), false);
+
+  const reply = payload((await post(ctx, rpc('tools/call', {
+    name: 'get_reply',
+    arguments: { mission_id: body.mission_id },
+  }))).json);
+  assert.equal(reply.mission_id, body.mission_id);
+  assert.equal(reply.message, null);
+  assert.equal(JSON.stringify(reply).includes(prompt), false);
+
+  const mark = ctx.state.calls.length;
+  const missing = await post(ctx, rpc('tools/call', {
+    name: 'get_reply',
+    arguments: { mission_id: 'not-ours' },
+  }));
+  assert.equal(missing.json.result.isError, true);
+  assert.match(missing.json.result.content[0].text, /not found/);
+  assert.equal(callsSince(ctx, mark).some((call) => call.store && call.store.scope === 'request'), false);
+
+  const follow = await post(ctx, rpc('tools/call', {
+    name: 'ask_main',
+    arguments: { message: 'suite', mission_id: body.mission_id },
+  }));
+  assert.equal(follow.json.error, undefined);
+  assert.equal(follow.json.result.isError, false);
+  const sends = ctx.state.calls.filter((call) => call.method === 'send');
+  assert.equal(sends[0].store, null);
+  assert.equal(sends.at(-1).store.scope, 'request');
+});
+
+test('a repeated free-account refusal is a fixed tool error', async (t) => {
+  const ctx = await open(t);
+  const prompt = `restricted-${Date.now()}`;
+  ctx.missions.spawn = async () => {
+    const err = new Error(prompt);
+    err.name = 'LicenseCapabilityError';
+    err.code = 'free_account_restricted';
+    throw err;
+  };
+  const refused = await post(ctx, rpc('tools/call', {
+    name: 'ask_main',
+    arguments: { message: prompt },
+  }));
+  assert.equal(refused.json.error, undefined);
+  assert.equal(refused.json.result.isError, true);
+  assert.equal(refused.json.result.content[0].text, 'The daemon refused this mission for the plugin account.');
+  assert.equal(JSON.stringify(refused.json).includes(prompt), false);
+  assert.deepEqual(
+    ctx.state.logs.filter((entry) => String(entry.message).startsWith('mcp:')).map((entry) => entry.message),
+    ['mcp: free account refused (LicenseCapabilityError)'],
+  );
+});
+
+test('an unexpected tool failure is a fixed journal line', async (t) => {
+  const ctx = await open(t);
+  const prompt = `boom-${Date.now()}`;
+  ctx.missions.spawn = async () => {
+    const err = new Error(`${prompt} /home/secret`);
+    err.name = 'Boom';
+    throw err;
+  };
+  const sent = await post(ctx, rpc('tools/call', {
+    name: 'ask_main',
+    arguments: { message: prompt },
+  }));
+  assert.equal(sent.json.error.code, -32603);
+  assert.equal(sent.json.error.message, 'internal error');
+  assert.equal(JSON.stringify(sent.json).includes(prompt), false);
+  assert.deepEqual(
+    ctx.state.logs.filter((entry) => String(entry.message).startsWith('mcp:')).map((entry) => entry.message),
+    ['mcp: tool failed (Boom)'],
+  );
+});
+
 test('wait completes when turn_complete fires', async (t) => {
   const ctx = await open(t);
   const started = payload((await post(ctx, rpc('tools/call', {
@@ -369,6 +621,41 @@ test('wait completes when turn_complete fires', async (t) => {
   assert.equal(body.done, true);
   assert.ok(Date.now() - start < 2000);
 });
+
+/**
+ * Last turn's assistant text is `pong`. The tool result does not open a turn.
+ */
+function chatEvents() {
+  return [
+    {
+      type: 'user',
+      payload: { message: { content: [{ type: 'text', text: 'OLDER PROMPT' }] } },
+    },
+    {
+      type: 'assistant',
+      payload: { message: { content: [{ type: 'text', text: 'older answer' }] } },
+    },
+    {
+      type: 'user',
+      payload: { message: { content: [{ type: 'tool_result', content: 'TOOL OUTPUT' }] } },
+    },
+    {
+      type: 'user',
+      payload: { message: { content: [{ type: 'text', text: 'NEWER PROMPT' }] } },
+    },
+    {
+      type: 'assistant',
+      payload: {
+        message: {
+          content: [
+            { type: 'thinking', thinking: 'HIDDEN THOUGHT' },
+            { type: 'text', text: 'pong' },
+          ],
+        },
+      },
+    },
+  ];
+}
 
 /**
  * @param {import('node:test').TestContext} t

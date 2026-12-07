@@ -20,6 +20,7 @@ import {
   rpcResult,
 } from '../lib/mcp/jsonrpc.js';
 import { acceptsJson, foreignOrigin, header } from '../lib/mcp/origin.js';
+import { noteInternalFailure } from '../lib/mcp/note.js';
 import { TOOLS, explainToolError, toolError, validateInput } from '../lib/mcp/tools.js';
 import { AUTOMATION_TOOLS } from './automation-tools.js';
 import { ROSTER_TOOLS } from './agent-tools.js';
@@ -276,6 +277,7 @@ async function handle(req, res, next, ctx) {
       res.status(200).json(rpcResult(target.message.id, toolError(message)));
       return;
     }
+    noteInternalFailure(ctx, err);
     res.status(200).json(rpcError(target.message.id, INTERNAL_ERROR, 'internal error'));
   }
 }

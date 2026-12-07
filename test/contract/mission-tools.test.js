@@ -323,6 +323,37 @@ test('overrides, bad ids, and fields outside the list never reach the daemon', a
   assert.equal(stack.daemon.requests.at(-1).path, '/api/missions/foreignmission01/messages/3');
 });
 
+test('get_reply and wait return the last assistant text and stop on turn_complete', async (t) => {
+  const stack = await openStack(t, { env: { TIMON_MCP_SPAWN_MAX: '5' } });
+  const started = await call(stack, 'ask_main', {
+    message: 'réponds pong, ne lance rien',
+    project: 'timon-mcp',
+  });
+  assert.equal(started.body.result.isError, false);
+  const id = started.body.result.structuredContent.mission_id;
+  assert.equal(started.body.result.structuredContent.agent, 'timon-mcp.main');
+  const before = stack.daemon.requests.length;
+  const reply = await call(stack, 'get_reply', { mission_id: id });
+  const body = reply.body.result.structuredContent;
+  assert.equal(reply.body.result.isError, false);
+  assert.equal(body.message, 'pong');
+  assert.equal(body.status, 'running');
+  assert.equal(reply.text.includes('FULL PROMPT'), false);
+  assert.equal(reply.text.includes('HIDDEN THOUGHT'), false);
+  assert.equal(reply.text.includes('TOOL OUTPUT'), false);
+  assert.equal(reply.text.includes('NEWER PROMPT'), false);
+  assert.equal(reply.text.includes('OLDER PROMPT'), false);
+  assert.equal(reply.text.includes('older answer'), false);
+  const tail = stack.daemon.requests.slice(before).find((row) => row.search === '?tail=8');
+  assert.equal(tail.path, `/api/missions/${id}`);
+  assert.equal(stack.daemon.requests.slice(before).some((row) => row.search === '?tail=24'), false);
+  const waited = await call(stack, 'wait', { mission_id: id, timeout_s: 2 });
+  assert.equal(waited.body.result.structuredContent.done, true);
+  assert.equal(waited.body.result.structuredContent.message, 'pong');
+  assert.equal(waited.body.result.structuredContent.status, 'running');
+  assert.equal(waited.text.includes('FULL PROMPT'), false);
+});
+
 test('launch, send, steer, and both stops share the quota; reads and interrupt do not', async (t) => {
   const stack = await openStack(t, { foreignId: 'foreignmission01', env: { TIMON_MCP_SPAWN_MAX: '1' } });
   const reserved = await call(stack, 'stop_mission', { mission_id: 'latest' });
