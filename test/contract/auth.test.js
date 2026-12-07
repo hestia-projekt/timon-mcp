@@ -42,7 +42,7 @@ test('OAuth metadata follows the protected-resource and authorization-server doc
     resource: RESOURCE,
     authorization_servers: ['https://issuer.example'],
     bearer_methods_supported: ['header'],
-    scopes_supported: ['mcp'],
+    scopes_supported: ['mcp', 'offline_access'],
   });
   assert.deepEqual(server.json, {
     issuer: 'https://issuer.example',
@@ -53,7 +53,7 @@ test('OAuth metadata follows the protected-resource and authorization-server doc
     grant_types_supported: ['authorization_code', 'refresh_token'],
     code_challenge_methods_supported: ['S256'],
     token_endpoint_auth_methods_supported: ['none'],
-    scopes_supported: ['mcp'],
+    scopes_supported: ['mcp', 'offline_access'],
   });
 });
 
@@ -319,7 +319,7 @@ test('PKCE S256, redirect binding and single-use codes', async (t) => {
   assert.equal(recovered.response.status, 200);
   assert.equal(recovered.json.token_type, 'Bearer');
   assert.equal(recovered.json.expires_in, 900);
-  assert.equal(recovered.json.scope, 'mcp');
+  assert.equal(recovered.json.scope, 'mcp offline_access');
   assert.equal(recovered.response.headers.get('cache-control'), 'no-store');
 });
 

@@ -63,7 +63,7 @@ The plugin is both the protected resource and the authorization server (MCP auth
 | Method | Path | Role |
 | --- | --- | --- |
 | `GET` | `/oauth/protected-resource` | Protected-resource metadata (RFC 9728). `resource` is the public address of the MCP endpoint. `authorization_servers` contains the issuer. |
-| `GET` | `/oauth/authorization-server` | Authorization-server metadata (RFC 8414). PKCE `S256` only, grants `authorization_code` and `refresh_token`, client authentication `none`, `registration_endpoint` advertised. |
+| `GET` | `/oauth/authorization-server` | Authorization-server metadata (RFC 8414). PKCE `S256` only, grants `authorization_code` and `refresh_token`, client authentication `none`, `registration_endpoint` advertised. `scopes_supported` is `mcp` and `offline_access`. |
 | `POST` | `/oauth/register` | Dynamic client registration (RFC 7591). Public clients only. No `client_secret`. |
 | `GET` | `/oauth/authorize` | Consent page, self-contained HTML, server-side CSRF token. |
 | `POST` | `/oauth/authorize` | Decision. An approval issues a single-use code, at most 60 seconds. |
@@ -84,7 +84,7 @@ WWW-Authenticate: Bearer resource_metadata="https://mcp.example/.well-known/oaut
 
 A token that is present but unusable, unknown, expired, or for another audience adds `, error="invalid_token"`. The JSON body stays `{ "error": "unauthorized", "message": "…" }`. The token is not in it. A token in the query string is ignored. The `Bearer` scheme is case-insensitive. Past 512 characters, the presented value is refused.
 
-The access token is opaque and lasts 15 minutes. The refresh token lasts 30 days, rotates on every use, and can be revoked. Presenting a refresh token that has already rotated revokes its whole family, including the token that replaced it and the access tokens of that family that are still in flight. Until that reuse, the previous access token stays valid until it expires. The authorization code is removed on first presentation, even when the PKCE verifier is wrong.
+The access token is opaque and lasts 15 minutes. The refresh token lasts 30 days, rotates on every use, and can be revoked. Registration and the token response advertise `scope` `mcp offline_access`. ChatGPT and Claude request `offline_access` only when the authorization-server metadata lists it. Without that scope they drop the session when the access token expires. The refresh token is issued on every successful code exchange. Presenting a refresh token that has already rotated revokes its whole family, including the token that replaced it and the access tokens of that family that are still in flight. Until that reuse, the previous access token stays valid until it expires. The authorization code is removed on first presentation, even when the PKCE verifier is wrong.
 
 `redirect_uri` must be `https`, or `http` limited to `localhost` and `127.0.0.1` (local CLIs). `http://localhost.evil.com` is refused. The URI is bound to the registered client, by exact comparison of the registered string. Dynamic clients are capped at 128. When that cap is reached, the same transaction removes clients created more than 24 hours ago that hold no live row: no unrevoked token still before `expires_at`, no code, no consent request. The count is taken again afterwards. Registration answers `403` only when the cap still holds.
 
@@ -175,27 +175,118 @@ The daemon compares `Origin` with `Host`. `proxy_set_header Host $host;` forward
 
 OAuth clients start from the `401` and from `resource_metadata`, register a public client, then run the authorization-code flow with PKCE S256. The operator fills in the three URLs and the allowlist, and places the authentication proxy in front of `/oauth/authorize`. No token value belongs in the repository.
 
-CLIs on the host use the static token. Same shape, fictitious URL:
+The server speaks protocol revisions `2025-06-18` and `2025-03-26`. A client that offers a later revision, including `2025-11-25`, receives `2025-06-18` in the `initialize` result. `2025-11-25` is not claimed: this server does not return tool-input failures as tool execution errors, and it does not validate tool schemas as JSON Schema 2020-12.
+
+Each tool carries `annotations`. A read sets `readOnlyHint: true`. ChatGPT treats a tool without that hint as a write and asks before it runs. `search` and `fetch` are not tools of this server. OpenAI's help article on custom MCP servers (checked 2026-12-07) says they are no longer required.
+
+### One public URL for the full tool list
+
+The deployed host is `https://timon-mcp.hestia-projekt.com`. The plugin does not hard-code that name. The settings on this machine already set `resource` to `https://timon-mcp.hestia-projekt.com/mcp`, and both the daemon plugin and the standalone host answer OAuth from that value. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+
+Today the vhost sends `/mcp` and the OAuth routes to the daemon. That process lists six tools. `/pilote/mcp` already reaches the standalone host, which lists all 38 tools, but its `401` points at the same `resource_metadata` document, whose `resource` is `/mcp`. Claude requires that field to equal the URL the user enters. An OAuth client pointed at `/pilote/mcp` therefore does not stay on the full list.
+
+The sheet URL for every client below is `https://timon-mcp.hestia-projekt.com/mcp`. It exposes the full list with OAuth once the vhost sends that path, and the OAuth routes, to the standalone host. This repository does not edit the vhost. Do not run `ambactos-surface mount` on it: a mount overwrites the hand-written locations. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+
+In `/etc/nginx/sites-available/timon-mcp.hestia-projekt.com`, four locations include `/etc/nginx/snippets/timon-mcp-daemon.conf`. Point them at the host snippet instead. The line to change, in each of these locations, is the `include`: <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+
+```nginx
+# location ~ ^/\.well-known/oauth-protected-resource(/mcp)?$
+# location ~ ^/\.well-known/(oauth-authorization-server|openid-configuration)(/.*)?$
+# location ~ ^/oauth/(protected-resource|authorization-server|register|token)$
+# location = /mcp
+include /etc/nginx/snippets/timon-mcp-host.conf;
+```
+
+Leave `location = /pilote/mcp` on the host snippet, leave `location = /api/triggers/hooks/gh-workspace-app` on the daemon snippet, and leave `location /` on the Ambactos gateway. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+
+Consent must use the same store. In `/etc/nginx/sites-available/timon-mcp-authorize-local`, the `location = /oauth/authorize` block proxies to the daemon. Change that one line to `proxy_pass http://127.0.0.1:3098;`. <!-- timon-check: nginx upstream of this deployment, not a plugin default -->
+
+Reload nginx after both edits. Tokens already issued by the daemon are not in the host database: each OAuth client registers and consents again. Until that reload, `/mcp` is the six plugin tools, and `/pilote/mcp` is the full list for a static bearer only.
+
+The standalone host already serves OAuth on the loopback, because it calls `apply()`. `GET http://127.0.0.1:3098/api/plugins/timon-mcp/oauth/protected-resource` and `GET http://127.0.0.1:3098/api/plugins/timon-mcp/oauth/authorization-server` answer 200 when `public_url`, `issuer`, and `resource` are set. The public well-known URLs answer from the daemon until the vhost change above. <!-- timon-check: nginx upstream of this deployment, not a plugin default -->
+
+### claude.ai
+
+| | |
+| --- | --- |
+| URL | `https://timon-mcp.hestia-projekt.com/mcp` | <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+| Transport | Streamable HTTP, one JSON-RPC message per POST, response `application/json` |
+| Authentication | OAuth 2.1. Discovery from the `401` `resource_metadata`, dynamic client registration, PKCE `S256` only. Choose automatic registration, not a client-id metadata document: this server does not advertise `client_id_metadata_document_supported`. |
+| Redirect | `https://claude.ai/api/mcp/auth_callback` |
+
+Claude's connector page (checked 2026-12-07) requires the protected-resource `resource` to equal the URL you paste, a `401` whose `WWW-Authenticate` carries `resource_metadata`, and `code_challenge_method=S256`. Those three already hold for `/mcp`. The consent page is behind the Ambactos gateway: the account needs the right `timon`, then the person approves the form. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+
+Steps, in claude.ai. This repository cannot click them:
+
+1. Open Settings, then Connectors (on a Team or Enterprise plan: Organization settings, Connectors).
+2. Add a custom connector. If Claude asks for a type, choose Web.
+3. Paste `https://timon-mcp.hestia-projekt.com/mcp`. Do this after the vhost change above. Before that change the same URL lists six tools. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+4. Sign-in method: OAuth. OAuth client: automatic registration (dynamic client registration). Leave the client secret empty.
+5. Claude opens the Ambactos login, then the consent page. Approve. The address must be on `email_allowlist`. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+6. Back in the connector, confirm the tool list. A read has `readOnlyHint: true`. A write does not.
+
+A static bearer is the other Claude option (no sign-in, request header `Authorization`). Use it only for a client that cannot complete OAuth. The value is the vault secret, not a string to put in this file.
+
+### ChatGPT
+
+| | |
+| --- | --- |
+| URL | `https://timon-mcp.hestia-projekt.com/mcp` | <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+| Transport | Streamable HTTP. ChatGPT also accepts SSE. This server answers `application/json` and accepts `Accept: application/json, text/event-stream`. |
+| Authentication | OAuth, same discovery, dynamic registration, and PKCE `S256` as Claude. `offline_access` is advertised so the session survives the 15-minute access token. |
+| Where | chatgpt.com on the web, Plugins. Not the phone app. |
+
+OpenAI's help article "Connecting custom MCP servers in ChatGPT" (checked 2026-12-07) says developer mode is no longer required, and `search` and `fetch` are no longer required. Full write tools are on Business, Enterprise, and Edu. Pro can connect with read and fetch permissions. Deep research uses read tools only.
+
+Steps. This repository cannot click them:
+
+1. Open Plugins. Select the plus button, then Add custom MCP server.
+2. Name it. Under Connection, paste `https://timon-mcp.hestia-projekt.com/mcp` after the vhost change. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+3. Authentication: OAuth. Acknowledge the risk warning. Create as a plugin.
+4. Complete the Ambactos login and the consent page when ChatGPT asks. <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+5. Install the plugin. In a new chat, type `@` and select it.
+6. A tool without `readOnlyHint` asks for confirmation before it runs.
+
+### Grok
+
+The xAI remote-MCP tool (docs.grok.com, checked 2026-12-07) takes `server_url`, `server_label`, and an optional `authorization` token that the API places in the `Authorization` header. Streaming HTTP and SSE are the transports. The API does not run the OAuth dance: the caller passes a token. Grok on the web and the Grok CLI do run OAuth (dynamic registration and PKCE) or a static header.
+
+| | |
+| --- | --- |
+| URL | `https://timon-mcp.hestia-projekt.com/mcp` after the vhost change. Until then, the full list for a static bearer is `https://timon-mcp.hestia-projekt.com/pilote/mcp`. | <!-- timon-check: name of this deployment, read from settings, not a plugin default -->
+| API authentication | `authorization` set to the static bearer. This server accepts `Authorization: Bearer <token>` and ignores a token in the query string. |
+| CLI authentication | OAuth, or a header `Authorization: Bearer <TIMON_MCP_BEARER_TOKEN>`. `<TIMON_MCP_BEARER_TOKEN>` names the vault secret. It is not a value to paste. |
+
+API shape, on `POST https://api.x.ai/v1/responses`. `server_url` below is the fictitious host: paste the sheet URL. The API key is the caller's xAI key, not a value of this repository. No key was present in this environment, so this call was not made:
 
 ```json
 {
-  "mcpServers": {
-    "timon": {
-      "type": "http",
-      "url": "https://mcp.example/mcp",
-      "headers": {
-        "Authorization": "Bearer <TIMON_MCP_BEARER_TOKEN>"
-      }
-    }
-  }
+  "model": "grok-4.7",
+  "input": [{ "role": "user", "content": "List the Timon projects." }],
+  "tools": [{
+    "type": "mcp",
+    "server_url": "https://mcp.example/mcp",
+    "server_label": "timon",
+    "server_description": "Mandate the Timon pilot and operate the dev activity. Does not change agents, MCP servers, skills, or secrets.",
+    "authorization": "<TIMON_MCP_BEARER_TOKEN>"
+  }]
 }
 ```
 
-`<TIMON_MCP_BEARER_TOKEN>` names the vault secret. It is not a value to paste.
+If the API writes that value into the header without a scheme, the server answers 401. Send the header yourself when the client allows `headers` / `extra_headers`: `Authorization: Bearer <TIMON_MCP_BEARER_TOKEN>`.
+
+Grok CLI, after the vhost change. The URL below is the fictitious host: paste the sheet URL.
+
+```bash
+grok mcp add --transport http timon https://mcp.example/mcp \
+  --header "Authorization: Bearer ${TIMON_MCP_BEARER_TOKEN}"
+```
+
+Omit the header to use the CLI's OAuth flow instead. The same `Authorization` header is the shape a local CLI (Claude Code, Codex, Cursor) puts in its MCP config. A fictitious host in that file stays `https://mcp.example/mcp`; the deployed URL is the one in the tables above.
 
 ## Tools
 
-The list is closed. Another name returns an `isError` result, `unknown tool`, with no facade call. Every schema has `additionalProperties: false`.
+The list is closed. Another name returns an `isError` result, `unknown tool`, with no facade call. Every schema has `additionalProperties: false`. Each description starts with when to use the tool, so a model can tell `ask_main` from `launch_mission`, `list_missions` from `list_all_missions`, `create_task` from `add_task`, and `answer_question` from `resolve_approval`. `annotations.readOnlyHint` is true on a read and false on a write.
 
 | Tool | Role |
 | --- | --- |

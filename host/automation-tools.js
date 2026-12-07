@@ -8,6 +8,7 @@
  * caller's input object and nothing else, and it counts against the host
  * spawn window.
  */
+import { READ_ONLY_ANNOTATIONS, writeAnnotations } from '../lib/mcp/tools.js';
 import { AUTOMATION_ID, PROJECT_NAME } from './names.js';
 
 const id = { type: 'string', pattern: AUTOMATION_ID.source };
@@ -38,8 +39,9 @@ function schema(description, properties, required) {
 export const AUTOMATION_TOOLS = [
   {
     name: 'list_pipelines',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Lists pipelines: id, name, description, the {{input.name}} keys, and the steps (id, agent, type, deps_on, priority). Prompts, overrides, and the owner are not returned. Release 0.1.8 has no pagination: the host reads at most 8 MiB and returns at most 100 rows (50 when limit is omitted). No query is sent.',
+      'Lists pipelines. Use `get_pipeline` for one pipeline and `run_pipeline` to start one. Returns id, name, description, the {{input.name}} keys, and the steps (id, agent, type, deps_on, priority). Prompts, overrides, and the owner are not returned. Release 0.1.8 has no pagination: the host reads at most 8 MiB and returns at most 100 rows (50 when limit is omitted). No query is sent.',
       { limit },
     ),
     /**
@@ -53,8 +55,9 @@ export const AUTOMATION_TOOLS = [
   },
   {
     name: 'get_pipeline',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Reads one pipeline. Same projection as the list: no prompt, no override, no owner. The input keys are returned so a run knows what to pass.',
+      'Reads one pipeline. Use `list_pipelines` for the index and `run_pipeline` to start it. Same projection as the list: no prompt, no override, no owner. The input keys are returned so a run knows what to pass.',
       { pipeline_id: id },
       ['pipeline_id'],
     ),
@@ -68,8 +71,9 @@ export const AUTOMATION_TOOLS = [
   },
   {
     name: 'run_pipeline',
+    annotations: writeAnnotations(),
     ...schema(
-      'Runs a pipeline. input is a JSON object of at most 64 KiB and is the only field sent. Backend, model, permission, draft, and overrides are refused, including as keys of input. The call counts against the host spawn window. The result is the run id and the step task ids. Prompts are not returned.',
+      'Runs a pipeline. Use `run_workflow` for a workflow and `get_pipeline` to read the input keys first. input is a JSON object of at most 64 KiB and is the only field sent. Backend, model, permission, draft, and overrides are refused, including as keys of input. The call counts against the host spawn window. The result is the run id and the step task ids. Prompts are not returned.',
       { pipeline_id: id, input },
       ['pipeline_id'],
     ),
@@ -83,8 +87,9 @@ export const AUTOMATION_TOOLS = [
   },
   {
     name: 'get_pipeline_run',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Reads one pipeline run: the pipeline, when it started, and each step\'s task, agent, type, and status. The run input and the step prompts are not returned.',
+      'Reads one pipeline run after `run_pipeline`: the pipeline, when it started, and each step\'s task, agent, type, and status. The run input and the step prompts are not returned.',
       { run_id: id },
       ['run_id'],
     ),
@@ -98,8 +103,9 @@ export const AUTOMATION_TOOLS = [
   },
   {
     name: 'list_workflows',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Lists workflows: id, slug, name, description, project, enabled, published version, agent, and the last run\'s id and status. The draft (prompts, scripts, node config) and the owner are not returned. Optional project is applied after the read. No query is sent. At most 8 MiB, then at most 100 rows (50 when limit is omitted).',
+      'Lists workflows. Use `get_workflow` for one workflow and `run_workflow` to start the published version. Returns id, slug, name, description, project, enabled, published version, agent, and the last run\'s id and status. The draft (prompts, scripts, node config) and the owner are not returned. Optional project is applied after the read. No query is sent. At most 8 MiB, then at most 100 rows (50 when limit is omitted).',
       { project: projectName, limit },
     ),
     /**
@@ -113,8 +119,9 @@ export const AUTOMATION_TOOLS = [
   },
   {
     name: 'get_workflow',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Reads one workflow by id or slug. Adds the node id and type. Node config, prompts, scripts, and the owner are not returned. runs, node-types, import, and hooks are route words, not ids.',
+      'Reads one workflow by id or slug. Use `list_workflows` for the index and `list_workflow_runs` for its runs. Adds the node id and type. Node config, prompts, scripts, and the owner are not returned. runs, node-types, import, and hooks are route words, not ids.',
       { workflow_id: id },
       ['workflow_id'],
     ),
@@ -128,8 +135,9 @@ export const AUTOMATION_TOOLS = [
   },
   {
     name: 'list_workflow_runs',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Lists the runs of one workflow: id, version, status, start, end, and error. Context, input, trigger, and owner are not returned. No query is sent. At most 8 MiB, then at most 100 rows (50 when limit is omitted).',
+      'Lists the runs of one workflow. Use `get_pipeline_run` for a pipeline run, not a workflow run. Returns id, version, status, start, end, and error. Context, input, trigger, and owner are not returned. No query is sent. At most 8 MiB, then at most 100 rows (50 when limit is omitted).',
       { workflow_id: id, limit },
       ['workflow_id'],
     ),
@@ -145,8 +153,9 @@ export const AUTOMATION_TOOLS = [
   },
   {
     name: 'run_workflow',
+    annotations: writeAnnotations(),
     ...schema(
-      'Runs the published version of a workflow. input is a JSON object of at most 64 KiB and is the only field sent. draft is refused: the unpublished graph is not run. Backend, model, permission, and overrides are refused. The call counts against the host spawn window. Context and input are not returned.',
+      'Runs the published version of a workflow. Use `run_pipeline` for a pipeline. input is a JSON object of at most 64 KiB and is the only field sent. draft is refused: the unpublished graph is not run. Backend, model, permission, and overrides are refused. The call counts against the host spawn window. Context and input are not returned.',
       { workflow_id: id, input },
       ['workflow_id'],
     ),
@@ -160,8 +169,9 @@ export const AUTOMATION_TOOLS = [
   },
   {
     name: 'list_routines',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Lists routines: id, name, agent, task type, cron, enabled, project, and the run times. The prompt and the owner are not returned. Nothing here enables or disables a routine. Optional project is applied after the read. No query is sent. At most 8 MiB, then at most 100 rows (50 when limit is omitted).',
+      'Lists routines. Use `get_routine` for one routine. There is no tool to run, enable, or disable a routine. Returns id, name, agent, task type, cron, enabled, project, and the run times. The prompt and the owner are not returned. Optional project is applied after the read. No query is sent. At most 8 MiB, then at most 100 rows (50 when limit is omitted).',
       { project: projectName, limit },
     ),
     /**
@@ -175,8 +185,9 @@ export const AUTOMATION_TOOLS = [
   },
   {
     name: 'get_routine',
+    annotations: READ_ONLY_ANNOTATIONS,
     ...schema(
-      'Reads one routine. Same projection as the list: no prompt, no owner. Does not enable or disable it.',
+      'Reads one routine. Use `list_routines` for the index. Same projection as the list: no prompt, no owner. Does not enable or disable it.',
       { routine_id: id },
       ['routine_id'],
     ),

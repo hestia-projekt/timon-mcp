@@ -1,0 +1,70 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { ROSTER_TOOLS } from '../../host/agent-tools.js';
+import { AUTOMATION_TOOLS } from '../../host/automation-tools.js';
+import { DECISION_TOOLS } from '../../host/decision-tools.js';
+import { KANBAN_TOOLS } from '../../host/kanban-tools.js';
+import { MISSION_TOOLS } from '../../host/mission-tools.js';
+import { PENDING_TOOLS } from '../../host/pending-tools.js';
+import { publishTool, TOOLS } from '../../lib/mcp/tools.js';
+
+const ALL = [
+  ...TOOLS,
+  ...MISSION_TOOLS,
+  ...KANBAN_TOOLS,
+  ...ROSTER_TOOLS,
+  ...AUTOMATION_TOOLS,
+  ...PENDING_TOOLS,
+  ...DECISION_TOOLS,
+];
+
+const READ_ONLY = new Set([
+  'get_reply', 'wait', 'list_missions', 'list_tasks',
+  'list_all_missions', 'get_mission_state', 'get_mission_message',
+  'list_all_tasks', 'get_task',
+  'list_projects', 'list_agents', 'get_agent',
+  'list_pipelines', 'get_pipeline', 'get_pipeline_run',
+  'list_workflows', 'get_workflow', 'list_workflow_runs',
+  'list_routines', 'get_routine',
+  'list_pending', 'list_decisions',
+]);
+
+test('every tool tells a model when to use it and whether it writes', () => {
+  const names = ALL.map((tool) => tool.name);
+  assert.equal(new Set(names).size, names.length);
+  assert.equal(names.length, 38);
+  for (const tool of ALL) {
+    assert.equal(typeof tool.description, 'string');
+    assert.equal(tool.description.length > 40, true, tool.name);
+    const listed = publishTool(tool);
+    assert.equal(typeof listed.annotations, 'object', tool.name);
+    assert.equal(listed.annotations.readOnlyHint, READ_ONLY.has(tool.name), tool.name);
+    assert.equal(listed.annotations.openWorldHint, true, tool.name);
+    assert.equal(listed.annotations.destructiveHint, READ_ONLY.has(tool.name) ? false : listed.annotations.destructiveHint, tool.name);
+    assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
+  }
+  const text = Object.fromEntries(ALL.map((tool) => [tool.name, tool.description]));
+  assert.match(text.ask_main, /launch_mission/);
+  assert.match(text.ask_main, /send_agent/);
+  assert.match(text.launch_mission, /ask_main/);
+  assert.match(text.send_agent, /ask_main/);
+  assert.match(text.send_mission, /ask_main/);
+  assert.match(text.get_reply, /wait/);
+  assert.match(text.get_reply, /get_mission_state/);
+  assert.match(text.get_mission_message, /get_reply/);
+  assert.match(text.list_missions, /list_all_missions/);
+  assert.match(text.list_all_missions, /list_missions/);
+  assert.match(text.list_tasks, /list_all_tasks/);
+  assert.match(text.list_tasks, /get_task/);
+  assert.match(text.create_task, /add_task/);
+  assert.match(text.add_task, /create_task/);
+  assert.match(text.list_pending, /answer_question/);
+  assert.match(text.list_pending, /resolve_approval/);
+  assert.match(text.answer_question, /resolve_approval/);
+  assert.match(text.resolve_approval, /answer_question/);
+  assert.match(text.list_decisions, /list_pending/);
+  assert.match(text.run_pipeline, /run_workflow/);
+  assert.match(text.run_workflow, /run_pipeline/);
+  assert.equal(text.stop_mission.includes('stop_scope'), true);
+  assert.equal(text.move_task.includes('update_task'), true);
+});
