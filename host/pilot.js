@@ -17,9 +17,12 @@ const SPAN_PAYLOAD_MAX = 2000;
 const SNIPPET_MAX = 500;
 const HIT_MAX = 100;
 const TODO_LIST_MAX = 200;
+const RULE_LIST_MAX = 200;
 const TRACE_MISSIONS_MAX = 50;
 const TRACE_TASKS_MAX = 100;
 const TRACE_MESSAGES_MAX = 50;
+const ACTION_LIST_MAX = 5;
+const WORKSPACE_PROJECTS_MAX = 100;
 
 /**
  * @param {object} deps
@@ -197,7 +200,7 @@ export function createPilotFacade(deps) {
         PluginMissionError,
       );
       if (result.status !== 200) throw httpError(PluginMissionError, result.status, result.json, 'rule');
-      return { rules: projectRules(result.json) };
+      return projectRules(result.json);
     },
 
     /**
@@ -559,7 +562,7 @@ function memoryBody(args) {
  * @param {unknown} value
  */
 function requireActions(value) {
-  if (!Array.isArray(value) || value.length < 1 || value.length > 5) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > ACTION_LIST_MAX) {
     throw new PluginMissionError('invalid', 'action is invalid');
   }
   for (const action of value) {
@@ -599,6 +602,21 @@ function flag(value) {
 }
 
 /**
+ * Rows a projection accepted, then the cap.
+ * `total` counts those rows before the cap.
+ * `truncated` is true when some were left out.
+ * @param {unknown[]} accepted
+ * @param {number} max
+ */
+function boundAccepted(accepted, max) {
+  return {
+    items: accepted.slice(0, max),
+    total: accepted.length,
+    truncated: accepted.length > max,
+  };
+}
+
+/**
  * @param {unknown} json
  */
 function projectFork(json) {
@@ -631,10 +649,13 @@ function projectSummary(json) {
 function projectSearch(json) {
   const row = json && typeof json === 'object' ? /** @type {Record<string, unknown>} */ (json) : {};
   const hits = Array.isArray(row.hits) ? row.hits : [];
+  const bounded = boundAccepted(hits.map(projectHit).filter(Boolean), HIT_MAX);
   return {
     q: cut(row.q, 500) ?? '',
     count: Number.isInteger(row.count) ? row.count : hits.length,
-    hits: hits.slice(0, HIT_MAX).map(projectHit).filter(Boolean),
+    hits: bounded.items,
+    total: bounded.total,
+    truncated: bounded.truncated,
     progress: projectProgress(row.progress),
   };
 }
@@ -684,14 +705,24 @@ function projectTrace(json, opts) {
   const tasks = Array.isArray(row.tasks) ? row.tasks : [];
   const messages = Array.isArray(row.agent_messages) ? row.agent_messages : [];
   const spans = Array.isArray(row.spans) ? row.spans : [];
+  const missionBound = boundAccepted(missions.map(projectTraceMission).filter(Boolean), TRACE_MISSIONS_MAX);
+  const taskBound = boundAccepted(tasks.map(projectTraceTask).filter(Boolean), TRACE_TASKS_MAX);
+  const messageBound = boundAccepted(messages.map(projectTraceMessage).filter(Boolean), TRACE_MESSAGES_MAX);
+  const spanBound = boundAccepted(spans.map((span) => projectSpan(span, opts.include)).filter(Boolean), opts.limit);
   return {
     trace_id: isMissionId(row.trace_id) ? row.trace_id : null,
-    missions: missions.slice(0, TRACE_MISSIONS_MAX).map(projectTraceMission).filter(Boolean),
-    tasks: tasks.slice(0, TRACE_TASKS_MAX).map(projectTraceTask).filter(Boolean),
-    messages: messages.slice(0, TRACE_MESSAGES_MAX).map(projectTraceMessage).filter(Boolean),
-    spans: spans.slice(0, opts.limit).map((span) => projectSpan(span, opts.include)).filter(Boolean),
+    missions: missionBound.items,
+    missions_total: missionBound.total,
+    missions_truncated: missionBound.truncated,
+    tasks: taskBound.items,
+    tasks_total: taskBound.total,
+    tasks_truncated: taskBound.truncated,
+    messages: messageBound.items,
+    messages_total: messageBound.total,
+    messages_truncated: messageBound.truncated,
+    spans: spanBound.items,
     spans_total: stamp(row.spans_total),
-    spans_truncated: row.spans_truncated === true,
+    spans_truncated: row.spans_truncated === true || spanBound.truncated,
     aggregates: projectAggregates(row.aggregates),
   };
 }
@@ -796,12 +827,12 @@ function projectAggregates(value) {
 function projectTodos(json) {
   const row = json && typeof json === 'object' ? /** @type {Record<string, unknown>} */ (json) : {};
   const items = Array.isArray(row.items) ? row.items : [];
-  const projected = items.map(projectTodo).filter(Boolean);
+  const bounded = boundAccepted(items.map(projectTodo).filter(Boolean), TODO_LIST_MAX);
   return {
-    items: projected.slice(0, TODO_LIST_MAX),
+    items: bounded.items,
     open: stamp(row.open),
-    total: projected.length,
-    truncated: projected.length > TODO_LIST_MAX,
+    total: bounded.total,
+    truncated: bounded.truncated,
   };
 }
 
@@ -846,11 +877,13 @@ function projectPromotion(json) {
 function projectMemorySearch(json) {
   const row = json && typeof json === 'object' ? /** @type {Record<string, unknown>} */ (json) : {};
   const hits = Array.isArray(row.hits) ? row.hits : [];
+  const bounded = boundAccepted(hits.map(projectMemoryHit).filter(Boolean), HIT_MAX);
   return {
     q: cut(row.q, 500) ?? '',
     count: Number.isInteger(row.count) ? row.count : hits.length,
-    truncated: row.truncated === true,
-    hits: hits.slice(0, HIT_MAX).map(projectMemoryHit).filter(Boolean),
+    total: bounded.total,
+    truncated: row.truncated === true || bounded.truncated,
+    hits: bounded.items,
   };
 }
 
@@ -887,7 +920,12 @@ function isRelativeFile(value) {
 function projectRules(json) {
   const row = json && typeof json === 'object' ? /** @type {Record<string, unknown>} */ (json) : {};
   const rules = Array.isArray(row.rules) ? row.rules : [];
-  return rules.slice(0, 200).map(projectRule).filter(Boolean);
+  const bounded = boundAccepted(rules.map(projectRule).filter(Boolean), RULE_LIST_MAX);
+  return {
+    rules: bounded.items,
+    total: bounded.total,
+    truncated: bounded.truncated,
+  };
 }
 
 /**
@@ -921,12 +959,15 @@ function projectTrigger(value) {
   const source = row.source === 'schedule' || row.source === 'event' ? row.source : null;
   if (!source) return null;
   const actions = Array.isArray(row.actions) ? row.actions : null;
+  const bounded = projectActionTypes(actions);
   return {
     id,
     name: cut(row.name, 120),
     source,
     enabled: flag(row.enabled),
-    actions: projectActionTypes(actions),
+    actions: bounded.actions,
+    actions_total: bounded.total,
+    actions_truncated: bounded.truncated,
     other_actions: actions === null || actions.some((action) => !runnableAction(action)),
   };
 }
@@ -942,11 +983,13 @@ function runnableAction(action) {
  * @param {unknown} value
  */
 function projectActionTypes(value) {
-  if (!Array.isArray(value)) return [];
-  return value
-    .filter(runnableAction)
-    .slice(0, 5)
-    .map((action) => ({ type: action.type }));
+  if (!Array.isArray(value)) return { actions: [], total: 0, truncated: false };
+  const bounded = boundAccepted(value.filter(runnableAction), ACTION_LIST_MAX);
+  return {
+    actions: bounded.items.map((action) => ({ type: /** @type {{ type: string }} */ (action).type })),
+    total: bounded.total,
+    truncated: bounded.truncated,
+  };
 }
 
 /**
@@ -994,13 +1037,16 @@ function projectWorkspace(value) {
     ? row.name
     : null;
   const projects = Array.isArray(row.projects)
-    ? row.projects.filter((item) => typeof item === 'string' && PROJECT_NAME.test(item)).slice(0, 100)
+    ? row.projects.filter((item) => typeof item === 'string' && PROJECT_NAME.test(item))
     : [];
+  const bounded = boundAccepted(projects, WORKSPACE_PROJECTS_MAX);
   return {
     slug: row.slug,
     name,
     color: typeof row.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(row.color) ? row.color : null,
     lead_agent: shownAgent(row.lead_agent),
-    projects,
+    projects: bounded.items,
+    projects_total: bounded.total,
+    projects_truncated: bounded.truncated,
   };
 }

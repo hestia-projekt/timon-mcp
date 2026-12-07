@@ -93,7 +93,7 @@ export const MISSION_EXTRA_TOOLS = [
     name: 'search_missions',
     annotations: READ,
     ...schema(
-      'Searches past missions. q is the text and may be omitted: an empty search returns no hits and the index progress. Optional project, agent (a display name, including `_eph-…`), since, until, and limit (1..100, 30 when omitted). since and until are a relative bound such as 10m, 2h, 3d, or 1w, a Unix epoch, or a date. The mission prompt is not returned. A body past 1 MiB is too_large. Does not count against the window.',
+      'Searches past missions. q is the text and may be omitted: an empty search returns no hits and the index progress. Optional project, agent (a display name, including `_eph-…`), since, until, and limit (1..100, 30 when omitted). since and until are a relative bound such as 10m, 2h, 3d, or 1w, a Unix epoch, or a date. The mission prompt is not returned. At most 100 hits are returned. total counts the hits accepted before that cap. truncated is true when some were left out. count is the daemon count when it sent one, otherwise the raw hit length, not total. A body past 1 MiB is too_large. Does not count against the window.',
       {
         q: { type: 'string', minLength: 1, maxLength: 500, pattern: SEARCH_Q.source },
         project: { type: 'string', pattern: PROJECT_NAME.source },
@@ -115,7 +115,7 @@ export const MISSION_EXTRA_TOOLS = [
     name: 'get_mission_trace',
     annotations: READ,
     ...schema(
-      'Reads one causal trace. trace_id may be the trace id or a mission id. span_limit is 1..200 and 50 when omitted. include_payload defaults to false. When true, each span input, output, and error is cut at 2,000 characters. Agent message text is cut at 20,000 characters. The mission prompt, the task description, the working directory, and absolute paths are not returned. A body past 1 MiB is too_large and names span_limit. Does not count against the window.',
+      'Reads one causal trace. trace_id may be the trace id or a mission id. span_limit is 1..200 and 50 when omitted. include_payload defaults to false. When true, each span input, output, and error is cut at 2,000 characters. Agent message text is cut at 20,000 characters. The mission prompt, the task description, the working directory, and absolute paths are not returned. At most 50 missions, 100 tasks, and 50 messages are returned. missions_total, tasks_total, and messages_total count those accepted before that cap. missions_truncated, tasks_truncated, and messages_truncated are true when some were left out. Spans are cut at span_limit. spans_truncated is true when the daemon says so or the host left some out. spans_total is the daemon count, not the number returned. A body past 1 MiB is too_large and names span_limit. Does not count against the window.',
       {
         trace_id: missionId,
         span_limit: { type: 'integer', minimum: 1, maximum: 200 },

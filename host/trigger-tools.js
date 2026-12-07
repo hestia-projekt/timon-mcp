@@ -32,7 +32,7 @@ export const TRIGGER_TOOLS = [
     name: 'list_triggers',
     annotations: READ,
     ...schema(
-      'Lists schedule and event triggers. Optional source is schedule or event. Each row has other_actions: true when an action is not todo, task, or notify. That action is not returned. Webhook triggers are not listed. Secrets are not returned. A row with other_actions true cannot be run. Does not count against the host spawn window.',
+      'Lists schedule and event triggers. Optional source is schedule or event. Each row has other_actions: true when an action is not todo, task, or notify. That action is not returned. At most 5 runnable actions are returned on a row. actions_total counts the runnable actions accepted before that cap. actions_truncated is true when some were left out. Webhook triggers are not listed. Secrets are not returned. A row with other_actions true cannot be run. Does not count against the host spawn window.',
       { source: { type: 'string', pattern: TRIGGER_SOURCE.source } },
     ),
     /**

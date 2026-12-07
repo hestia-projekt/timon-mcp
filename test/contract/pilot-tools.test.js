@@ -86,6 +86,8 @@ test('pilot reads drop prompts, paths, and secrets', async (t) => {
     color: '#336699',
     lead_agent: 'alpha.coder',
     projects: ['alpha'],
+    projects_total: 1,
+    projects_truncated: false,
   }]);
 
   const triggers = await call(stack, 'list_triggers', { source: 'schedule' });
@@ -468,6 +470,201 @@ test('a todo list past 200 ideas says so, and a short list does not', async (t) 
   assert.equal(one.open, 1);
   assert.equal(one.truncated, false);
   assert.equal(one.total, 1);
+});
+
+test('a memory-rule list past 200 valid rules says so, and a short list does not', async (t) => {
+  const stack = await openStack(t);
+  const rules = [{ id: 'nope', text: 'not a rule' }];
+  for (let id = 1; id <= 201; id += 1) {
+    rules.push({ id, scope: 'project', kind: 'pitfall', text: `rule ${id}`, project: 'alpha' });
+  }
+  stack.daemon.setRuleList({ rules });
+  const listed = await call(stack, 'list_memory_rules', {});
+  const body = listed.body.result.structuredContent;
+  assert.equal(listed.body.result.isError, false);
+  assert.equal(body.rules.length, 200);
+  assert.equal(body.rules[0].id, 1);
+  assert.equal(body.rules.some((rule) => rule.id === 201), false);
+  assert.equal(body.truncated, true);
+  assert.equal(body.total, 201);
+
+  stack.daemon.setRuleList(null);
+  const short = await call(stack, 'list_memory_rules', {});
+  const one = short.body.result.structuredContent;
+  assert.equal(one.rules.length, 1);
+  assert.equal(one.rules[0].id, 3);
+  assert.equal(one.rules[0].text, 'a short rule');
+  assert.equal(one.truncated, false);
+  assert.equal(one.total, 1);
+});
+
+test('a mission search past 100 hits says so, and a short search does not', async (t) => {
+  const stack = await openStack(t);
+  const hits = [{ snippet: 'no id' }];
+  for (let id = 1; id <= 101; id += 1) {
+    hits.push({ mission_id: `m${String(id).padStart(8, '0')}`, snippet: `hit ${id}` });
+  }
+  stack.daemon.setMissionSearch({ q: 'match', count: 500, hits, progress: { done: true } });
+  const listed = await call(stack, 'search_missions', { q: 'match', limit: 100 });
+  const body = listed.body.result.structuredContent;
+  assert.equal(listed.body.result.isError, false);
+  assert.equal(body.hits.length, 100);
+  assert.equal(body.hits[0].mission_id, 'm00000001');
+  assert.equal(body.hits.some((hit) => hit.mission_id === 'm00000101'), false);
+  assert.equal(body.count, 500);
+  assert.equal(body.total, 101);
+  assert.equal(body.truncated, true);
+
+  stack.daemon.setMissionSearch(null);
+  const short = await call(stack, 'search_missions', { q: 'match' });
+  const one = short.body.result.structuredContent;
+  assert.equal(one.hits.length, 1);
+  assert.equal(one.count, 1);
+  assert.equal(one.total, 1);
+  assert.equal(one.truncated, false);
+});
+
+test('a memory search past 100 hits says so, and a daemon truncation flag is kept', async (t) => {
+  const stack = await openStack(t);
+  const hits = [];
+  for (let id = 1; id <= 101; id += 1) hits.push({ id, scope: 'project', kind: 'pitfall', text: `hit ${id}` });
+  stack.daemon.setMemorySearch({ q: 'rule', count: 500, truncated: false, hits });
+  const listed = await call(stack, 'search_memory', { q: 'rule' });
+  const body = listed.body.result.structuredContent;
+  assert.equal(listed.body.result.isError, false);
+  assert.equal(body.hits.length, 100);
+  assert.equal(body.hits.some((hit) => hit.id === 101), false);
+  assert.equal(body.count, 500);
+  assert.equal(body.total, 101);
+  assert.equal(body.truncated, true);
+
+  stack.daemon.setMemorySearch({
+    q: 'rule',
+    count: 1,
+    truncated: true,
+    hits: [{ id: 1, scope: 'project', kind: 'pitfall', text: 'only' }],
+  });
+  const flagged = await call(stack, 'search_memory', { q: 'rule' });
+  const kept = flagged.body.result.structuredContent;
+  assert.equal(kept.hits.length, 1);
+  assert.equal(kept.count, 1);
+  assert.equal(kept.total, 1);
+  assert.equal(kept.truncated, true);
+
+  stack.daemon.setMemorySearch(null);
+  const short = await call(stack, 'search_memory', { q: 'rule' });
+  const one = short.body.result.structuredContent;
+  assert.equal(one.hits.length, 1);
+  assert.equal(one.total, 1);
+  assert.equal(one.truncated, false);
+});
+
+test('a trace past its list caps says so, and a short trace does not', async (t) => {
+  const stack = await openStack(t);
+  const missions = [];
+  const tasks = [];
+  const agent_messages = [];
+  const spans = [];
+  for (let id = 1; id <= 51; id += 1) missions.push({ id: `tm${String(id).padStart(6, '0')}`, status: 'completed' });
+  for (let id = 1; id <= 101; id += 1) tasks.push({ id: `tt${String(id).padStart(6, '0')}`, title: `task ${id}` });
+  for (let id = 1; id <= 51; id += 1) agent_messages.push({ id, text: `message ${id}` });
+  for (let id = 1; id <= 51; id += 1) spans.push({ id: `span-${id}`, kind: 'tool', name: 'tool', status: 'ok' });
+  stack.daemon.setTrace({
+    trace_id: 'tracemission1',
+    missions,
+    tasks,
+    agent_messages,
+    spans,
+    spans_total: 51,
+    spans_truncated: false,
+  });
+  const listed = await call(stack, 'get_mission_trace', { trace_id: 'tracemission1', span_limit: 50 });
+  const body = listed.body.result.structuredContent;
+  assert.equal(listed.body.result.isError, false);
+  assert.equal(body.missions.length, 50);
+  assert.equal(body.missions_total, 51);
+  assert.equal(body.missions_truncated, true);
+  assert.equal(body.missions.some((row) => row.id === 'tm000051'), false);
+  assert.equal(body.tasks.length, 100);
+  assert.equal(body.tasks_total, 101);
+  assert.equal(body.tasks_truncated, true);
+  assert.equal(body.tasks.some((row) => row.id === 'tt000101'), false);
+  assert.equal(body.messages.length, 50);
+  assert.equal(body.messages_total, 51);
+  assert.equal(body.messages_truncated, true);
+  assert.equal(body.spans.length, 50);
+  assert.equal(body.spans.some((row) => row.id === 'span-51'), false);
+  assert.equal(body.spans_total, 51);
+  assert.equal(body.spans_truncated, true);
+
+  stack.daemon.setTrace(null);
+  const short = await call(stack, 'get_mission_trace', { trace_id: 'tracemission1' });
+  const one = short.body.result.structuredContent;
+  assert.equal(one.missions.length, 1);
+  assert.equal(one.missions_total, 1);
+  assert.equal(one.missions_truncated, false);
+  assert.equal(one.tasks_total, 1);
+  assert.equal(one.tasks_truncated, false);
+  assert.equal(one.messages_total, 1);
+  assert.equal(one.messages_truncated, false);
+  assert.equal(one.spans_total, 4);
+  assert.equal(one.spans_truncated, true);
+});
+
+test('a trigger with more than 5 runnable actions says so, and a short row does not', async (t) => {
+  const stack = await openStack(t);
+  const actions = [];
+  for (let n = 1; n <= 6; n += 1) actions.push({ type: 'todo', text: `step ${n}` });
+  stack.daemon.setTriggerList({
+    triggers: [{
+      id: '55555555-5555-4555-8555-555555555555',
+      name: 'Wide',
+      source: 'schedule',
+      enabled: 0,
+      actions,
+    }],
+  });
+  const listed = await call(stack, 'list_triggers', {});
+  const row = listed.body.result.structuredContent.triggers[0];
+  assert.equal(listed.body.result.isError, false);
+  assert.equal(row.actions.length, 5);
+  assert.equal(row.actions_total, 6);
+  assert.equal(row.actions_truncated, true);
+  assert.equal(row.other_actions, false);
+
+  stack.daemon.setTriggerList(null);
+  const short = await call(stack, 'list_triggers', { source: 'schedule' });
+  const nightly = short.body.result.structuredContent.triggers.find((item) => item.id === '11111111-1111-4111-8111-111111111111');
+  assert.equal(nightly.actions.length, 1);
+  assert.equal(nightly.actions_total, 1);
+  assert.equal(nightly.actions_truncated, false);
+  assert.equal(nightly.other_actions, true);
+});
+
+test('a workspace past 100 project slugs says so, and a short workspace does not', async (t) => {
+  const stack = await openStack(t);
+  const projects = [];
+  for (let n = 1; n <= 101; n += 1) projects.push(`p${n}`);
+  projects.splice(0, 0, '/secret/proj');
+  stack.daemon.setWorkspaceList({
+    workspaces: [{ slug: 'alpha', name: 'Alpha', color: '#336699', lead_agent: 'alpha.coder', projects }],
+  });
+  const listed = await call(stack, 'list_workspaces', {});
+  const row = listed.body.result.structuredContent.workspaces[0];
+  assert.equal(listed.body.result.isError, false);
+  assert.equal(row.projects.length, 100);
+  assert.equal(row.projects[0], 'p1');
+  assert.equal(row.projects.includes('p101'), false);
+  assert.equal(row.projects.includes('/secret/proj'), false);
+  assert.equal(row.projects_total, 101);
+  assert.equal(row.projects_truncated, true);
+
+  stack.daemon.setWorkspaceList(null);
+  const short = await call(stack, 'list_workspaces', {});
+  const one = short.body.result.structuredContent.workspaces[0];
+  assert.equal(one.projects.length, 1);
+  assert.equal(one.projects_total, 1);
+  assert.equal(one.projects_truncated, false);
 });
 
 test('a memory rule refuses a selector that does not match its scope', async (t) => {

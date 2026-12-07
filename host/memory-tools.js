@@ -35,7 +35,7 @@ export const MEMORY_TOOLS = [
     name: 'search_memory',
     annotations: READ,
     ...schema(
-      'Searches durable memory. q is required. Hits keep scope, id, kind, and a short text. An absolute path is not returned. Does not count against the host spawn window.',
+      'Searches durable memory. q is required. Hits keep scope, id, kind, and a short text. An absolute path is not returned. At most 100 hits are returned. total counts the hits accepted before that cap. truncated is true when some were left out. count is the daemon count when it sent one, otherwise the raw hit length, not total. Does not count against the host spawn window.',
       { q: { type: 'string', minLength: 1, maxLength: 500, pattern: SEARCH_Q.source } },
       ['q'],
     ),
@@ -51,7 +51,7 @@ export const MEMORY_TOOLS = [
     name: 'list_memory_rules',
     annotations: READ,
     ...schema(
-      'Lists memory rules. Optional scope (agent, project, role, global), project, and agent. Does not count against the window.',
+      'Lists memory rules. Optional scope (agent, project, role, global), project, and agent. At most 200 rules are returned. total counts the rules accepted before that cap. truncated is true when some were left out. Does not count against the window.',
       {
         scope: { type: 'string', pattern: MEMORY_SCOPE.source },
         project: { type: 'string', pattern: PROJECT_NAME.source },
