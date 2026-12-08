@@ -8,10 +8,11 @@
  *
  * Handles (`point-1`) are remembered in sqlite for a short session so the
  * same object keeps the same marker across `activity_report`,
- * `next_decision`, and `decide`. The period (`since`) is stored with the
- * marker, so `decide` reloads the briefing that issued it. `decide` claims
- * that marker before the action and releases the claim if the action throws.
- * The object key itself never leaves sqlite.
+ * `next_decision`, and `decide`. The period (`since`) and the emitting
+ * scope travel with the marker, so `decide` reloads the briefing that
+ * issued it. A marker is read from its object, not from the capped list.
+ * `decide` claims that marker before the action and releases the claim if
+ * the action throws. The object key itself never leaves sqlite.
  */
 import { spawn } from 'node:child_process';
 import { stat } from 'node:fs/promises';
@@ -800,6 +801,75 @@ function item(objectKey, kind, where, title, why, options, decision, subject = '
 }
 
 /**
+ * One source row for a stored object key. Kind caps and the 24-point cap
+ * do not apply: the marker names this object, not a place in the list.
+ * @param {object} snapshot
+ * @param {string} objectKey
+ */
+function snapshotOf(snapshot, objectKey) {
+  if (!snapshot || typeof objectKey !== 'string' || !objectKey) return null;
+  const base = {
+    projects: snapshot.projects,
+    missions: [],
+    tasks: [],
+    cards: [],
+    pulls: [],
+    sinceMs: snapshot.sinceMs,
+    now: snapshot.now,
+  };
+  if (objectKey.startsWith('card:')) {
+    const id = objectKey.slice('card:'.length);
+    const card = (Array.isArray(snapshot.cards) ? snapshot.cards : []).find((row) => isPlain(row) && row.id === id);
+    if (!card) return null;
+    return { ...base, cards: [card] };
+  }
+  if (objectKey.startsWith('mission:')) {
+    const id = objectKey.slice('mission:'.length);
+    const mission = (Array.isArray(snapshot.missions) ? snapshot.missions : []).find((row) => isPlain(row) && row.id === id);
+    if (!mission) return null;
+    return { ...base, missions: [mission] };
+  }
+  if (objectKey.startsWith('task:')) {
+    const id = objectKey.slice('task:'.length);
+    const task = (Array.isArray(snapshot.tasks) ? snapshot.tasks : []).find((row) => isPlain(row) && row.id === id);
+    if (!task) return null;
+    return { ...base, tasks: [task] };
+  }
+  if (objectKey.startsWith('pr:')) {
+    const body = objectKey.slice('pr:'.length);
+    const mark = body.lastIndexOf('#');
+    if (mark < 1) return null;
+    const slug = body.slice(0, mark);
+    const number = Number(body.slice(mark + 1));
+    const pull = (Array.isArray(snapshot.pulls) ? snapshot.pulls : []).find((row) => row && row.slug === slug && row.number === number);
+    if (!pull) return null;
+    return { ...base, pulls: [pull] };
+  }
+  return null;
+}
+
+/**
+ * The briefing item for a marker the capped list left out.
+ * A consumed marker stays unresolved: the claim is not tried again.
+ * @param {{ snapshot?: object, filter?: ReturnType<typeof parseScope>, stored?: object[], clock?: number }} loaded
+ * @param {unknown} handle
+ */
+function entryFromObject(loaded, handle) {
+  if (!loaded || typeof handle !== 'string') return null;
+  const stored = Array.isArray(loaded.stored) ? loaded.stored : [];
+  const row = stored.find((item) => item && item.handle === handle);
+  if (!row || typeof row.object_key !== 'string') return null;
+  const only = snapshotOf(loaded.snapshot, row.object_key);
+  if (!only) return null;
+  const built = buildItems({ ...only, filter: loaded.filter });
+  const found = built.find((item) => item.object_key === row.object_key);
+  if (!found) return null;
+  const [entry] = assignHandles([found], stored, loaded.clock);
+  if (!entry || entry.consumed) return null;
+  return entry;
+}
+
+/**
  * @param {ReturnType<typeof buildItems>} items
  * @param {{ object_key: string, handle: string, consumed: number }[]} rows
  * @param {number} now
@@ -1351,13 +1421,17 @@ export function createVocalReport(options) {
   const runners = runnerMap(options.runners ?? []);
   const forget = options.sql.prepare('DELETE FROM host_report_handles WHERE updated_at < ?');
   const listed = options.sql.prepare('SELECT object_key, handle, consumed, updated_at, deferred_at FROM host_report_handles');
-  const sinceOf = options.sql.prepare('SELECT since_ms FROM host_report_handles WHERE handle = ?');
+  const markerOf = options.sql.prepare(
+    'SELECT object_key, since_ms, scope, slug FROM host_report_handles WHERE handle = ?',
+  );
   const save = options.sql.prepare(`
-    INSERT INTO host_report_handles (object_key, handle, consumed, updated_at, since_ms)
-    VALUES (?, ?, ?, ?, ?)
+    INSERT INTO host_report_handles (object_key, handle, consumed, updated_at, since_ms, scope, slug)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(object_key) DO UPDATE SET
       handle = excluded.handle,
       since_ms = excluded.since_ms,
+      scope = excluded.scope,
+      slug = excluded.slug,
       updated_at = CASE
         WHEN host_report_handles.consumed = 1 THEN host_report_handles.updated_at
         ELSE excluded.updated_at
@@ -1382,9 +1456,27 @@ export function createVocalReport(options) {
    */
   function sinceFor(args, clock) {
     if (args.since !== undefined || typeof args.handle !== 'string') return parseSince(args.since, clock);
-    const row = sinceOf.get(args.handle);
+    const row = markerOf.get(args.handle);
     const stored = positiveMs(row ? row.since_ms : 0);
     return stored || parseSince(undefined, clock);
+  }
+
+  /**
+   * The scope of this call, or the scope stored with `handle` when the call
+   * names neither `scope` nor `slug`. `decide` stays in the briefing that
+   * issued the marker.
+   * @param {Record<string, unknown>} args
+   */
+  function scopeFor(args) {
+    if (args.scope !== undefined || args.slug !== undefined || typeof args.handle !== 'string') {
+      return parseScope(args);
+    }
+    const row = markerOf.get(args.handle);
+    const scope = row && typeof row.scope === 'string' ? row.scope : '';
+    if (scope !== 'global' && scope !== 'workspace' && scope !== 'project') return parseScope(args);
+    if (scope === 'global') return { scope: 'global', slug: null };
+    if (typeof row.slug !== 'string' || !row.slug) return parseScope(args);
+    return parseScope({ scope, slug: row.slug });
   }
 
   /**
@@ -1394,7 +1486,7 @@ export function createVocalReport(options) {
   async function load(args = {}, readGithub = true) {
     const clock = now();
     forget.run(clock - REPORT_TTL_MS);
-    const filter = parseScope(args);
+    const filter = scopeFor(args);
     const sinceMs = sinceFor(args, clock);
     const snapshot = await gather(clock, sinceMs, readGithub, filter);
     const built = buildItems({ ...snapshot, now: clock, sinceMs, filter });
@@ -1407,7 +1499,15 @@ export function createVocalReport(options) {
     const assigned = assignHandles(scoped, stored, clock);
     for (const entry of assigned) {
       const prev = stored.find((row) => row.object_key === entry.object_key);
-      save.run(entry.object_key, entry.handle, prev && Number(prev.consumed) === 1 ? 1 : 0, clock, sinceMs);
+      save.run(
+        entry.object_key,
+        entry.handle,
+        prev && Number(prev.consumed) === 1 ? 1 : 0,
+        clock,
+        sinceMs,
+        filter.scope,
+        filter.slug,
+      );
     }
     const visible = assigned.filter((entry) => !entry.consumed);
     const unrecognized = scopeUnrecognized(snapshot.unrecognized, snapshot.projects, filter);
@@ -1415,7 +1515,17 @@ export function createVocalReport(options) {
       ...(Array.isArray(snapshot.omissions) ? snapshot.omissions : []),
       ...capNotices(built.dropped, ranked.length - scoped.length),
     ];
-    return { visible, note: snapshot.note, omissions, unrecognized, projects: snapshot.projects };
+    return {
+      visible,
+      note: snapshot.note,
+      omissions,
+      unrecognized,
+      projects: snapshot.projects,
+      snapshot,
+      filter,
+      stored,
+      clock,
+    };
   }
 
   /**
@@ -1497,10 +1607,12 @@ export function createVocalReport(options) {
      * @param {{ kind?: string, subject?: string }} caller
      */
     async decide(args, caller) {
-      const { visible } = await load(args, false);
+      const loaded = await load(args, false);
+      const { visible } = loaded;
       const waiting = queue(visible);
       const entry = waiting.find((item) => item.handle === args.handle)
-        ?? visible.find((item) => item.handle === args.handle);
+        ?? visible.find((item) => item.handle === args.handle)
+        ?? entryFromObject(loaded, args.handle);
       if (!entry) throw new PluginMissionError('invalid', 'unknown handle');
       const choice = entry.options.find((item) => item.key === args.choice);
       if (!choice) throw new PluginMissionError('invalid', 'unknown choice');

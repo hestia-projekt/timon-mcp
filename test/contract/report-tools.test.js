@@ -791,6 +791,34 @@ test('a scoped briefing keeps its question past twenty older questions from othe
   assert.equal(report.items.some((item) => String(item.title_spoken).startsWith('Ailleurs')), false);
 });
 
+test('decide without scope resolves a project marker when other scopes fill the ceiling', async (t) => {
+  const stack = await openStack(t, {
+    github: async () => ({ pulls: [], unavailable: false }),
+  });
+  for (let index = 1; index <= 20; index += 1) {
+    const id = `e1000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`;
+    const card = questionCard(id, 'beta.coder', `Ailleurs ${index}`, ['oui', 'non']);
+    card.created_at = index;
+    stack.daemon.permissions.set(card.id, card);
+  }
+  const ownId = 'e2000000-0000-4000-8000-000000000021';
+  const own = questionCard(ownId, 'alpha.coder', 'Question du projet', ['oui', 'non']);
+  own.created_at = 10_000;
+  stack.daemon.permissions.set(own.id, own);
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  const item = report.items.find((row) => row.title_spoken === 'Question du projet');
+  assert.ok(item);
+  const decided = await callOk(stack, 'decide', { handle: item.handle, choice: 'un' });
+  assert.equal(decided.spoken, 'C\'est répondu.');
+  assert.equal(decided.next.spoken, 'Plus aucune décision.');
+  const row = stack.host.ctx.sql.prepare('SELECT type, status FROM host_decisions WHERE id = ?').get(ownId);
+  assert.equal(row.type, 'question');
+  assert.equal(row.status, 'answered');
+  const marker = stack.host.ctx.sql.prepare('SELECT scope, slug FROM host_report_handles WHERE handle = ?').get(item.handle);
+  assert.equal(marker.scope, 'project');
+  assert.equal(marker.slug, 'alpha');
+});
+
 test('a scoped briefing keeps each source past a hundred older rows of another scope', async (t) => {
   const pulls = [];
   for (let index = 1; index <= 101; index += 1) {
