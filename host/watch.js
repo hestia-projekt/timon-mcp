@@ -18,10 +18,11 @@
  * (`missionStarted`). A page that does not ask for another is the end of
  * that chain (`missionClosed`). A token already stored is not a start, so
  * a watch added on the last page does not treat that page as its baseline.
- * A workflow run is read from that workflow's run list.
+ * A workflow run is read by its id.
  * Project rows keep a slug and a workspace token. Paths are not copied.
  */
 import { PROJECT_PATTERN } from '../lib/constants.js';
+import { projectOfRow } from '../lib/mcp/watch.js';
 
 const PROJECT = new RegExp(PROJECT_PATTERN);
 const WORKSPACE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -141,7 +142,7 @@ function takeProjects(rows, projects, omit) {
   const kept = [];
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue;
-    const project = rowProject(/** @type {{ project?: unknown, agent_name?: unknown }} */ (row));
+    const project = projectOfRow(row);
     if (!project || !projects.has(project)) continue;
     const id = /** @type {{ id?: unknown }} */ (row).id;
     const status = /** @type {{ status?: unknown }} */ (row).status;
@@ -149,19 +150,6 @@ function takeProjects(rows, projects, omit) {
     kept.push(row);
   }
   return kept;
-}
-
-/**
- * @param {{ project?: unknown, agent_name?: unknown }} row
- * @returns {string | null}
- */
-function rowProject(row) {
-  if (typeof row.project === 'string' && PROJECT.test(row.project)) return row.project;
-  if (typeof row.agent_name !== 'string') return null;
-  const dot = row.agent_name.indexOf('.');
-  if (dot <= 0) return null;
-  const slug = row.agent_name.slice(0, dot);
-  return PROJECT.test(slug) ? slug : null;
 }
 
 /**

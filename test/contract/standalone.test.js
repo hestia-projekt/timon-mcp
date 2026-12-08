@@ -94,7 +94,6 @@ const FORBIDDEN = [
   ['POST', '/api/workflows/wf-1/publish'],
   ['GET', '/api/workflows/runs'],
   ['GET', '/api/workflows/node-types'],
-  ['GET', '/api/workflows/runs/run-wf-1'],
   ['POST', '/api/workflows/import/pipeline/pipe-1'],
   ['GET', '/api/pipelines?limit=1'],
   ['GET', '/api/pipelines/ab%2fcd'],
@@ -137,7 +136,7 @@ test('the daemon client refuses every route outside the closed list', async (t) 
     rmSync(dir, { recursive: true, force: true });
   });
 
-  assert.equal(DAEMON_ROUTES.length, 49);
+  assert.equal(DAEMON_ROUTES.length, 50);
   for (const [method, path] of FORBIDDEN) {
     await assert.rejects(() => client.request(method, path), (err) => {
       assert.equal(err.code, 'route_denied');

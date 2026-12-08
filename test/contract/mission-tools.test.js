@@ -34,6 +34,7 @@ const ROUTES = [
   'GET /api/workflows',
   'GET /api/workflows/:auto',
   'GET /api/workflows/:auto/runs',
+  'GET /api/workflows/runs/:auto',
   'POST /api/workflows/:auto/run',
   'GET /api/routines',
   'GET /api/routines/:auto',
@@ -56,7 +57,7 @@ const ROUTES = [
   'POST /api/triggers/:auto/test',
 ];
 
-test('the closed list is the forty-nine daemon routes, including the pilot reads and writes', () => {
+test('the closed list is the fifty daemon routes, including the pilot reads and writes', () => {
   assert.deepEqual(
     DAEMON_ROUTES.map((route) => `${route.method} ${route.path}`),
     ROUTES,

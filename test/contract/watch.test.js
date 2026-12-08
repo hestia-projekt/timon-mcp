@@ -9,9 +9,9 @@ import { sha256Hex } from '../../lib/auth/crypto.js';
 import { BEARER_SECRET } from '../../lib/constants.js';
 import { deliverWatch, resolveTelegramConfig } from '../../lib/mcp/watch-deliver.js';
 import { apply } from '../../lib/index.js';
-import { CARD_CAP, DETAIL_CAP, LIST_CAP, PROJECT_CAP, createWatchEngine, noteLaunchFromResult, resolveSubscriber } from '../../lib/mcp/watch.js';
+import { CARD_CAP, DETAIL_CAP, LIST_CAP, PROJECT_CAP, WORKFLOW_READ_FAILURES, createWatchEngine, noteLaunchFromResult, resolveSubscriber } from '../../lib/mcp/watch.js';
 import { DIRECT_PASS_CAP } from '../../host/watch.js';
-import { TASK_LIST_MAX_BYTES } from '../../host/daemon.js';
+import { AUTOMATION_READ_MAX_BYTES, TASK_LIST_MAX_BYTES } from '../../host/daemon.js';
 import { publishedHostTools } from '../../host/mission-tools.js';
 import { startStandalone } from '../../host/standalone.js';
 import { publishedPluginTools } from '../../lib/mcp/index.js';
@@ -1795,9 +1795,107 @@ test('a workflow run past the detail cap emits on the next pass', async (t) => {
   const last = events.filter((event) => event.data.id === lastId);
   assert.equal(last.length, 1);
   assert.equal(last[0].spoken, 'le workflow est terminé');
-  assert.equal(stack.daemon.requests.some((row) => row.path.startsWith('/api/workflows/runs')), false);
+  const reads = stack.daemon.requests.filter((row) => row.path.includes('/workflows/'));
+  assert.ok(reads.length >= cap + 1);
+  assert.equal(reads.every((row) => /^\/api\/workflows\/runs\/run-rot-\d+$/.test(row.path) && row.search === '?spans_limit=1'), true);
   await stack.host.pollWatch();
   assert.equal(drain(stack, sub).filter((event) => event.data.id === lastId).length, 0);
+});
+
+test('a task without a project field follows its agent after the baseline', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'agentproj');
+  const taskId = 'agentproj01';
+  stack.daemon.tasks.set(taskId, {
+    id: taskId,
+    title: 'No project column',
+    description: '',
+    status: 'PENDING',
+    agent_name: 'alpha.main',
+    type: 'chore',
+    priority: 1,
+    deps: '[]',
+    base_branch: null,
+    blocked_reason: null,
+    done_comment: null,
+    created_at: 100,
+    updated_at: 100,
+  });
+  stack.host.ctx.watchEngine.note(sub, { kind: 'project', target: 'alpha', label: '', project: null }, null);
+  await stack.host.pollWatch();
+  assert.equal(baselinedFlag(stack, 'project', 'alpha'), 1);
+  assert.equal(drain(stack, sub).length, 0);
+
+  stack.daemon.tasks.get(taskId).status = 'DONE';
+  await stack.host.pollWatch();
+  const done = drain(stack, sub);
+  assert.equal(done.length, 1);
+  assert.equal(done[0].spoken, 'la tâche No project column est terminée');
+  assert.equal(done[0].data.id, taskId);
+  assert.equal(done[0].data.project, 'alpha');
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, sub).length, 0);
+});
+
+test('a workflow run that cannot be read is retried, then announced once', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'wffail');
+  const hugeId = 'run-huge-1';
+  const errorId = 'run-err-1';
+  for (const id of [hugeId, errorId]) {
+    stack.daemon.workflowRuns.set(id, {
+      id,
+      workflow_id: 'wf-1',
+      version: 1,
+      status: 'completed',
+      trigger: '{}',
+      input: '{}',
+      context: '{"note":"SECRET WORKFLOW CONTEXT"}',
+      error: null,
+      started_at: 1,
+      ended_at: 2,
+      owner_user_id: 'hidden-owner',
+    });
+    stack.host.ctx.watchEngine.note(sub, { kind: 'workflow_run', target: id, label: 'wf-1', project: null }, null);
+  }
+  const huge = { run: { id: hugeId, context: 'x'.repeat(AUTOMATION_READ_MAX_BYTES) } };
+  stack.daemon.setWorkflowRunFault(hugeId, { status: 200, body: huge });
+  stack.daemon.setWorkflowRunFault(errorId, { status: 500, body: { error: 'failed' } });
+
+  /** @type {object[]} */
+  const lost = [];
+  for (let i = 0; i < WORKFLOW_READ_FAILURES; i += 1) {
+    const before = stack.daemon.requests.length;
+    await stack.host.pollWatch();
+    const batch = drain(stack, sub);
+    lost.push(...batch);
+    const added = stack.daemon.requests.slice(before);
+    assert.equal(added.some((row) => row.path === `/api/workflows/runs/${hugeId}` && row.search === '?spans_limit=1'), true);
+    assert.equal(added.some((row) => row.path === `/api/workflows/runs/${errorId}`), true);
+    assert.equal(added.some((row) => /\/api\/workflows\/[^/]+\/runs$/.test(row.path)), false);
+  }
+  assert.equal(lost.filter((event) => event.spoken === 'suivi indisponible').length, 2);
+  assert.deepEqual(lost.map((event) => event.data.id).sort(), [errorId, hugeId]);
+  assert.equal(JSON.stringify(lost).includes('SECRET WORKFLOW CONTEXT'), false);
+
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, sub).filter((event) => event.spoken === 'suivi indisponible').length, 0);
+  assert.equal(
+    stack.daemon.requests.filter((row) => row.path === `/api/workflows/runs/${hugeId}`).length,
+    WORKFLOW_READ_FAILURES + 1,
+  );
+
+  stack.daemon.setWorkflowRunFault(hugeId, null);
+  stack.daemon.setWorkflowRunFault(errorId, null);
+  await stack.host.pollWatch();
+  const done = drain(stack, sub);
+  assert.equal(done.length, 2);
+  assert.equal(done.every((event) => event.spoken === 'le workflow est terminé'), true);
+  assert.deepEqual(done.map((event) => event.data.id).sort(), [errorId, hugeId]);
+  assert.equal(JSON.stringify(done).includes('SECRET WORKFLOW DRAFT'), false);
+  assert.equal(JSON.stringify(done).includes('SECRET WORKFLOW CONTEXT'), false);
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, sub).length, 0);
 });
 
 test('a direct watch on a covered project receives task_done then pr_ready once', async (t) => {
