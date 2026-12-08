@@ -129,6 +129,31 @@ test('spoken text drops identifiers on every call', () => {
     assert.equal(command.partial, true, remote);
     assert.equal(spokenLeak(command.text), false, remote);
   }
+  const schemes = [
+    'file:///etc/passwd',
+    'file:/etc/passwd',
+    'FILE:///etc/passwd',
+    'ftp://files.example/pub/a',
+    'ftp:pub/a',
+    'mailto:ada@example.test',
+    'data:text/plain,secret',
+  ];
+  for (const uri of schemes) {
+    assert.equal(spokenLeak(uri), true, uri);
+    const title = speakable(`Livrer ${uri} maintenant`);
+    assert.equal(title, 'Livrer maintenant', uri);
+    assert.equal(title.includes('file:'), false, uri);
+    assert.equal(title.includes('ftp:'), false, uri);
+    assert.equal(title.includes('mailto:'), false, uri);
+    assert.equal(title.includes('data:'), false, uri);
+    assert.equal(title.includes('/etc'), false, uri);
+    assert.equal(spokenLeak(title), false, uri);
+    const command = speakCommand(`cat ${uri}`);
+    assert.equal(command.text, 'cat', uri);
+    assert.equal(command.partial, true, uri);
+    assert.equal(spokenLeak(command.text), false, uri);
+  }
+  assert.equal(speakable('file:///etc/passwd'), '');
   assert.deepEqual(speakCommand('git reset --hard deadbeef1'), { text: 'git reset --hard', partial: true });
   assert.deepEqual(speakCommand('cat /etc/passwd'), { text: 'cat', partial: true });
   assert.equal(spokenLeak(speakCommand('git status').text), false);

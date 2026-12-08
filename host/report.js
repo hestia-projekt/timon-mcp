@@ -291,20 +291,23 @@ function dropLeadingUnderscore(value) {
 }
 
 /**
- * `http(s)://`, `ssh://`, `git://`, and `git@host:owner/repo(.git)`.
- * The whole token goes, before a slash token can leave `ssh://git@` or
- * `git@host:` behind. A fresh expression each call: a shared `/g` keeps
- * `lastIndex`.
+ * Any `scheme://` URI (`http`, `https`, `ssh`, `git`, `file`, `ftp`, and the
+ * rest), plus `file:`, `ftp:`, `mailto:`, and `data:` when they have no
+ * slashes, and `git@host:owner/repo(.git)`. The whole token goes, before a
+ * slash token can leave `file:///etc` or `git@host:` behind. A fresh
+ * expression each call: a shared `/g` keeps `lastIndex`.
  */
 function remotePattern() {
-  return /(?:https?|ssh|git):\/\/\S*|\bgit@[^\s:@]+:[^\s@]*\/[^\s@]*/gi;
+  return /[a-z][a-z0-9+.-]*:\/\/\S*|\b(?:file|ftp|mailto|data):[^\s]*|\bgit@[^\s:@]+:[^\s@]*\/[^\s@]*/gi;
 }
 
 /**
  * @param {string} text
  */
 function hasRemote(text) {
-  return /(?:https?|ssh|git):\/\//i.test(text) || /\bgit@[^\s:@]+:[^\s@]*\//i.test(text);
+  return /[a-z][a-z0-9+.-]*:\/\//i.test(text)
+    || /\b(?:file|ftp|mailto|data):/i.test(text)
+    || /\bgit@[^\s:@]+:[^\s@]*\//i.test(text);
 }
 
 /**
@@ -429,7 +432,8 @@ function hasPath(text) {
 /**
  * True when a spoken string still carries an id, a SHA, a URL, a path, a branch,
  * an issue number, a leading list marker, or a leading-underscore name.
- * `ssh://`, `git://`, and `git@host:owner/repo(.git)` count as URLs.
+ * Any `scheme://` URI counts, and so do `file:`, `ftp:`, `mailto:`, `data:`,
+ * and `git@host:owner/repo(.git)`.
  * `~/…`, `./…`, `../…`, and a prefixed or hyphenated branch count too.
  * @param {string} text
  */
