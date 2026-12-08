@@ -27,6 +27,7 @@ import {
   DaemonCallError,
   DaemonRouteError,
   PluginMissionError,
+  markEffectUnknown,
 } from './errors.js';
 import { CARD_ID } from './permissions.js';
 
@@ -200,7 +201,7 @@ export function createDecisions(options) {
     try {
       result = await client.request('POST', `/api/permissions/${id}/resolve`, body);
     } catch (err) {
-      throw transport(err);
+      throw markEffectUnknown(transport(err));
     }
     if (result.status === 404) throw new PluginMissionError('card_not_found', 'card not found');
     const status = outcomeOf(kind, sentBehavior, sentCancel, result);

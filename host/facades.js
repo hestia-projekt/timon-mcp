@@ -17,6 +17,7 @@ import {
   PluginMissionError,
   PluginPolicyError,
   PluginTaskError,
+  markEffectUnknown,
 } from './errors.js';
 import {
   DIRECT_FROM_AGENT,
@@ -156,7 +157,12 @@ export function createMissionFacade(deps) {
     async spawn(input) {
       const body = missionBody(input);
       takeSpawn(quota);
-      const result = await callMission(() => client.request('POST', '/api/missions', body));
+      let result;
+      try {
+        result = await callMission(() => client.request('POST', '/api/missions', body));
+      } catch (err) {
+        throw markEffectUnknown(err);
+      }
       if ((result.status !== 201 && result.status !== 200) || !result.json || typeof result.json !== 'object') {
         throw missionHttpError(result.status, result.json);
       }
@@ -288,7 +294,12 @@ export function createMissionFacade(deps) {
     async stop(missionId) {
       const id = requireAnyId(missionId);
       takeSpawn(quota);
-      const result = await callMission(() => client.request('DELETE', `/api/missions/${id}`));
+      let result;
+      try {
+        result = await callMission(() => client.request('DELETE', `/api/missions/${id}`));
+      } catch (err) {
+        throw markEffectUnknown(err);
+      }
       if (result.status === 404) throw new PluginMissionError('stop_missed', 'The mission is not running.');
       if (result.status !== 200 || !isPlain(result.json) || result.json.ok !== true) {
         throw missionHttpError(result.status, result.json);
@@ -557,7 +568,12 @@ export function createTaskFacade(deps) {
     async move(taskId, input) {
       const id = requireTaskId(taskId);
       const body = moveTaskBody(input);
-      const result = await callTask(() => client.request('PUT', `/api/tasks/${id}`, body));
+      let result;
+      try {
+        result = await callTask(() => client.request('PUT', `/api/tasks/${id}`, body));
+      } catch (err) {
+        throw markEffectUnknown(err);
+      }
       return taskFromResult(id, result, 200);
     },
   };
@@ -1104,7 +1120,12 @@ function assertSendText(text) {
  * @param {string} text
  */
 async function deliverSend(client, id, text) {
-  const result = await callMission(() => client.request('POST', `/api/agents/${id}/send`, { input: text }));
+  let result;
+  try {
+    result = await callMission(() => client.request('POST', `/api/agents/${id}/send`, { input: text }));
+  } catch (err) {
+    throw markEffectUnknown(err);
+  }
   if (result.status === 200 && isPlain(result.json) && result.json.ok === true) {
     return { resumed: result.json.resumed === true };
   }

@@ -4,6 +4,25 @@
  * `DaemonRouteError` and is thrown before any network call.
  */
 
+/**
+ * The mutator was invoked and this throw does not say whether it landed.
+ * `decide` keeps the claimed marker and does not run the action again.
+ * @param {unknown} err
+ */
+export function markEffectUnknown(err) {
+  if (err && typeof err === 'object') {
+    /** @type {{ effectUnknown?: boolean }} */ (err).effectUnknown = true;
+  }
+  return err;
+}
+
+/**
+ * @param {unknown} err
+ */
+export function isEffectUnknown(err) {
+  return Boolean(err && typeof err === 'object' && /** @type {{ effectUnknown?: boolean }} */ (err).effectUnknown === true);
+}
+
 export class PluginMissionError extends Error {
   /**
    * @param {string} code

@@ -142,6 +142,18 @@ test('spoken text drops identifiers on every call', () => {
   }], null);
   assert.equal(cut.includes('….'), false);
   assert.match(cut, /Sur le VPS, avec…/);
+  const waiting = renderSpoken([{
+    decision: false,
+    handle: 'point-1',
+    priority: 'info',
+    place: 'projet Alpha',
+    why: 'Une tâche attend d\'être lancée.',
+    title_spoken: 'Préparer',
+    kind: 'task_pending',
+    project: 'alpha',
+  }], null);
+  assert.match(waiting, /Un travail est en attente de démarrage/);
+  assert.equal(waiting.includes('en cours'), false);
   assert.equal(parseSince(undefined, now), now - 24 * 60 * 60 * 1000);
   assert.equal(parseSince('2h', now), now - 2 * 60 * 60 * 1000);
   assert.equal(parseSince('90m', now), now - 90 * 60 * 1000);
@@ -297,7 +309,7 @@ test('the briefing speaks priorities, keeps handles, and walks the decision queu
   const first = await callOk(stack, 'activity_report', { scope: 'global', slug: 'beta' });
   const expected = [
     'Voici le bilan.',
-    'Trois décisions attendent, une mission est en échec, une tâche est bloquée, une demande de fusion est prête, une demande attend une revue, quatre travaux sont en cours.',
+    'Trois décisions attendent, une mission est en échec, une tâche est bloquée, une demande de fusion est prête, une demande attend une revue, deux travaux sont en cours, deux travaux sont en attente de démarrage.',
     'Point 1, urgent, projet Alpha. Une question attend une réponse : Faut-il livrer ?.',
     'Point 2, urgent, projet Alpha. Un chantier attend un go : Build the journal.',
     'Point 3, urgent, projet Beta. Une autorisation attend un choix : npm test.',
@@ -331,12 +343,16 @@ test('the briefing speaks priorities, keeps handles, and walks the decision queu
   assert.equal(first.counts.totals.blocked, 1);
   assert.equal(first.counts.totals.ready, 1);
   assert.equal(first.counts.totals.review, 1);
-  assert.equal(first.counts.totals.active, 4);
+  assert.equal(first.counts.totals.active, 2);
+  assert.equal(first.counts.totals.pending, 2);
   assert.equal(first.counts.totals.done, 0);
   assert.equal(first.counts.totals.points, 11);
   assert.equal(first.counts.projects.alpha.decisions, 2);
+  assert.equal(first.counts.projects.alpha.pending, 2);
+  assert.equal(first.counts.projects.alpha.active, 0);
   assert.equal(first.counts.projects.beta.decisions, 1);
   assert.equal(first.counts.projects.pilot.active, 2);
+  assert.equal(first.counts.projects.pilot.pending, 0);
   for (const item of first.items) {
     assert.equal(Object.hasOwn(item, 'object_key'), false);
     assert.equal(item.workspace === null || item.workspace === 'desk', true);
@@ -1607,6 +1623,90 @@ test('two concurrent decide calls run the target tool once', async (t) => {
   const done = await first;
   assert.equal(done.body.result.isError, false, done.text);
   assert.equal(done.body.result.structuredContent.spoken, 'C\'est répondu.');
+  assert.equal(posts().length, 1);
+});
+
+test('a spawned mission whose status cannot be read is not launched again', async (t) => {
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  stack.daemon.missions.set('failmiss02', {
+    id: 'failmiss02',
+    agent_name: 'alpha.coder',
+    status: 'failed',
+    title: 'Reprendre le fil',
+    started_at: Date.now(),
+    ended_at: Date.now(),
+    running: false,
+  });
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  const item = report.items.find((row) => row.title_spoken === 'Reprendre le fil');
+  assert.ok(item);
+  assert.equal(item.actions[0].tool, 'ask_main');
+  stack.daemon.failNext({
+    status: 500,
+    method: 'GET',
+    pathPattern: '^/api/missions/(?!search$)[^/]+$',
+    body: { error: 'failed' },
+  });
+  const posts = () => stack.daemon.requests.filter((req) => req.method === 'POST' && req.path === '/api/missions');
+  const first = await callOk(stack, 'decide', {
+    handle: item.handle,
+    choice: 'lancer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(first.spoken, 'Le pilote est lancé, mais son statut n\'a pas pu être lu.');
+  assert.equal(typeof first.mission_id, 'string');
+  assert.equal(first.mission_id.length > 0, true);
+  assert.equal(first.spoken.includes(first.mission_id), false);
+  assert.equal(spokenLeak(first.spoken), false);
+  assert.equal(posts().length, 1);
+  const row = stack.host.ctx.sql.prepare('SELECT consumed FROM host_report_handles WHERE handle = ?').get(item.handle);
+  assert.equal(Number(row.consumed), 1);
+  const second = await call(stack, 'decide', {
+    handle: item.handle,
+    choice: 'lancer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(second.body.result.isError, true);
+  assert.match(second.body.result.content[0].text, /unknown handle/);
+  assert.equal(posts().length, 1);
+});
+
+test('a dropped mutator keeps the marker and does not retry', async (t) => {
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  stack.daemon.missions.set('failmiss03', {
+    id: 'failmiss03',
+    agent_name: 'alpha.coder',
+    status: 'failed',
+    title: 'Coupure au lancement',
+    started_at: Date.now(),
+    ended_at: Date.now(),
+    running: false,
+  });
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  const item = report.items.find((row) => row.title_spoken === 'Coupure au lancement');
+  assert.ok(item);
+  stack.daemon.failNext({ drop: true, method: 'POST', path: '/api/missions' });
+  const posts = () => stack.daemon.requests.filter((req) => req.method === 'POST' && req.path === '/api/missions');
+  const first = await callOk(stack, 'decide', {
+    handle: item.handle,
+    choice: 'lancer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(first.spoken, 'L\'action est peut-être partie.');
+  assert.equal(posts().length, 1);
+  const row = stack.host.ctx.sql.prepare('SELECT consumed FROM host_report_handles WHERE handle = ?').get(item.handle);
+  assert.equal(Number(row.consumed), 1);
+  const second = await call(stack, 'decide', {
+    handle: item.handle,
+    choice: 'lancer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(second.body.result.isError, true);
+  assert.match(second.body.result.content[0].text, /unknown handle/);
   assert.equal(posts().length, 1);
 });
 

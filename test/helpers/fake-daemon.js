@@ -177,9 +177,13 @@ export async function startFakeDaemon(options) {
       send(res, 401, { error: 'unauthorized' });
       return;
     }
-    if (failNext && failNextMatches(failNext, url)) {
+    if (failNext && failNextMatches(failNext, url, req.method || 'GET')) {
       const next = failNext;
       failNext = null;
+      if (next.drop) {
+        res.destroy();
+        return;
+      }
       if (next.redirect) {
         res.writeHead(302, { location: '/' });
         res.end();
@@ -571,9 +575,10 @@ export async function startFakeDaemon(options) {
     routines,
     permissions,
     /**
-     * Fails one later request. `search` or `path`, when set, leaves other
-     * requests alone until one matches.
-     * @param {{ status: number, body?: unknown, redirect?: boolean, search?: string, path?: string }} next
+     * Fails one later request. `search`, `path`, `pathPattern`, or `method`,
+     * when set, leaves other requests alone until one matches. `drop` closes
+     * the socket instead of answering.
+     * @param {{ status?: number, body?: unknown, redirect?: boolean, drop?: boolean, search?: string, path?: string, pathPattern?: string, method?: string }} next
      */
     failNext(next) { failNext = next; },
     /**
@@ -977,12 +982,15 @@ function parseBody(text) {
  * @param {unknown} body
  */
 /**
- * @param {{ search?: string, path?: string }} next
+ * @param {{ search?: string, path?: string, pathPattern?: string, method?: string }} next
  * @param {URL} url
+ * @param {string} method
  */
-function failNextMatches(next, url) {
+function failNextMatches(next, url, method) {
+  if (typeof next.method === 'string' && next.method !== method) return false;
   if (typeof next.search === 'string' && url.search !== next.search) return false;
   if (typeof next.path === 'string' && url.pathname !== next.path) return false;
+  if (typeof next.pathPattern === 'string' && !new RegExp(next.pathPattern).test(url.pathname)) return false;
   return true;
 }
 

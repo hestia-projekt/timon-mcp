@@ -12,13 +12,17 @@
  * scope travel with the marker, so `decide` reloads the briefing that
  * issued it. A marker is read from its object, not from the capped list.
  * A consumed marker does not take a seat under the kind caps or the 24.
- * `decide` claims that marker before the action and releases the claim if
- * the action throws. The object key itself never leaves sqlite.
+ * `decide` claims that marker before the action. The claim is released only
+ * when the failure happens before the mutator. Once that call has returned,
+ * a later read that fails keeps the marker consumed and answers with a
+ * warning and the produced id when there is one. An exception from the
+ * mutator keeps the claim and says the action may already have started.
+ * The object key itself never leaves sqlite.
  */
 import { spawn } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { DECISION_TOOLS } from './decision-tools.js';
-import { PluginMissionError } from './errors.js';
+import { isEffectUnknown, PluginMissionError } from './errors.js';
 import { KANBAN_TOOLS } from './kanban-tools.js';
 import { isProject } from './names.js';
 import { validateInput, TOOLS } from '../lib/mcp/tools.js';
@@ -985,6 +989,7 @@ export function renderSpoken(items, githubNote, notices = []) {
   if (totals.ready) summary.push(totals.ready === 1 ? 'une demande de fusion est prête' : `${numberWord(totals.ready)} demandes de fusion sont prêtes`);
   if (totals.review) summary.push(totals.review === 1 ? 'une demande attend une revue' : `${numberWord(totals.review)} demandes attendent une revue`);
   if (totals.active) summary.push(totals.active === 1 ? 'un travail est en cours' : `${numberWord(totals.active)} travaux sont en cours`);
+  if (totals.pending) summary.push(totals.pending === 1 ? 'un travail est en attente de démarrage' : `${numberWord(totals.pending)} travaux sont en attente de démarrage`);
   if (summary.length === 0) bits.push('Rien à signaler sur la période.');
   else bits.push(`${summary[0].charAt(0).toUpperCase()}${summary[0].slice(1)}${summary.length > 1 ? `, ${summary.slice(1).join(', ')}` : ''}.`);
   const spokenItems = items.slice(0, SPOKEN_POINTS);
@@ -1010,14 +1015,17 @@ export function renderSpoken(items, githubNote, notices = []) {
  */
 function countOf(items) {
   /** @type {Record<string, number>} */
-  const totals = { decisions: 0, failed: 0, blocked: 0, ready: 0, review: 0, active: 0, done: 0, points: items.length };
+  const totals = {
+    decisions: 0, failed: 0, blocked: 0, ready: 0, review: 0, active: 0, pending: 0, done: 0, points: items.length,
+  };
   for (const entry of items) {
     if (entry.decision) totals.decisions += 1;
     if (entry.kind === 'mission_failed') totals.failed += 1;
     if (entry.kind === 'task_blocked') totals.blocked += 1;
     if (entry.kind === 'pr_ready') totals.ready += 1;
     if (entry.kind === 'pr_review') totals.review += 1;
-    if (entry.kind === 'mission_running' || entry.kind === 'task_active' || entry.kind === 'task_pending') totals.active += 1;
+    if (entry.kind === 'mission_running' || entry.kind === 'task_active') totals.active += 1;
+    if (entry.kind === 'task_pending') totals.pending += 1;
     if (entry.kind === 'mission_done') totals.done += 1;
   }
   return totals;
@@ -1032,7 +1040,7 @@ function counts(items) {
   for (const entry of items) {
     const key = entry.project || 'pilot';
     if (!projects[key]) {
-      projects[key] = { decisions: 0, failed: 0, blocked: 0, ready: 0, review: 0, active: 0, done: 0 };
+      projects[key] = { decisions: 0, failed: 0, blocked: 0, ready: 0, review: 0, active: 0, pending: 0, done: 0 };
     }
     const row = projects[key];
     if (entry.decision) row.decisions += 1;
@@ -1040,7 +1048,8 @@ function counts(items) {
     if (entry.kind === 'task_blocked') row.blocked += 1;
     if (entry.kind === 'pr_ready') row.ready += 1;
     if (entry.kind === 'pr_review') row.review += 1;
-    if (entry.kind === 'mission_running' || entry.kind === 'task_active' || entry.kind === 'task_pending') row.active += 1;
+    if (entry.kind === 'mission_running' || entry.kind === 'task_active') row.active += 1;
+    if (entry.kind === 'task_pending') row.pending += 1;
     if (entry.kind === 'mission_done') row.done += 1;
   }
   return { totals: countOf(items), projects };
@@ -1644,6 +1653,19 @@ export function createVocalReport(options) {
     };
   }
 
+  /**
+   * The next decision after this one, or the empty queue.
+   * @param {Record<string, unknown>} args
+   */
+  async function following(args) {
+    const again = await load(args, false);
+    const rest = queue(again.visible);
+    if (rest.length === 0) {
+      return { spoken: 'Plus aucune décision.', handle: null, options: [], remaining: 0 };
+    }
+    return renderDecision(rest[0], 1, rest.length);
+  }
+
   return {
     /**
      * @param {Record<string, unknown>} args
@@ -1709,15 +1731,26 @@ export function createVocalReport(options) {
       try {
         result = await tool.run(options.ctx, validated.value, caller);
       } catch (err) {
+        // A throw from the mutator itself does not say whether it landed.
+        if (isEffectUnknown(err)) {
+          let next = { spoken: 'Plus aucune décision.', handle: null, options: [], remaining: 0 };
+          try {
+            next = await following(args);
+          } catch {
+            // The mutator may have landed. Keep that sentence, and the claim.
+          }
+          return { spoken: 'L\'action est peut-être partie.', next };
+        }
         release.run(entry.object_key);
         throw err;
       }
-      const again = await load(args, false);
-      const rest = queue(again.visible);
-      const next = rest.length === 0
-        ? { spoken: 'Plus aucune décision.', handle: null, options: [], remaining: 0 }
-        : renderDecision(rest[0], 1, rest.length);
-      return { spoken: resultSentence(result, choice), next };
+      const next = await following(args);
+      /** @type {{ spoken: string, next: object, mission_id?: string }} */
+      const payload = { spoken: resultSentence(result, choice), next };
+      if (isPlain(result) && result.status_unread === true && typeof result.mission_id === 'string' && result.mission_id) {
+        payload.mission_id = result.mission_id;
+      }
+      return payload;
     },
   };
 }
@@ -1728,17 +1761,20 @@ export function createVocalReport(options) {
  */
 function resultSentence(result, choice) {
   const row = isPlain(result) ? result : {};
-  if (choice.key === 'annuler') return 'C\'est annulé.';
-  if (choice.key === 'lancer' && choice.tool === 'answer_question') return 'Le chantier est lancé.';
-  if (row.status === 'answered' || row.status === 'allow') {
-    return choice.tool === 'resolve_approval' ? 'C\'est autorisé.' : 'C\'est répondu.';
+  let sentence = 'C\'est fait.';
+  if (choice.key === 'annuler') sentence = 'C\'est annulé.';
+  else if (choice.key === 'lancer' && choice.tool === 'answer_question') sentence = 'Le chantier est lancé.';
+  else if (row.status === 'answered' || row.status === 'allow') {
+    sentence = choice.tool === 'resolve_approval' ? 'C\'est autorisé.' : 'C\'est répondu.';
+  } else if (row.status === 'cancelled') sentence = 'C\'est annulé.';
+  else if (row.status === 'deny') sentence = 'C\'est refusé.';
+  else if (choice.tool === 'stop_mission') sentence = 'La mission est arrêtée.';
+  else if (choice.tool === 'move_task') sentence = 'La tâche est relancée.';
+  else if (choice.tool === 'ask_main') sentence = 'Le pilote est lancé.';
+  if (row.status_unread === true) {
+    return `${sentence.replace(/\.$/, '')}, mais son statut n'a pas pu être lu.`;
   }
-  if (row.status === 'cancelled') return 'C\'est annulé.';
-  if (row.status === 'deny') return 'C\'est refusé.';
-  if (choice.tool === 'stop_mission') return 'La mission est arrêtée.';
-  if (choice.tool === 'move_task') return 'La tâche est relancée.';
-  if (choice.tool === 'ask_main') return 'Le pilote est lancé.';
-  return 'C\'est fait.';
+  return sentence;
 }
 
 /**
