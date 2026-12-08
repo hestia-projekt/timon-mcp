@@ -159,6 +159,96 @@ test('DONE and BLOCKED are spoken once, and the next call carries them once', as
   assert.deepEqual(again.body.result.structuredContent.events, []);
 });
 
+test('since_cursor keeps a skipped unread event delivered', async (t) => {
+  const stack = await openStack(t);
+  const older = await call(stack, 'add_task', {
+    project: 'alpha',
+    title: 'Skip the older one',
+    agent: 'alpha.coder',
+    type: 'chore',
+  });
+  const newer = await call(stack, 'add_task', {
+    project: 'alpha',
+    title: 'Keep the newer one',
+    agent: 'alpha.coder',
+    type: 'chore',
+  });
+  const olderId = older.body.result.structuredContent.id;
+  const newerId = newer.body.result.structuredContent.id;
+  await daemonSend(stack, 'PUT', `/api/tasks/${olderId}`, { status: 'DONE' });
+  await daemonSend(stack, 'PUT', `/api/tasks/${newerId}`, { status: 'BLOCKED', blocked_reason: 'eyes' });
+  await stack.host.pollWatch();
+
+  const pending = stack.host.ctx.sql.prepare(
+    'SELECT seq, subscriber, spoken, payload FROM mcp_watch_events WHERE delivered_at IS NULL ORDER BY seq ASC',
+  ).all();
+  assert.equal(pending.length, 2);
+  const ids = pending.map((row) => JSON.parse(row.payload).id).sort();
+  assert.deepEqual(ids, [olderId, newerId].sort());
+  const subscriber = pending[0].subscriber;
+  assert.equal(pending[1].subscriber, subscriber);
+  const floor = Number(pending[0].seq);
+  const keptRow = JSON.parse(pending[1].payload);
+
+  const partial = await call(stack, 'get_updates', { since_cursor: floor });
+  const kept = partial.body.result.structuredContent.events;
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].spoken, pending[1].spoken);
+  assert.equal(kept[0].data.id, keptRow.id);
+  assert.equal(kept[0].seq, Number(pending[1].seq));
+  assert.ok(partial.body.result.structuredContent.cursor >= kept[0].seq);
+
+  const skippedRow = stack.host.ctx.sql.prepare(
+    'SELECT delivered_at FROM mcp_watch_events WHERE seq = ?',
+  ).get(floor);
+  assert.notEqual(skippedRow.delivered_at, null);
+  const quiet = await call(stack, 'list_watches', {});
+  assert.equal(quiet.body.result.content[0].text.startsWith('Entre-temps :'), false);
+  assert.equal(quiet.body.result.structuredContent.updates, undefined);
+
+  const ahead = await call(stack, 'add_task', {
+    project: 'alpha',
+    title: 'Ahead of the cursor',
+    agent: 'alpha.coder',
+    type: 'chore',
+  });
+  const aheadId = ahead.body.result.structuredContent.id;
+  await daemonSend(stack, 'PUT', `/api/tasks/${aheadId}`, { status: 'FAILED' });
+  await stack.host.pollWatch();
+  const unread = stack.host.ctx.sql.prepare(
+    'SELECT seq FROM mcp_watch_events WHERE subscriber = ? AND delivered_at IS NULL',
+  ).all(subscriber);
+  assert.equal(unread.length, 1);
+  const past = Number(unread[0].seq) + 10;
+  const jumped = await call(stack, 'get_updates', { since_cursor: past });
+  assert.deepEqual(jumped.body.result.structuredContent.events, []);
+  assert.equal(jumped.body.result.structuredContent.cursor, past);
+  const stored = stack.host.ctx.sql.prepare(
+    'SELECT cursor FROM mcp_watch_cursor WHERE subscriber = ?',
+  ).get(subscriber);
+  assert.equal(Number(stored.cursor), past);
+  const replay = await call(stack, 'list_watches', {});
+  assert.equal(replay.body.result.content[0].text.startsWith('Entre-temps :'), false);
+  assert.equal(replay.body.result.structuredContent.updates, undefined);
+  const drained = await call(stack, 'get_updates', {});
+  assert.deepEqual(drained.body.result.structuredContent.events, []);
+
+  const after = await call(stack, 'add_task', {
+    project: 'alpha',
+    title: 'After the skip',
+    agent: 'alpha.coder',
+    type: 'chore',
+  });
+  const afterId = after.body.result.structuredContent.id;
+  await daemonSend(stack, 'PUT', `/api/tasks/${afterId}`, { status: 'DONE' });
+  await stack.host.pollWatch();
+  const followed = await call(stack, 'list_watches', {});
+  const lead = leadOf(followed.body.result.content[0].text);
+  assert.match(lead, /^Entre-temps : la tâche After the skip est terminée\.$/);
+  assert.equal(lead.includes('Ahead of the cursor'), false);
+  assert.equal(lead.includes('Skip the older one'), false);
+});
+
 test('a direct watch is read when the board list is past the cap', async (t) => {
   const stack = await openStack(t);
   for (let i = 0; i < 100; i += 1) {
