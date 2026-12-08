@@ -1757,9 +1757,23 @@ export function createVocalReport(options) {
         release.run(entry.object_key);
         throw err;
       }
-      const next = await following(args);
+      let next;
+      let followUnread = false;
+      try {
+        next = await following(args);
+      } catch {
+        // The action has already returned. Keep the claim and say the result.
+        followUnread = true;
+        next = { spoken: 'Plus aucune décision.', handle: null, options: [], remaining: 0 };
+      }
+      const sentence = resultSentence(result, choice);
       /** @type {{ spoken: string, next: object, mission_id?: string }} */
-      const payload = { spoken: resultSentence(result, choice), next };
+      const payload = {
+        spoken: followUnread
+          ? `${sentence.replace(/\.$/, '')}. La décision suivante n'a pas pu être lue.`
+          : sentence,
+        next,
+      };
       if (isPlain(result) && result.status_unread === true && typeof result.mission_id === 'string' && result.mission_id) {
         payload.mission_id = result.mission_id;
       }

@@ -1821,6 +1821,40 @@ test('a dropped mutator keeps the marker and does not retry', async (t) => {
   assert.equal(posts().length, 1);
 });
 
+test('a follow-up read failure keeps the completed action', async (t) => {
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  const card = questionCard(QUESTION_ID, 'alpha.coder', 'Faut-il livrer ?', ['oui', 'non']);
+  stack.daemon.permissions.set(card.id, card);
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  const item = report.items.find((row) => row.title_spoken === 'Faut-il livrer ?');
+  assert.ok(item);
+  let releaseHold;
+  const gate = new Promise((resolve) => { releaseHold = resolve; });
+  stack.daemon.holdResolves(gate);
+  const resolvePath = `/api/permissions/${QUESTION_ID}/resolve`;
+  const posts = () => stack.daemon.requests.filter((req) => req.method === 'POST' && req.path === resolvePath);
+  const pending = call(stack, 'decide', { handle: item.handle, choice: 'un', scope: 'project', slug: 'alpha' });
+  const started = Date.now();
+  while (posts().length === 0) {
+    if (Date.now() - started > 4000) break;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  assert.equal(posts().length, 1);
+  stack.daemon.failNext({ status: 500, method: 'GET', path: '/api/projects', body: { error: 'failed' } });
+  releaseHold();
+  const done = await pending;
+  assert.equal(done.body.result.isError, false, done.text);
+  const body = done.body.result.structuredContent;
+  assert.equal(body.spoken, 'C\'est répondu. La décision suivante n\'a pas pu être lue.');
+  assert.deepEqual(body.next, { spoken: 'Plus aucune décision.', handle: null, options: [], remaining: 0 });
+  const row = stack.host.ctx.sql.prepare('SELECT consumed FROM host_report_handles WHERE handle = ?').get(item.handle);
+  assert.equal(Number(row.consumed), 1);
+  const second = await call(stack, 'decide', { handle: item.handle, choice: 'un', scope: 'project', slug: 'alpha' });
+  assert.equal(second.body.result.isError, true);
+  assert.match(second.body.result.content[0].text, /unknown handle/);
+  assert.equal(posts().length, 1);
+});
+
 test('a failed decide releases the marker', async (t) => {
   const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
   const card = questionCard(QUESTION_ID, 'alpha.coder', 'Faut-il livrer ?', ['oui', 'non']);
