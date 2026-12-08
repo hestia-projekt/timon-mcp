@@ -19,6 +19,7 @@ import {
   DIRECT_FROM_MISSION,
   EVENT_ID,
   LIST_LIMIT,
+  PAGE_CURSOR,
   LIST_STATUS,
   MESSAGE_KIND_NAMES,
   AGENT_PATH,
@@ -123,9 +124,9 @@ const CARD_SEGMENT = CARD_ID.source.slice(1, -1);
  * Couples the host is allowed to call. `:id` is one mission id.
  * `GET /api/missions/:id` asks `view=status` unless the caller passes
  * `tail` of `3`, `8` or `24`. The host tries `8`, then `24`, then `3`.
- * `view=raw`, `before`, and any other query are refused.
+ * `view=raw` and any other query on one mission are refused.
  * The list's query keys are the only ones accepted, and only when passed as
- * `query`, never as a string glued to the path.
+ * `query`, never as a string glued to the path. `before` is a page token.
  */
 export const DAEMON_ROUTES = Object.freeze([
   Object.freeze({
@@ -138,7 +139,7 @@ export const DAEMON_ROUTES = Object.freeze([
     name: 'missions.list',
     method: 'GET',
     path: '/api/missions',
-    query: Object.freeze(['project', 'agent', 'status', 'limit']),
+    query: Object.freeze(['project', 'agent', 'status', 'limit', 'before']),
   }),
   Object.freeze({
     // Before `:id`. The word `search` would otherwise be a mission id.
@@ -766,6 +767,7 @@ function queryValueOk(route, key, value) {
   if (key === 'agent') return isAgentPath(value);
   if (key === 'status') return (route.queryStatus ?? LIST_STATUS).test(value);
   if (key === 'limit') return LIST_LIMIT.test(value);
+  if (key === 'before') return PAGE_CURSOR.test(value);
   return false;
 }
 

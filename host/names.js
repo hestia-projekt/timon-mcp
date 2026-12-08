@@ -58,6 +58,12 @@ export const LIST_STATUS = /^(?:running|completed|failed|terminated)$/;
 /** 1..100, no leading zero. */
 export const LIST_LIMIT = /^(?:[1-9][0-9]?|100)$/;
 
+/**
+ * Page token for `GET /api/missions?before=`. A mission id, or a positive
+ * integer cursor. Sent only after a page reported `has_more`.
+ */
+export const PAGE_CURSOR = /^(?:[A-Za-z0-9_-]{1,200}|[1-9][0-9]{0,14})$/;
+
 /** Statuses `PUT /api/tasks/:id` accepts. `TODO` is the deprecated alias and is not sent. */
 export const TASK_STATUS_NAMES = Object.freeze(['PENDING', 'IN_PROGRESS', 'DONE', 'BLOCKED']);
 

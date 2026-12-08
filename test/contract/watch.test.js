@@ -8,7 +8,8 @@ import { test } from 'node:test';
 import { sha256Hex } from '../../lib/auth/crypto.js';
 import { BEARER_SECRET } from '../../lib/constants.js';
 import { deliverWatch, resolveTelegramConfig } from '../../lib/mcp/watch-deliver.js';
-import { resolveSubscriber } from '../../lib/mcp/watch.js';
+import { CARD_CAP, DETAIL_CAP, LIST_CAP, PROJECT_CAP, resolveSubscriber } from '../../lib/mcp/watch.js';
+import { DIRECT_PASS_CAP } from '../../host/watch.js';
 import { TASK_LIST_MAX_BYTES } from '../../host/daemon.js';
 import { startStandalone } from '../../host/standalone.js';
 import { openStack } from '../helpers/standalone.js';
@@ -1291,6 +1292,392 @@ test('telegram sends the spoken sentence, retries once, and does not log the tok
   assert.equal(bodies.some((body) => body === 'restart'), false);
 });
 
+test('a project past the page cap is baselined and a later completion emits once', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'proj');
+  const cap = PROJECT_CAP;
+  const last = cap;
+  for (let i = 0; i <= cap; i += 1) {
+    const slug = `p${String(i).padStart(2, '0')}`;
+    seedTasks(stack, slug, 1, 'DONE');
+    stack.host.ctx.watchEngine.note(sub, { kind: 'project', target: slug, label: '', project: null }, null);
+  }
+  const lastSlug = `p${String(last).padStart(2, '0')}`;
+  const historical = `${lastSlug}old0000`;
+  await stack.host.pollWatch();
+  assert.equal(baselinedFlag(stack, 'project', lastSlug), 0);
+  assert.equal(baselinedFlag(stack, 'project', 'p00'), 1);
+  await stack.host.pollWatch();
+  assert.equal(baselinedFlag(stack, 'project', lastSlug), 1);
+  assert.equal(drain(stack, sub).some((event) => event.data.id === historical), false);
+
+  const fresh = `${lastSlug}fresh`;
+  stack.daemon.tasks.set(fresh, {
+    id: fresh,
+    title: 'After the ring',
+    description: '',
+    status: 'DONE',
+    agent_name: `${lastSlug}.coder`,
+    project: lastSlug,
+    type: 'chore',
+    priority: 1,
+    deps: '[]',
+    base_branch: null,
+    blocked_reason: null,
+    done_comment: null,
+    created_at: 900,
+    updated_at: 900,
+  });
+  const bound = Math.ceil((cap + 1) / cap);
+  /** @type {object[]} */
+  const found = [];
+  for (let i = 0; i < bound; i += 1) {
+    await stack.host.pollWatch();
+    found.push(...drain(stack, sub).filter((event) => event.data.id === fresh));
+  }
+  assert.equal(found.length, 1);
+  assert.equal(found[0].data.status, 'DONE');
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, sub).filter((event) => event.data.id === fresh).length, 0);
+});
+
+test('a workspace past the page cap baselines only after every member is read', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'desk');
+  const cap = PROJECT_CAP;
+  const last = `p${String(cap).padStart(2, '0')}`;
+  for (let i = 0; i <= cap; i += 1) {
+    const slug = `p${String(i).padStart(2, '0')}`;
+    const row = {
+      slug,
+      name: slug,
+      color: '#112233',
+      icon: '/api/uploads/project.png',
+      workspace: 'rot',
+      cwd: `/secret/${slug}`,
+      speech: 'SECRET SPEECH',
+      kind: 'code',
+      status: 'active',
+      last_activity: 10,
+      grepai_watch: true,
+    };
+    stack.daemon.projects.set(slug, row);
+    seedTasks(stack, slug, 1, 'DONE');
+  }
+  stack.host.ctx.watchEngine.note(sub, { kind: 'workspace', target: 'rot', label: '', project: null }, null);
+  await stack.host.pollWatch();
+  assert.equal(baselinedFlag(stack, 'workspace', 'rot'), 0);
+  await stack.host.pollWatch();
+  assert.equal(baselinedFlag(stack, 'workspace', 'rot'), 1);
+  const historical = `${last}old0000`;
+  assert.equal(drain(stack, sub).some((event) => event.data.id === historical), false);
+
+  const fresh = `${last}fresh`;
+  stack.daemon.tasks.set(fresh, {
+    id: fresh,
+    title: 'After the ring',
+    description: '',
+    status: 'DONE',
+    agent_name: `${last}.coder`,
+    project: last,
+    type: 'chore',
+    priority: 1,
+    deps: '[]',
+    base_branch: null,
+    blocked_reason: null,
+    done_comment: null,
+    created_at: 900,
+    updated_at: 900,
+  });
+  const bound = Math.ceil((cap + 1) / cap);
+  /** @type {object[]} */
+  const found = [];
+  for (let i = 0; i < bound; i += 1) {
+    await stack.host.pollWatch();
+    found.push(...drain(stack, sub).filter((event) => event.data.id === fresh));
+  }
+  assert.equal(found.length, 1);
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, sub).filter((event) => event.data.id === fresh).length, 0);
+});
+
+test('a mission page past the list cap baselines, then a later completion emits once', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'page');
+  const cap = LIST_CAP;
+  /** @type {string[]} */
+  const ids = [];
+  for (let i = 0; i <= cap; i += 1) {
+    const id = `m${String(i).padStart(4, '0')}`;
+    ids.push(id);
+    const row = stack.daemon.missions.get('ephmission01');
+    const copy = { ...row, id, agent_name: 'alpha.coder', status: 'running', title: id };
+    stack.daemon.missions.set(id, copy);
+  }
+  stack.host.ctx.watchEngine.note(sub, { kind: 'project', target: 'alpha', label: '', project: null }, null);
+  await stack.host.pollWatch();
+  assert.equal(baselinedFlag(stack, 'project', 'alpha'), 0);
+  const firstQueries = stack.daemon.requests
+    .filter((row) => row.method === 'GET' && row.path === '/api/missions')
+    .map((row) => row.search);
+  assert.equal(firstQueries.includes('?project=alpha&limit=100'), true);
+  assert.equal(firstQueries.some((query) => query.includes('before=')), false);
+  await stack.host.pollWatch();
+  assert.equal(baselinedFlag(stack, 'project', 'alpha'), 1);
+  const last = ids[ids.length - 1];
+  const second = stack.daemon.requests
+    .filter((row) => row.method === 'GET' && row.path === '/api/missions')
+    .map((row) => row.search);
+  assert.ok(second.some((query) => query === `?project=alpha&limit=100&before=${ids[cap - 1]}`));
+  assert.equal(drain(stack, sub).length, 0);
+
+  stack.daemon.missions.get(last).status = 'completed';
+  const bound = Math.ceil((cap + 1) / cap);
+  /** @type {object[]} */
+  const found = [];
+  for (let i = 0; i < bound; i += 1) {
+    await stack.host.pollWatch();
+    found.push(...drain(stack, sub).filter((event) => event.data.id === last));
+  }
+  assert.equal(found.length, 1);
+  assert.equal(found[0].data.status, 'completed');
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, sub).filter((event) => event.data.id === last).length, 0);
+});
+
+test('a direct mission past the read cap emits on the next pass', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'dmis');
+  const cap = DIRECT_PASS_CAP;
+  /** @type {string[]} */
+  const ids = [];
+  for (let i = 0; i <= cap; i += 1) {
+    const id = `d${String(i).padStart(4, '0')}`;
+    ids.push(id);
+    const row = stack.daemon.missions.get('ephmission01');
+    stack.daemon.missions.set(id, { ...row, id, agent_name: 'beta.coder', status: 'completed', title: id });
+    stack.host.ctx.watchEngine.note(sub, { kind: 'mission', target: id, label: '', project: null }, null);
+  }
+  const oldest = ids[0];
+  const bound = Math.ceil((cap + 1) / cap);
+  /** @type {object[]} */
+  const events = [];
+  for (let i = 0; i < bound; i += 1) {
+    await stack.host.pollWatch();
+    events.push(...drain(stack, sub));
+  }
+  const last = events.filter((event) => event.data.id === oldest);
+  assert.equal(last.length, 1);
+  assert.equal(last[0].spoken, 'la mission d0000 est terminée');
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, sub).filter((event) => event.data.id === oldest).length, 0);
+});
+
+test('a direct task past the read cap, including a pipeline step, emits on the next pass', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'dtask');
+  const cap = DIRECT_PASS_CAP;
+  /** @type {string[]} */
+  const ids = [];
+  for (let i = 0; i <= cap; i += 1) {
+    const id = `t${String(i).padStart(4, '0')}`;
+    ids.push(id);
+    stack.daemon.tasks.set(id, {
+      id,
+      title: `Step ${i}`,
+      description: '',
+      status: 'DONE',
+      agent_name: 'alpha.coder',
+      project: 'alpha',
+      type: 'chore',
+      priority: 1,
+      deps: '[]',
+      base_branch: null,
+      blocked_reason: null,
+      done_comment: null,
+      created_at: i,
+      updated_at: i,
+    });
+    stack.host.ctx.watchEngine.note(sub, {
+      kind: 'task',
+      target: id,
+      label: 'étape du pipeline',
+      project: 'alpha',
+    }, null);
+  }
+  const oldest = ids[0];
+  const bound = Math.ceil((cap + 1) / cap);
+  /** @type {object[]} */
+  const events = [];
+  for (let i = 0; i < bound; i += 1) {
+    await stack.host.pollWatch();
+    events.push(...drain(stack, sub));
+  }
+  const last = events.filter((event) => event.data.id === oldest);
+  assert.equal(last.length, 1);
+  assert.equal(last[0].data.status, 'DONE');
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, sub).filter((event) => event.data.id === oldest).length, 0);
+});
+
+test('a pull request already open stays quiet, including one past the detail cap', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'prhist');
+  const cap = DETAIL_CAP;
+  /** @type {string[]} */
+  const ids = [];
+  for (let i = 0; i <= cap; i += 1) {
+    const id = `h${String(i).padStart(4, '0')}`;
+    ids.push(id);
+    stack.daemon.tasks.set(id, {
+      id,
+      title: `Old ${i}`,
+      description: '',
+      status: 'DONE',
+      agent_name: 'alpha.coder',
+      project: 'alpha',
+      type: 'chore',
+      priority: 1,
+      deps: '[]',
+      base_branch: null,
+      blocked_reason: null,
+      done_comment: `see ${PR_URL}`,
+      created_at: i,
+      updated_at: i,
+    });
+  }
+  stack.host.ctx.watchEngine.note(sub, { kind: 'project', target: 'alpha', label: '', project: null }, null);
+  const bound = Math.ceil((cap + 1) / cap);
+  for (let i = 0; i < bound; i += 1) await stack.host.pollWatch();
+  const events = drain(stack, sub);
+  assert.equal(events.length, 0);
+  const last = ids[ids.length - 1];
+  const seen = stack.host.ctx.sql.prepare(
+    `SELECT status FROM mcp_watch_seen WHERE target_kind = 'pr' AND target = ?`,
+  ).get(last);
+  assert.equal(seen.status, PR_URL);
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, sub).length, 0);
+});
+
+test('a pull request opened after the baseline emits once, including past the detail cap', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'prlive');
+  const cap = DETAIL_CAP;
+  /** @type {string[]} */
+  const ids = [];
+  for (let i = 0; i <= cap; i += 1) {
+    const id = `r${String(i).padStart(4, '0')}`;
+    ids.push(id);
+    stack.daemon.tasks.set(id, {
+      id,
+      title: `Live ${i}`,
+      description: '',
+      status: 'PENDING',
+      agent_name: 'alpha.coder',
+      project: 'alpha',
+      type: 'chore',
+      priority: 1,
+      deps: '[]',
+      base_branch: null,
+      blocked_reason: null,
+      done_comment: null,
+      created_at: i,
+      updated_at: i,
+    });
+  }
+  stack.host.ctx.watchEngine.note(sub, { kind: 'project', target: 'alpha', label: '', project: null }, null);
+  await stack.host.pollWatch();
+  assert.equal(baselinedFlag(stack, 'project', 'alpha'), 1);
+  assert.equal(drain(stack, sub).length, 0);
+  for (const id of ids) {
+    const row = stack.daemon.tasks.get(id);
+    row.status = 'DONE';
+    row.done_comment = `see ${PR_URL}`;
+  }
+  await stack.host.pollWatch();
+  const first = drain(stack, sub).filter((event) => event.spoken === 'PR prête à relire.');
+  const firstIds = first.map((event) => event.data.id).sort();
+  assert.deepEqual(firstIds, ids.slice(0, cap));
+  await stack.host.pollWatch();
+  const second = drain(stack, sub).filter((event) => event.spoken === 'PR prête à relire.');
+  assert.deepEqual(second.map((event) => event.data.id), [ids[cap]]);
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, sub).filter((event) => event.spoken === 'PR prête à relire.').length, 0);
+});
+
+test('a workflow run past the detail cap emits on the next pass', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'wfrun');
+  const cap = DETAIL_CAP;
+  /** @type {string[]} */
+  const ids = [];
+  for (let i = 0; i <= cap; i += 1) {
+    const id = `run-rot-${String(i).padStart(2, '0')}`;
+    ids.push(id);
+    stack.daemon.workflowRuns.set(id, {
+      id,
+      workflow_id: 'wf-1',
+      version: 1,
+      status: 'completed',
+      trigger: '{}',
+      input: '{}',
+      context: '{}',
+      error: null,
+      started_at: i,
+      ended_at: i + 1,
+      owner_user_id: 'hidden-owner',
+    });
+    stack.host.ctx.watchEngine.note(sub, { kind: 'workflow_run', target: id, label: 'wf-1', project: null }, null);
+  }
+  const bound = Math.ceil((cap + 1) / cap);
+  /** @type {object[]} */
+  const events = [];
+  for (let i = 0; i < bound; i += 1) {
+    await stack.host.pollWatch();
+    events.push(...drain(stack, sub));
+  }
+  const lastId = ids[ids.length - 1];
+  const last = events.filter((event) => event.data.id === lastId);
+  assert.equal(last.length, 1);
+  assert.equal(last[0].spoken, 'le workflow est terminé');
+  assert.equal(stack.daemon.requests.some((row) => row.path.startsWith('/api/workflows/runs')), false);
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, sub).filter((event) => event.data.id === lastId).length, 0);
+});
+
+test('a question card past the page cap emits on the next pass', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'cards');
+  const cap = CARD_CAP;
+  const missionId = 'mcardsrot1';
+  /** @type {string[]} */
+  const ids = [];
+  for (let i = 0; i <= cap; i += 1) {
+    const id = `00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`;
+    ids.push(id);
+    stack.daemon.permissions.set(id, {
+      id,
+      mission_id: missionId,
+      agent: 'alpha.coder',
+      tool_name: 'ask_user',
+      created_at: i + 1,
+      input: { questions: [{ question: 'Ship it?' }] },
+    });
+  }
+  stack.host.ctx.watchEngine.note(sub, { kind: 'mission', target: missionId, label: '', project: null }, null);
+  await stack.host.pollWatch();
+  const first = drain(stack, sub);
+  assert.equal(first.length, cap);
+  assert.equal(first.some((event) => event.data.id === ids[cap]), false);
+  await stack.host.pollWatch();
+  const second = drain(stack, sub);
+  assert.deepEqual(second.map((event) => event.data.id), [ids[cap]]);
+  assert.equal(second[0].spoken, 'une question attend une réponse');
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, sub).length, 0);
+});
+
 /**
  * @param {string} url
  */
@@ -1352,6 +1739,36 @@ function bearerReq(token, session) {
  * @param {number} count
  * @param {string} status
  */
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ * @param {string} session
+ */
+async function staticSubscriber(stack, session) {
+  const sub = await resolveSubscriber(bearerReq(stack.bearer, session), stack.host.ctx);
+  if (!sub) throw new Error('no subscriber');
+  return sub;
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ * @param {string} sub
+ */
+function drain(stack, sub) {
+  return stack.host.ctx.watchEngine.take(sub, {}).events;
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ * @param {string} kind
+ * @param {string} target
+ */
+function baselinedFlag(stack, kind, target) {
+  const row = stack.host.ctx.sql.prepare(
+    'SELECT baselined FROM mcp_watches WHERE kind = ? AND target = ?',
+  ).get(kind, target);
+  return row ? Number(row.baselined) : null;
+}
+
 function seedTasks(stack, project, count, status) {
   for (let i = 0; i < count; i += 1) {
     const id = `${project}old${String(i).padStart(4, '0')}`;

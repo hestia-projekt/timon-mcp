@@ -6,14 +6,15 @@
  * projects. Finished ids in `omitTasks` are left out only while the row is
  * still `DONE` or `FAILED`. Every other matching
  * task row is kept: the board is already in memory, so there is no
- * per-project cap. Missions are read once per watched project, with the
- * project filter applied by the daemon before its limit. A body past the
+ * per-project cap. Missions are read one page per watched project. The
+ * page token is kept only when the daemon says `has_more`. A body past the
  * task list ceiling logs `watch board too_large` and leaves the watch
  * unrecorded.
- * Ids missing from those lists are read four at a time. A pass stops at
- * its time budget and does not wait for a read that is still running.
- * The next pass continues further down the list. A late or failed read
- * adds no row, so it cannot become an event.
+ * Ids missing from those lists are read four at a time, at most
+ * `DIRECT_PASS_CAP` per pass. A pass stops at its time budget and does
+ * not wait for a read that is still running. The next pass continues
+ * further down the list. A late or failed read adds no row, so it cannot
+ * become an event. A workflow run is read from that workflow's run list.
  * Project rows keep a slug and a workspace token. Paths are not copied.
  */
 import { PROJECT_PATTERN } from '../lib/constants.js';
@@ -23,6 +24,8 @@ const WORKSPACE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const LIST_LIMIT = 100;
 const DIRECT_READS = 4;
 const DIRECT_BUDGET_MS = 15_000;
+/** Direct ids started on one pass. The time budget still stops the pass earlier. */
+export const DIRECT_PASS_CAP = 100;
 
 /**
  * @param {object} ctx
@@ -30,6 +33,8 @@ const DIRECT_BUDGET_MS = 15_000;
  */
 export function bindWatchSource(ctx, client) {
   const directCursor = { task: 0, mission: 0 };
+  /** @type {Map<string, string>} */
+  const missionCursor = new Map();
   /**
    * @param {{ tasks?: boolean, missions?: boolean, projects?: string[], omitTasks?: string[], taskIds?: string[], missionIds?: string[] }} hint
    */
@@ -57,10 +62,20 @@ export function bindWatchSource(ctx, client) {
       await appendMissing(out.tasks, hint.taskIds, (id) => ctx.kanban.read(id), directCursor, 'task', ctx);
     }
     if (hint.missions) {
+      /** @type {string[]} */
+      const missionOpen = [];
       for (const project of projects) {
-        const rows = await ctx.missions.listAll({ project, limit: LIST_LIMIT });
-        appendUnique(out.missions, takeProjects(rows, projects, new Set()));
+        const before = missionCursor.get(project);
+        const page = await readMissionPage(ctx, project, before);
+        appendUnique(out.missions, takeProjects(page.rows, projects, new Set()));
+        if (page.has_more && page.next_before) {
+          missionCursor.set(project, page.next_before);
+          missionOpen.push(project);
+        } else {
+          missionCursor.delete(project);
+        }
       }
+      out.missionOpen = missionOpen;
       await appendMissing(out.missions, hint.missionIds, (id) => ctx.missions.detail(id), directCursor, 'mission', ctx);
     }
     return out;
@@ -82,9 +97,15 @@ export function bindWatchSource(ctx, client) {
 
   /**
    * @param {string} id
+   * @param {string} workflowId
    */
-  ctx.watchWorkflow = function watchWorkflow(id) {
-    return ctx.automation.readWorkflowRun(id);
+  ctx.watchWorkflow = function watchWorkflow(id, workflowId) {
+    return ctx.automation.findWorkflowRun(workflowId, id);
+  };
+
+  ctx.watchCards = function watchCards() {
+    if (ctx.pending && typeof ctx.pending.listOpen === 'function') return ctx.pending.listOpen();
+    return ctx.pending.list();
   };
 
   ctx.watchProjects = async function watchProjects() {
@@ -229,6 +250,29 @@ function mod(value, size) {
 }
 
 /**
+ * One mission page. `before` is sent only when a previous page said so.
+ * A daemon that does not report `has_more` is treated as a complete page.
+ * @param {object} ctx
+ * @param {string} project
+ * @param {string | undefined} before
+ * @returns {Promise<{ rows: unknown[], has_more: boolean, next_before: string }>}
+ */
+async function readMissionPage(ctx, project, before) {
+  if (typeof ctx.missions.listPage !== 'function') {
+    const rows = await ctx.missions.listAll({ project, limit: LIST_LIMIT });
+    return { rows: Array.isArray(rows) ? rows : [], has_more: false, next_before: '' };
+  }
+  /** @type {{ project: string, limit: number, before?: string }} */
+  const opts = { project, limit: LIST_LIMIT };
+  if (typeof before === 'string' && before) opts.before = before;
+  const page = await ctx.missions.listPage(opts);
+  const rows = page && Array.isArray(page.rows) ? page.rows : [];
+  const next = page && typeof page.next_before === 'string' ? page.next_before : '';
+  const hasMore = Boolean(page && page.has_more && next);
+  return { rows, has_more: hasMore, next_before: hasMore ? next : '' };
+}
+
+/**
  * Reads a directly watched id that the list left out.
  * Four reads run at a time, and the pass stops at its budget instead of
  * waiting for a slow one. The cursor moves past what this pass finished,
@@ -266,7 +310,7 @@ async function appendMissing(rows, ids, read, cursor, key, ctx) {
   const inflight = new Set();
 
   const launch = () => {
-    while (inflight.size < DIRECT_READS && next < count && directNow(ctx) < deadline) {
+    while (inflight.size < DIRECT_READS && next < count && started < DIRECT_PASS_CAP && directNow(ctx) < deadline) {
       const id = ordered[next];
       next += 1;
       started += 1;

@@ -161,6 +161,10 @@ export async function startStandalone(options = {}) {
         if (!pending) throw new Error('pending list is not ready');
         return pending.list(args);
       },
+      listOpen() {
+        if (!pending) throw new Error('pending list is not ready');
+        return pending.listOpen();
+      },
     },
     decisions: {
       /**

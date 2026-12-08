@@ -154,6 +154,26 @@ export function createAutomationFacade(deps) {
     },
 
     /**
+     * One run from the workflow's own list. The list is not sliced: the watch
+     * turns the page itself. `GET /api/workflows/runs/:runId` is not called.
+     * @param {unknown} workflowId
+     * @param {unknown} runId
+     * @returns {Promise<Record<string, unknown> | null>}
+     */
+    async findWorkflowRun(workflowId, runId) {
+      const workflow = requireWorkflow(workflowId);
+      const run = requireId(runId, 'run id is invalid');
+      const result = await callAuto(() => client.request('GET', `/api/workflows/${workflow}/runs`));
+      if (result.status === 404) return null;
+      const rows = arrayOf(result, 'runs');
+      for (const row of rows) {
+        const projected = projectWorkflowRun(row);
+        if (projected && projected.id === run) return projected;
+      }
+      return null;
+    },
+
+    /**
      * Runs the published version. Counts against the window. `draft` is not sent.
      * @param {unknown} id
      * @param {unknown} input

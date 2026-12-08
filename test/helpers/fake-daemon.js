@@ -236,7 +236,19 @@ export async function startFakeDaemon(options) {
         rows = rows.filter((row) => row.agent_name === project || row.agent_name.startsWith(`${project}.`));
       }
       if (status) rows = rows.filter((row) => row.status === status);
-      send(res, 200, { missions: rows.slice(0, Number.isInteger(limit) ? limit : 100) });
+      const before = url.searchParams.get('before');
+      if (before) {
+        const at = rows.findIndex((row) => row.id === before);
+        rows = at >= 0 ? rows.slice(at + 1) : [];
+      }
+      const limitN = Number.isInteger(limit) && limit > 0 ? limit : 100;
+      const page = rows.slice(0, limitN);
+      const hasMore = rows.length > limitN;
+      send(res, 200, {
+        missions: page,
+        has_more: hasMore,
+        next_before: hasMore ? page[page.length - 1].id : null,
+      });
       return;
     }
     const messagePath = url.pathname.match(/^\/api\/missions\/([^/]+)\/messages\/([^/]+)$/);

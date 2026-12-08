@@ -31,6 +31,7 @@ import {
   isTaskType,
   isWorkReturnPayload,
   shownAgent,
+  PAGE_CURSOR,
 } from './names.js';
 
 const PROJECT = new RegExp(PROJECT_PATTERN);
@@ -224,6 +225,36 @@ export function createMissionFacade(deps) {
         if (out.length >= limit) break;
       }
       return out;
+    },
+
+    /**
+     * One page of `listAll`. `before` is not a tool filter: the watch sends
+     * it only after a page set `has_more`. A body without `has_more` is the
+     * whole observable page.
+     * @param {Record<string, unknown>} [opts]
+     * @returns {Promise<{ rows: Record<string, unknown>[], has_more: boolean, next_before: string | null }>}
+     */
+    async listPage(opts = {}) {
+      const record = isPlain(opts) ? { ...opts } : {};
+      const before = record.before;
+      delete record.before;
+      const query = listQuery(record);
+      if (typeof before === 'string' && PAGE_CURSOR.test(before)) query.before = before;
+      const result = await callMission(() => client.request('GET', '/api/missions', undefined, query));
+      if (result.status !== 200 || !isPlain(result.json)) throw missionHttpError(result.status, result.json);
+      const rows = /** @type {{ missions?: unknown, has_more?: unknown, next_before?: unknown }} */ (result.json).missions;
+      if (!Array.isArray(rows)) throw new PluginMissionError('failed', 'daemon response was refused');
+      const limit = Number(query.limit);
+      /** @type {Record<string, unknown>[]} */
+      const out = [];
+      for (const row of rows) {
+        if (!isPlain(row)) continue;
+        out.push(projectListRow(row));
+        if (out.length >= limit) break;
+      }
+      const next = typeof result.json.next_before === 'string' ? result.json.next_before : '';
+      const hasMore = result.json.has_more === true && PAGE_CURSOR.test(next);
+      return { rows: out, has_more: hasMore, next_before: hasMore ? next : null };
     },
 
     /**
