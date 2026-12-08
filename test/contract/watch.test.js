@@ -8,10 +8,12 @@ import { test } from 'node:test';
 import { sha256Hex } from '../../lib/auth/crypto.js';
 import { BEARER_SECRET } from '../../lib/constants.js';
 import { deliverWatch, resolveTelegramConfig } from '../../lib/mcp/watch-deliver.js';
-import { CARD_CAP, DETAIL_CAP, LIST_CAP, PROJECT_CAP, resolveSubscriber } from '../../lib/mcp/watch.js';
+import { apply } from '../../lib/index.js';
+import { CARD_CAP, DETAIL_CAP, LIST_CAP, PROJECT_CAP, createWatchEngine, resolveSubscriber } from '../../lib/mcp/watch.js';
 import { DIRECT_PASS_CAP } from '../../host/watch.js';
 import { TASK_LIST_MAX_BYTES } from '../../host/daemon.js';
 import { startStandalone } from '../../host/standalone.js';
+import { createFakeCtx } from '../helpers/fake-ctx.js';
 import { openStack } from '../helpers/standalone.js';
 
 const SECRET_DESCRIPTION = 'SECRET DESCRIPTION';
@@ -2034,6 +2036,91 @@ test('a pull request seen while a task is open is announced once when it finishe
   assert.deepEqual(prReady(again, sub), []);
 });
 
+test('the daemon refuses a project or workspace alert and hides one that would never fire', async (t) => {
+  const bearer = 'daemon-watch-bearer';
+  const opened = await createFakeCtx({ secrets: { [BEARER_SECRET]: bearer } });
+  t.after(() => opened.close());
+  opened.ctx.watchWebhook = { url: 'https://example.test/hook', secret: 'hook-secret' };
+  apply(opened.ctx);
+  const refused = "les alertes de projet ou d'espace ne sont disponibles que sur l'hôte autonome";
+  const project = await daemonCall(opened, 'set_alert', { project: 'alpha', on: ['done'], channel: 'webhook' }, bearer);
+  assert.equal(project.body.error.code, -32602);
+  assert.equal(project.body.error.message, refused);
+  const workspace = await daemonCall(opened, 'set_alert', { workspace: 'desk', on: ['done'], channel: 'webhook' }, bearer);
+  assert.equal(workspace.body.error.code, -32602);
+  assert.equal(workspace.body.error.message, refused);
+  const empty = await daemonCall(opened, 'list_watches', {}, bearer);
+  assert.deepEqual(empty.body.result.structuredContent.watches, []);
+
+  const task = await daemonCall(opened, 'set_alert', { task_id: 'taskalive01', on: ['done'], channel: 'webhook' }, bearer);
+  assert.equal(task.body.result.isError, false);
+  assert.equal(task.body.result.structuredContent.kind, 'task');
+  const insert = opened.ctx.sql.prepare(`
+    INSERT INTO mcp_watches (subscriber, kind, target, label, project, alert_on, alert_channel, created_at, baselined)
+    VALUES ('token:static', ?, ?, '', ?, 'done', 'webhook', 1, 0)
+  `);
+  insert.run('project', 'alpha', 'alpha');
+  insert.run('workspace', 'desk', null);
+  const watches = await daemonCall(opened, 'list_watches', {}, bearer);
+  const listed = watches.body.result.structuredContent.watches;
+  assert.equal(listed.some((row) => row.kind === 'project' || row.kind === 'workspace'), false);
+  assert.equal(listed.some((row) => row.kind === 'task' && row.id === 'taskalive01'), true);
+  const alerts = await daemonCall(opened, 'list_alerts', {}, bearer);
+  const pushed = alerts.body.result.structuredContent.alerts;
+  assert.equal(pushed.some((row) => row.kind === 'project' || row.kind === 'workspace'), false);
+  assert.equal(pushed.some((row) => row.kind === 'task' && row.id === 'taskalive01'), true);
+});
+
+for (const mode of ['host', 'lib']) {
+  test(`a project that joins a watched workspace is baselined before it alerts (${mode})`, async (t) => {
+    const driver = await openWatchDriver(t, mode);
+    const [sub] = await driver.subscribers();
+    driver.note(sub, 'workspace', 'late');
+    await driver.poll();
+    driver.addProject('gamma', 'late');
+    driver.putTask('gammadone1', 'gamma', 'DONE');
+    driver.putTask('gammalive1', 'gamma', 'IN_PROGRESS');
+    driver.putMission('gammamis01', 'gamma', 'completed');
+    await driver.poll();
+    assert.deepEqual(driver.drain(sub), []);
+    driver.setTaskStatus('gammalive1', 'DONE');
+    await driver.poll();
+    const events = driver.drain(sub);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].data.id, 'gammalive1');
+    assert.equal(events[0].data.status, 'DONE');
+  });
+
+  test(`a watch added on the last mission page emits no stale mission (${mode})`, async (t) => {
+    const driver = await openWatchDriver(t, mode);
+    const [first, second] = await driver.subscribers();
+    driver.addProject('alpha', 'desk');
+    for (let i = 0; i <= LIST_CAP; i += 1) {
+      driver.putMission(`m${String(i).padStart(4, '0')}`, 'alpha', 'completed');
+    }
+    driver.note(first, 'project', 'alpha');
+    await driver.poll();
+    const opened = driver.missionQueries();
+    assert.equal(opened.some((query) => query.includes('project=alpha') && !query.includes('before=')), true);
+    assert.equal(opened.some((query) => query.includes('before=')), false);
+    driver.note(second, 'workspace', 'desk');
+    for (let i = 0; i < 4; i += 1) {
+      await driver.poll();
+      assert.deepEqual(driver.drain(first), []);
+      assert.deepEqual(driver.drain(second), []);
+    }
+    assert.equal(driver.missionQueries().some((query) => query.includes('before=')), true);
+    driver.putTask('alphanew01', 'alpha', 'DONE');
+    await driver.poll();
+    for (const sub of [first, second]) {
+      const events = driver.drain(sub);
+      assert.equal(events.length, 1);
+      assert.equal(events[0].data.id, 'alphanew01');
+      assert.equal(events[0].data.status, 'DONE');
+    }
+  });
+}
+
 test('a question card past the page cap emits on the next pass', async (t) => {
   const stack = await openStack(t);
   const sub = await staticSubscriber(stack, 'cards');
@@ -2065,6 +2152,199 @@ test('a question card past the page cap emits on the next pass', async (t) => {
   await stack.host.pollWatch();
   assert.equal(drain(stack, sub).length, 0);
 });
+
+/**
+ * @param {{ baseUrl: string }} opened
+ * @param {string} name
+ * @param {Record<string, unknown>} args
+ * @param {string} bearer
+ */
+async function daemonCall(opened, name, args, bearer) {
+  const response = await fetch(`${opened.baseUrl}/api/plugins/timon-mcp/mcp`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${bearer}`,
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    }),
+  });
+  const text = await response.text();
+  return { httpStatus: response.status, text, body: JSON.parse(text) };
+}
+
+/**
+ * Host mode polls through the standalone snapshot. Lib mode polls the same
+ * engine with a page cursor of its own, so a watch added on the last page
+ * cannot reuse that cursor for its baseline.
+ * @param {import('node:test').TestContext} t
+ * @param {'host' | 'lib'} mode
+ */
+async function openWatchDriver(t, mode) {
+  if (mode === 'host') {
+    const stack = await openStack(t);
+    return {
+      async subscribers() {
+        return [await staticSubscriber(stack, 'join'), await staticSubscriber(stack, 'late')];
+      },
+      note(subscriber, kind, target) {
+        stack.host.ctx.watchEngine.note(subscriber, {
+          kind,
+          target,
+          label: '',
+          project: kind === 'project' ? target : null,
+        }, null);
+      },
+      poll() {
+        return stack.host.pollWatch();
+      },
+      drain(subscriber) {
+        return drain(stack, subscriber);
+      },
+      addProject(slug, workspace) {
+        stack.daemon.projects.set(slug, {
+          slug,
+          name: slug,
+          color: '#112233',
+          icon: '/api/uploads/project.png',
+          workspace,
+          cwd: `/secret/${slug}`,
+          speech: 'SECRET SPEECH',
+          kind: 'code',
+          status: 'active',
+          last_activity: 10,
+          grepai_watch: true,
+        });
+      },
+      putTask(id, project, status) {
+        putTask(stack, id, project, status);
+      },
+      setTaskStatus(id, status) {
+        const row = stack.daemon.tasks.get(id);
+        if (!row) throw new Error(`missing task ${id}`);
+        row.status = status;
+      },
+      putMission(id, project, status) {
+        const row = stack.daemon.missions.get('ephmission01');
+        stack.daemon.missions.set(id, {
+          ...row,
+          id,
+          agent_name: `${project}.coder`,
+          status,
+          title: id,
+        });
+      },
+      missionQueries() {
+        return stack.daemon.requests
+          .filter((row) => row.method === 'GET' && row.path === '/api/missions')
+          .map((row) => row.search);
+      },
+    };
+  }
+
+  const opened = await createFakeCtx();
+  t.after(() => opened.close());
+  /** @type {Map<string, string>} */
+  const projects = new Map();
+  /** @type {Map<string, { id: string, title: string, status: string, project: string, done_comment: string }>} */
+  const tasks = new Map();
+  /** @type {{ id: string, title: string, status: string, project: string, agent_name: string }[]} */
+  const missions = [];
+  /** @type {Map<string, string>} */
+  const cursor = new Map();
+  /** @type {string[]} */
+  const queries = [];
+  const ctx = opened.ctx;
+  ctx.watchMissionPending = (project) => cursor.has(project);
+  ctx.watchProjects = async () => [...projects.entries()].map(([slug, workspace]) => ({ slug, workspace }));
+  ctx.watchSource = async (hint) => {
+    const slugs = Array.isArray(hint.projects) ? hint.projects.filter((slug) => typeof slug === 'string') : [];
+    /** @type {object[]} */
+    const taskRows = [];
+    for (const task of tasks.values()) {
+      if (slugs.includes(task.project)) taskRows.push(task);
+    }
+    /** @type {object[]} */
+    const missionRows = [];
+    /** @type {string[]} */
+    const started = [];
+    /** @type {string[]} */
+    const closed = [];
+    /** @type {string[]} */
+    const open = [];
+    if (hint.missions) {
+      for (const project of slugs) {
+        const before = cursor.get(project) || '';
+        let rows = missions.filter((row) => row.project === project);
+        if (before) {
+          const at = rows.findIndex((row) => row.id === before);
+          rows = at >= 0 ? rows.slice(at + 1) : [];
+        }
+        const page = rows.slice(0, LIST_CAP);
+        const hasMore = rows.length > LIST_CAP;
+        missionRows.push(...page);
+        queries.push(`?project=${project}&limit=${LIST_CAP}${before ? `&before=${before}` : ''}`);
+        if (!before) started.push(project);
+        if (hasMore && page.length > 0) {
+          cursor.set(project, page[page.length - 1].id);
+          open.push(project);
+        } else {
+          cursor.delete(project);
+          closed.push(project);
+        }
+      }
+    }
+    return {
+      tasks: taskRows,
+      missions: missionRows,
+      missionStarted: started,
+      missionClosed: closed,
+      missionOpen: open,
+    };
+  };
+  const engine = createWatchEngine(ctx);
+  return {
+    async subscribers() {
+      return ['token:static', `oauth:${'ab'.repeat(32)}`];
+    },
+    note(subscriber, kind, target) {
+      engine.note(subscriber, {
+        kind,
+        target,
+        label: '',
+        project: kind === 'project' ? target : null,
+      }, null);
+    },
+    poll() {
+      return engine.poll();
+    },
+    drain(subscriber) {
+      return engine.take(subscriber, {}).events;
+    },
+    addProject(slug, workspace) {
+      projects.set(slug, workspace);
+    },
+    putTask(id, project, status) {
+      tasks.set(id, { id, title: id, status, project, done_comment: '' });
+    },
+    setTaskStatus(id, status) {
+      const row = tasks.get(id);
+      if (!row) throw new Error(`missing task ${id}`);
+      row.status = status;
+    },
+    putMission(id, project, status) {
+      missions.push({ id, title: id, status, project, agent_name: `${project}.coder` });
+    },
+    missionQueries() {
+      return queries;
+    },
+  };
+}
 
 /**
  * @param {string} url

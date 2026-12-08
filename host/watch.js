@@ -14,8 +14,11 @@
  * next pass continues further down the list. A late or failed read adds
  * no row, so it cannot become an event. The page token is kept only when
  * the daemon says `has_more`. A project that was not read, or whose page
- * still has more, stays open. A workflow run is read from that workflow's
- * run list.
+ * still has more, stays open. A read that begins with no token is a page 1
+ * (`missionStarted`). A page that does not ask for another is the end of
+ * that chain (`missionClosed`). A token already stored is not a start, so
+ * a watch added on the last page does not treat that page as its baseline.
+ * A workflow run is read from that workflow's run list.
  * Project rows keep a slug and a workspace token. Paths are not copied.
  */
 import { PROJECT_PATTERN } from '../lib/constants.js';
@@ -70,6 +73,8 @@ export function bindWatchSource(ctx, client) {
       const pages = await readMissionPages(ctx, [...projects], missionCursor, missionRing, deadline);
       appendUnique(out.missions, pages.rows);
       out.missionOpen = pages.open;
+      out.missionStarted = pages.started;
+      out.missionClosed = pages.ended;
       await appendMissing(out.missions, hint.missionIds, (id) => ctx.missions.detail(id), directCursor, 'mission', ctx, deadline);
     }
     return out;
@@ -100,6 +105,10 @@ export function bindWatchSource(ctx, client) {
   ctx.watchCards = function watchCards() {
     if (ctx.pending && typeof ctx.pending.listOpen === 'function') return ctx.pending.listOpen();
     return ctx.pending.list();
+  };
+
+  ctx.watchMissionPending = function watchMissionPending(project) {
+    return typeof project === 'string' && missionCursor.has(project);
   };
 
   ctx.watchProjects = async function watchProjects() {
@@ -277,15 +286,19 @@ async function readMissionPage(ctx, project, before) {
  * @param {Map<string, string>} pageCursor
  * @param {{ at: number }} ring
  * @param {number} deadline
- * @returns {Promise<{ rows: unknown[], open: string[] }>}
+ * @returns {Promise<{ rows: unknown[], open: string[], started: string[], ended: string[] }>}
  */
 async function readMissionPages(ctx, slugs, pageCursor, ring, deadline) {
   /** @type {unknown[]} */
   const rows = [];
   /** @type {string[]} */
   const open = [];
+  /** @type {string[]} */
+  const started = [];
+  /** @type {string[]} */
+  const ended = [];
   const count = slugs.length;
-  if (count === 0) return { rows, open };
+  if (count === 0) return { rows, open, started, ended };
   const wanted = new Set(slugs);
   const start = mod(Number(ring.at) || 0, count);
   const ordered = slugs.slice(start).concat(slugs.slice(0, start));
@@ -293,7 +306,7 @@ async function readMissionPages(ctx, slugs, pageCursor, ring, deadline) {
   const done = new Set();
   let closed = false;
   let next = 0;
-  let started = 0;
+  let launched = 0;
   /** @type {Set<Promise<void>>} */
   const inflight = new Set();
 
@@ -301,15 +314,19 @@ async function readMissionPages(ctx, slugs, pageCursor, ring, deadline) {
     while (inflight.size < DIRECT_READS && next < count && directNow(ctx) < deadline) {
       const project = ordered[next];
       next += 1;
-      started += 1;
+      launched += 1;
       const before = pageCursor.get(project);
       const job = Promise.resolve(readMissionPage(ctx, project, before)).then(
         (page) => {
           if (closed || directNow(ctx) > deadline) return;
           appendUnique(rows, takeProjects(page.rows, wanted, new Set()));
           done.add(project);
+          if (!before) started.push(project);
           if (page.has_more && page.next_before) pageCursor.set(project, page.next_before);
-          else pageCursor.delete(project);
+          else {
+            pageCursor.delete(project);
+            ended.push(project);
+          }
         },
         () => {},
       ).finally(() => {
@@ -337,12 +354,12 @@ async function readMissionPages(ctx, slugs, pageCursor, ring, deadline) {
 
   let unreadAt = 0;
   while (unreadAt < count && done.has(ordered[unreadAt])) unreadAt += 1;
-  if (unreadAt === 0 && started > 0) ring.at = mod(start + started, count);
+  if (unreadAt === 0 && launched > 0) ring.at = mod(start + launched, count);
   else ring.at = mod(start + unreadAt, count);
   for (const project of slugs) {
     if (!done.has(project) || pageCursor.has(project)) open.push(project);
   }
-  return { rows, open };
+  return { rows, open, started, ended };
 }
 
 /**
