@@ -1608,6 +1608,29 @@ test('a pull request opened after the baseline emits once, including past the de
   assert.equal(drain(stack, sub).filter((event) => event.spoken === 'PR prête à relire.').length, 0);
 });
 
+test('a pull request added after a terminal baseline emits once', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'prlater');
+  const taskId = 'prlater001';
+  putTask(stack, taskId, 'alpha', 'DONE', { title: 'Ship later', done_comment: null });
+  stack.host.ctx.watchEngine.note(sub, { kind: 'project', target: 'alpha', label: '', project: null }, null);
+  await stack.host.pollWatch();
+  assert.equal(baselinedFlag(stack, 'project', 'alpha'), 1);
+  assert.equal(drain(stack, sub).length, 0);
+  const held = prSeen(stack.host, taskId);
+  assert.equal(held && held.status, 'none');
+
+  stack.daemon.tasks.get(taskId).done_comment = `see ${PR_URL}`;
+  await stack.host.pollWatch();
+  const ready = drain(stack, sub);
+  assert.equal(ready.length, 1);
+  assert.equal(ready[0].spoken, 'PR prête à relire.');
+  assert.equal(ready[0].data.id, taskId);
+  assert.equal(ready[0].data.pr_url, PR_URL);
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, sub).length, 0);
+});
+
 test('a workflow run past the detail cap emits on the next pass', async (t) => {
   const stack = await openStack(t);
   const sub = await staticSubscriber(stack, 'wfrun');
@@ -2119,6 +2142,37 @@ for (const mode of ['host', 'lib']) {
       assert.equal(events[0].data.status, 'DONE');
     }
   });
+
+  test(`a project that leaves a watched workspace is baselined again on return (${mode})`, async (t) => {
+    const driver = await openWatchDriver(t, mode);
+    const [sub] = await driver.subscribers();
+    driver.addProject('gamma', 'late');
+    driver.putTask('gammalive1', 'gamma', 'IN_PROGRESS');
+    driver.putMission('gammamis01', 'gamma', 'running');
+    driver.note(sub, 'workspace', 'late');
+    await driver.poll();
+    assert.deepEqual(driver.drain(sub), []);
+
+    driver.addProject('gamma', 'away');
+    driver.setTaskStatus('gammalive1', 'DONE');
+    driver.setMissionStatus('gammamis01', 'completed');
+    driver.putTask('gammadone2', 'gamma', 'DONE');
+    await driver.poll();
+    assert.deepEqual(driver.drain(sub), []);
+
+    driver.addProject('gamma', 'late');
+    await driver.poll();
+    assert.deepEqual(driver.drain(sub), []);
+    await driver.poll();
+    assert.deepEqual(driver.drain(sub), []);
+
+    driver.putTask('gammanew01', 'gamma', 'DONE');
+    await driver.poll();
+    const events = driver.drain(sub);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].data.id, 'gammanew01');
+    assert.equal(events[0].data.status, 'DONE');
+  });
 }
 
 test('a question card past the page cap emits on the next pass', async (t) => {
@@ -2229,6 +2283,11 @@ async function openWatchDriver(t, mode) {
         if (!row) throw new Error(`missing task ${id}`);
         row.status = status;
       },
+      setMissionStatus(id, status) {
+        const row = stack.daemon.missions.get(id);
+        if (!row) throw new Error(`missing mission ${id}`);
+        row.status = status;
+      },
       putMission(id, project, status) {
         const row = stack.daemon.missions.get('ephmission01');
         stack.daemon.missions.set(id, {
@@ -2335,6 +2394,11 @@ async function openWatchDriver(t, mode) {
     setTaskStatus(id, status) {
       const row = tasks.get(id);
       if (!row) throw new Error(`missing task ${id}`);
+      row.status = status;
+    },
+    setMissionStatus(id, status) {
+      const row = missions.find((item) => item.id === id);
+      if (!row) throw new Error(`missing mission ${id}`);
       row.status = status;
     },
     putMission(id, project, status) {
