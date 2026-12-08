@@ -455,7 +455,10 @@ export function createPendingWatcher(options) {
      * @param {{ mission_id?: unknown, limit?: unknown }} [args]
      */
     async list(args = {}) {
-      const limit = boundedLimit(args.limit);
+      // `full` is not a tool argument. The report sets it to read every card
+      // already in this response, then scopes that list before any cap.
+      const full = args.full === true;
+      const limit = full ? 0 : boundedLimit(args.limit);
       if (args.mission_id !== undefined && !isMissionId(args.mission_id)) {
         throw new PluginMissionError('invalid', 'mission_id is invalid');
       }
@@ -485,7 +488,7 @@ export function createPendingWatcher(options) {
         cards.push(card);
       }
       cards.sort((a, b) => Number(a.created_at) - Number(b.created_at) || String(a.id).localeCompare(String(b.id)));
-      return cards.slice(0, limit);
+      return full ? cards : cards.slice(0, limit);
     },
   };
 }

@@ -63,6 +63,37 @@ export const TASK_UNREAD = Object.freeze({
   PENDING: 'Les tâches en attente n\'ont pas pu être lues.',
   IN_PROGRESS: 'Les tâches en cours n\'ont pas pu être lues.',
 });
+
+/**
+ * Spoken when a mission page comes back full. The daemon may have more rows.
+ * `completed` and `terminated` share one sentence: both are finished work.
+ */
+export const MISSION_UNREAD = Object.freeze({
+  running: 'Les missions en cours n\'ont pas toutes été lues.',
+  failed: 'Les missions en échec n\'ont pas toutes été lues.',
+  completed: 'Les missions terminées n\'ont pas toutes été lues.',
+  terminated: 'Les missions terminées n\'ont pas toutes été lues.',
+});
+
+/** Spoken when `GET /api/permissions` is past the byte cap. */
+export const CARD_UNREAD = 'Les demandes en attente n\'ont pas pu être lues.';
+
+/** Spoken when a repository returns as many pull requests as `gh` was asked for. */
+export const PULL_UNREAD = 'Certaines demandes de fusion n\'ont pas toutes été lues.';
+
+/** Spoken once when an in-scope cap leaves points out of the briefing. */
+export const BRIEFING_CUT = 'Certains points de cette portée ne sont pas dans le bilan.';
+
+/** `gh pr list --limit`. A full page may hide later pull requests of that repository. */
+export const GITHUB_PR_LIMIT = 20;
+
+/**
+ * Page size of `GET /api/missions`. The daemon applies `project` and `status`
+ * before this cut. A full page is not proof that the page is complete.
+ */
+export const MISSION_PAGE = 100;
+
+const MISSION_STATUSES = Object.freeze(['running', 'failed', 'completed', 'terminated']);
 const WORDS = Object.freeze([
   'zéro', 'un', 'deux', 'trois', 'quatre', 'cinq', 'six', 'sept', 'huit', 'neuf',
   'dix', 'onze', 'douze', 'treize', 'quatorze', 'quinze', 'seize',
@@ -601,18 +632,24 @@ export function buildItems(input) {
   const projects = new Map(input.projects.map((project) => [project.slug, project]));
   /** @type {Record<string, number>} */
   const used = {};
+  /** @type {Record<string, number>} */
+  const dropped = {};
   /** @type {object[]} */
   const items = [];
 
   /**
    * Counts one in-scope row. Call only after `inScope`, so another scope
    * cannot fill the cap and hide a row this briefing asked for.
+   * A row past the cap is counted in `dropped` and said aloud later.
    * @param {string} kind
    */
   function room(kind) {
     const cap = CAPS[kind] ?? 6;
     used[kind] = used[kind] ?? 0;
-    if (used[kind] >= cap) return false;
+    if (used[kind] >= cap) {
+      dropped[kind] = (dropped[kind] ?? 0) + 1;
+      return false;
+    }
     used[kind] += 1;
     return true;
   }
@@ -729,6 +766,7 @@ export function buildItems(input) {
   }
 
   items.sort((a, b) => a.rank - b.rank || String(a.object_key).localeCompare(String(b.object_key)));
+  items.dropped = dropped;
   return items;
 }
 
@@ -1022,7 +1060,7 @@ export function createGithubPulls(now = Date.now, deps = {}) {
   const run = deps.run ?? runCommand;
   const budgetMs = deps.budgetMs ?? GITHUB_BUDGET_MS;
   const parallel = deps.parallel ?? GITHUB_PARALLEL;
-  /** @type {Map<string, { at: number, pulls: object[], error: boolean }>} */
+  /** @type {Map<string, { at: number, pulls: object[], error: boolean, truncated?: boolean }>} */
   const cache = new Map();
   /** @type {Map<string, { at: number, repo: string | null, unrecognized: boolean }>} */
   const origins = new Map();
@@ -1033,6 +1071,8 @@ export function createGithubPulls(now = Date.now, deps = {}) {
     const found = [];
     /** @type {{ slug: string }[]} */
     const unrecognized = [];
+    /** @type {{ slug: string }[]} */
+    const truncated = [];
     let failed = false;
     /** @type {Map<string, Promise<{ pulls: object[], error: boolean, timedOut: boolean }>>} */
     const reading = new Map();
@@ -1061,6 +1101,7 @@ export function createGithubPulls(now = Date.now, deps = {}) {
         const hit = cache.get(known.repo);
         if (hit && now() - hit.at < GITHUB_CACHE_MS) {
           if (hit.error) failed = true;
+          if (hit.truncated) noteTruncated(truncated, project);
           found.push(...hit.pulls.map((pull) => ({ ...pull, slug: project.slug })));
           return;
         }
@@ -1079,8 +1120,14 @@ export function createGithubPulls(now = Date.now, deps = {}) {
           failed = true;
           return;
         }
-        cache.set(known.repo, { at: now(), pulls: read.pulls, error: read.error });
+        cache.set(known.repo, {
+          at: now(),
+          pulls: read.pulls,
+          error: read.error,
+          truncated: read.truncated === true,
+        });
         if (read.error) failed = true;
+        if (read.truncated === true) noteTruncated(truncated, project);
         found.push(...read.pulls.map((pull) => ({ ...pull, slug: project.slug })));
       });
     } finally {
@@ -1088,8 +1135,19 @@ export function createGithubPulls(now = Date.now, deps = {}) {
     }
     if (ac.signal.aborted) failed = true;
     unrecognized.sort((a, b) => a.slug.localeCompare(b.slug));
-    return { pulls: found, unavailable: failed, unrecognized };
+    truncated.sort((a, b) => a.slug.localeCompare(b.slug));
+    return { pulls: found, unavailable: failed, unrecognized, truncated };
   };
+}
+
+/**
+ * A full pull page belongs to the project that owns the repository.
+ * @param {{ slug: string }[]} truncated
+ * @param {{ slug?: string }} project
+ */
+function noteTruncated(truncated, project) {
+  if (!project || typeof project.slug !== 'string' || !project.slug) return;
+  truncated.push({ slug: project.slug });
 }
 
 /**
@@ -1160,7 +1218,7 @@ export function githubRepo(url) {
  */
 async function listPulls(repo, run, signal) {
   const ran = await run('gh', [
-    'pr', 'list', '--repo', repo, '--state', 'open', '--limit', '20',
+    'pr', 'list', '--repo', repo, '--state', 'open', '--limit', String(GITHUB_PR_LIMIT),
     '--json', 'number,title,isDraft,reviewDecision,mergeStateStatus,statusCheckRollup',
   ], 8000, signal);
   if (ran.timedOut) return { pulls: [], error: true, timedOut: true };
@@ -1179,9 +1237,10 @@ export function parseGhPulls(text) {
   try {
     parsed = JSON.parse(cleaned);
   } catch {
-    return { pulls: [], error: true };
+    return { pulls: [], error: true, truncated: false };
   }
-  if (!Array.isArray(parsed)) return { pulls: [], error: true };
+  if (!Array.isArray(parsed)) return { pulls: [], error: true, truncated: false };
+  const truncated = parsed.length >= GITHUB_PR_LIMIT;
   /** @type {object[]} */
   const pulls = [];
   for (const row of parsed) {
@@ -1203,7 +1262,7 @@ export function parseGhPulls(text) {
       ready,
     });
   }
-  return { pulls, error: false };
+  return { pulls, error: false, truncated };
 }
 
 /**
@@ -1337,13 +1396,14 @@ export function createVocalReport(options) {
     forget.run(clock - REPORT_TTL_MS);
     const filter = parseScope(args);
     const sinceMs = sinceFor(args, clock);
-    const snapshot = await gather(clock, sinceMs, readGithub);
+    const snapshot = await gather(clock, sinceMs, readGithub, filter);
     const built = buildItems({ ...snapshot, now: clock, sinceMs, filter });
     const rows = listed.all();
     const stored = Array.isArray(rows) ? rows : [];
     // Scope first, then the caps. Kind caps inside buildItems ignore other
-    // scopes. This slice is the same rule for the 24 places.
-    const scoped = built.filter((entry) => inScope(filter, entry)).slice(0, ITEM_CAP);
+    // scopes. This slice is the same rule for the 24 places. A cut is reported.
+    const ranked = built.filter((entry) => inScope(filter, entry));
+    const scoped = ranked.slice(0, ITEM_CAP);
     const assigned = assignHandles(scoped, stored, clock);
     for (const entry of assigned) {
       const prev = stored.find((row) => row.object_key === entry.object_key);
@@ -1351,38 +1411,49 @@ export function createVocalReport(options) {
     }
     const visible = assigned.filter((entry) => !entry.consumed);
     const unrecognized = scopeUnrecognized(snapshot.unrecognized, snapshot.projects, filter);
-    return { visible, note: snapshot.note, omissions: snapshot.omissions, unrecognized, projects: snapshot.projects };
+    const omissions = [
+      ...(Array.isArray(snapshot.omissions) ? snapshot.omissions : []),
+      ...capNotices(built.dropped, ranked.length - scoped.length),
+    ];
+    return { visible, note: snapshot.note, omissions, unrecognized, projects: snapshot.projects };
   }
 
   /**
    * @param {number} clock
    * @param {number} sinceMs
    * @param {boolean} readGithub
+   * @param {ReturnType<typeof parseScope>} filter
    */
-  async function gather(clock, sinceMs, readGithub) {
+  async function gather(clock, sinceMs, readGithub, filter) {
     const projects = await loadProjects(options.client);
     const pullPromise = readGithub ? loadPulls(github, projects, log) : Promise.resolve(null);
-    const [missions, taskResult, cards, pullResult] = await Promise.all([
-      loadMissions(options.ctx),
+    const [missionResult, taskResult, cardResult, pullResult] = await Promise.all([
+      loadMissions(options.ctx, projects, filter),
       loadTasks(options.ctx, log),
-      loadCards(options.ctx),
+      loadCards(options.ctx, log),
       pullPromise,
     ]);
     let pulls = [];
     let note = null;
+    /** @type {{ source: string, slug: string, spoken: string }[]} */
+    const pullOmissions = [];
     if (pullResult) {
       pulls = pullResult.pulls;
       note = pullResult.unavailable ? GITHUB_SENTENCE : null;
       pullMemory = { at: clock, pulls };
+      const named = projects.map(({ slug, name, workspace }) => ({ slug, name, workspace }));
+      for (const row of scopeUnrecognized(pullResult.truncated, named, filter)) {
+        pullOmissions.push({ source: 'pulls', slug: row.slug, spoken: PULL_UNREAD });
+      }
     } else if (pullMemory.at > 0 && clock - pullMemory.at <= REPORT_TTL_MS) {
       pulls = pullMemory.pulls;
     }
     return {
       projects: projects.map(({ slug, name, workspace }) => ({ slug, name, workspace })),
-      missions,
+      missions: missionResult.rows,
       tasks: taskResult.rows,
-      omissions: taskResult.omissions,
-      cards,
+      omissions: [...missionResult.omissions, ...taskResult.omissions, ...cardResult.omissions, ...pullOmissions],
+      cards: cardResult.cards,
       pulls,
       note,
       unrecognized: pullResult ? pullResult.unrecognized : [],
@@ -1400,7 +1471,7 @@ export function createVocalReport(options) {
       const spoken = renderSpoken(
         visible,
         joinNotes(note, unrecognizedNote(unrecognized, projects)),
-        omissions.map((row) => row.spoken),
+        uniqueSpoken(omissions),
       );
       return {
         spoken,
@@ -1515,19 +1586,105 @@ async function loadProjects(client) {
 }
 
 /**
- * @param {object} ctx
+ * One sentence per distinct wording. The data rows stay complete.
+ * @param {{ spoken?: string }[]} omissions
  */
-async function loadMissions(ctx) {
-  /** @type {Record<string, unknown>[]} */
+function uniqueSpoken(omissions) {
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  for (const row of Array.isArray(omissions) ? omissions : []) {
+    const text = row && row.spoken;
+    if (typeof text !== 'string' || !text || seen.has(text)) continue;
+    seen.add(text);
+    out.push(text);
+  }
+  return out;
+}
+
+/**
+ * In-scope points the kind caps or the 24-point cap left out.
+ * @param {Record<string, number> | undefined} kindDropped
+ * @param {number} itemDropped
+ */
+function capNotices(kindDropped, itemDropped) {
+  /** @type {{ source: string, kind: string, dropped: number, spoken: string }[]} */
   const rows = [];
-  for (const status of ['running', 'failed', 'completed', 'terminated']) {
-    const list = await ctx.missions.listAll({ status, limit: 100 });
-    if (Array.isArray(list)) rows.push(...list);
+  const kinds = kindDropped && typeof kindDropped === 'object' ? Object.keys(kindDropped).sort() : [];
+  for (const kind of kinds) {
+    const dropped = kindDropped[kind];
+    if (!Number.isInteger(dropped) || dropped < 1) continue;
+    rows.push({ source: 'briefing', kind, dropped, spoken: BRIEFING_CUT });
+  }
+  if (Number.isInteger(itemDropped) && itemDropped > 0) {
+    rows.push({ source: 'briefing', kind: 'items', dropped: itemDropped, spoken: BRIEFING_CUT });
   }
   return rows;
 }
 
 /**
+ * One query per project in scope. The daemon filters on `project` before
+ * `MISSION_PAGE`, so another project's rows cannot fill the page.
+ * A global briefing has no project to send. A full page is then reported.
+ * @param {object} ctx
+ * @param {{ slug: string, workspace: string | null }[]} projects
+ * @param {ReturnType<typeof parseScope>} filter
+ */
+async function loadMissions(ctx, projects, filter) {
+  /** @type {Record<string, unknown>[]} */
+  const rows = [];
+  /** @type {{ source: string, status: string, project: string | null, spoken: string }[]} */
+  const omissions = [];
+  const seen = new Set();
+  for (const project of missionTargets(projects, filter)) {
+    for (const status of MISSION_STATUSES) {
+      /** @type {{ status: string, limit: number, project?: string }} */
+      const query = { status, limit: MISSION_PAGE };
+      if (project) query.project = project;
+      const list = await ctx.missions.listAll(query);
+      if (!Array.isArray(list)) continue;
+      if (list.length >= MISSION_PAGE) {
+        omissions.push({
+          source: 'missions',
+          status,
+          project,
+          spoken: MISSION_UNREAD[status],
+        });
+      }
+      for (const row of list) {
+        const id = isPlain(row) && typeof row.id === 'string' ? row.id : '';
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        rows.push(row);
+      }
+    }
+  }
+  return { rows, omissions };
+}
+
+/**
+ * `null` is the unfiltered global page. A workspace is one query per project.
+ * @param {{ slug: string, workspace: string | null }[]} projects
+ * @param {ReturnType<typeof parseScope>} filter
+ * @returns {(string | null)[]}
+ */
+function missionTargets(projects, filter) {
+  if (!filter || filter.scope === 'global') return [null];
+  if (filter.scope === 'project') return [filter.slug];
+  /** @type {string[]} */
+  const slugs = [];
+  for (const project of Array.isArray(projects) ? projects : []) {
+    if (!project || typeof project.slug !== 'string') continue;
+    if (!inScope(filter, { project: project.slug, workspace: project.workspace ?? null })) continue;
+    slugs.push(project.slug);
+  }
+  slugs.sort((a, b) => a.localeCompare(b));
+  return slugs;
+}
+
+/**
+ * `GET /api/tasks` already holds every row of one status, bounded in bytes.
+ * `full` reads that page. Scope is applied afterwards, before the briefing caps.
  * @param {object} ctx
  * @param {(message: string) => void} log
  */
@@ -1538,7 +1695,7 @@ async function loadTasks(ctx, log) {
   const omissions = [];
   for (const status of ['BLOCKED', 'PENDING', 'IN_PROGRESS']) {
     try {
-      const list = await ctx.kanban.listAll({ status, limit: 100 });
+      const list = await ctx.kanban.listAll({ status, full: true });
       if (Array.isArray(list)) rows.push(...list);
     } catch (err) {
       const code = err && typeof err === 'object' ? err.code : '';
@@ -1555,11 +1712,23 @@ async function loadTasks(ctx, log) {
 }
 
 /**
+ * `GET /api/permissions` already holds every waiting card, bounded in bytes.
+ * `full` reads that page. Scope is applied afterwards, before the briefing caps.
  * @param {object} ctx
+ * @param {(message: string) => void} log
  */
-async function loadCards(ctx) {
-  const cards = await ctx.pending.list({ limit: 100 });
-  return Array.isArray(cards) ? cards : [];
+async function loadCards(ctx, log) {
+  try {
+    const cards = await ctx.pending.list({ full: true });
+    return { cards: Array.isArray(cards) ? cards : [], omissions: [] };
+  } catch (err) {
+    const code = err && typeof err === 'object' ? err.code : '';
+    if (code === 'too_large') {
+      log('report card list is too large');
+      return { cards: [], omissions: [{ source: 'cards', spoken: CARD_UNREAD }] };
+    }
+    throw err;
+  }
 }
 
 /**
@@ -1574,10 +1743,11 @@ async function loadPulls(github, projects, log) {
       pulls: Array.isArray(result?.pulls) ? result.pulls : [],
       unavailable: result?.unavailable === true,
       unrecognized: listedUnrecognized(result?.unrecognized),
+      truncated: listedUnrecognized(result?.truncated),
     };
   } catch {
     log('report github unavailable');
-    return { pulls: [], unavailable: true, unrecognized: [] };
+    return { pulls: [], unavailable: true, unrecognized: [], truncated: [] };
   }
 }
 

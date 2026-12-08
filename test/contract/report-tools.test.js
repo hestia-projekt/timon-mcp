@@ -15,11 +15,16 @@ import { DECISION_TOOLS } from '../../host/decision-tools.js';
 import { KANBAN_TOOLS } from '../../host/kanban-tools.js';
 import { MISSION_TOOLS } from '../../host/mission-tools.js';
 import { CARD_ID } from '../../host/permissions.js';
-import { TASK_LIST_MAX_BYTES } from '../../host/daemon.js';
+import { RESPONSE_MAX_BYTES, TASK_LIST_MAX_BYTES } from '../../host/daemon.js';
 import {
   ABBREVIATED_COMMAND,
+  BRIEFING_CUT,
+  CARD_UNREAD,
+  GITHUB_PR_LIMIT,
   GITHUB_SENTENCE,
   ITEM_CAP,
+  MISSION_UNREAD,
+  PULL_UNREAD,
   REPORT_TTL_MS,
   TASK_UNREAD,
   UNREADABLE_COMMAND,
@@ -211,8 +216,21 @@ test('colored gh output stays a pull list and is not an outage', () => {
     { number: 5, title: 'Checks rouges', ready: false },
   ]);
   assert.equal(JSON.stringify(parsed).includes('https://'), false);
+  assert.equal(parsed.truncated, false);
   assert.equal(parseGhPulls('not json').error, true);
   assert.equal(parseGhPulls('not json').pulls.length, 0);
+  assert.equal(parseGhPulls('not json').truncated, false);
+  const fullPage = Array.from({ length: GITHUB_PR_LIMIT }, (_item, index) => ({
+    number: index + 1,
+    title: 'Ouverte',
+    isDraft: false,
+    reviewDecision: 'APPROVED',
+    mergeStateStatus: 'CLEAN',
+    statusCheckRollup: [],
+  }));
+  const page = parseGhPulls(JSON.stringify(fullPage));
+  assert.equal(page.truncated, true);
+  assert.equal(page.pulls.length, GITHUB_PR_LIMIT);
 });
 
 test('the briefing speaks priorities, keeps handles, and walks the decision queue', async (t) => {
@@ -742,11 +760,15 @@ test('a scoped briefing keeps its own points past higher-ranked work elsewhere',
   assert.equal(wide.items.length, ITEM_CAP);
   assert.equal(wide.items.every((item) => item.project === 'gamma'), true);
   assert.equal(wide.items.some((item) => item.title_spoken === 'Travail propre'), false);
+  assert.equal(wide.spoken.includes(BRIEFING_CUT), true);
+  assert.equal(wide.omissions.some((row) => row.source === 'briefing' && row.kind === 'items' && row.dropped > 0), true);
   const own = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
   assert.equal(own.items.some((item) => item.title_spoken === 'Travail propre'), true);
+  assert.equal(own.spoken.includes(BRIEFING_CUT), false);
   const desk = await callOk(stack, 'activity_report', { scope: 'workspace', slug: 'desk' });
   assert.equal(desk.items.some((item) => item.title_spoken === 'Travail propre'), true);
   assert.equal(desk.items.some((item) => item.project === 'gamma'), false);
+  assert.equal(desk.spoken.includes(BRIEFING_CUT), false);
 });
 
 test('a scoped briefing keeps its question past twenty older questions from other scopes', async (t) => {
@@ -767,6 +789,204 @@ test('a scoped briefing keeps its question past twenty older questions from othe
   assert.equal(report.spoken.includes('Question du projet'), true);
   assert.equal(report.items.some((item) => item.project === 'beta'), false);
   assert.equal(report.items.some((item) => String(item.title_spoken).startsWith('Ailleurs')), false);
+});
+
+test('a scoped briefing keeps each source past a hundred older rows of another scope', async (t) => {
+  const pulls = [];
+  for (let index = 1; index <= 101; index += 1) {
+    pulls.push({ slug: 'gamma', number: index, title: `Demande ailleurs ${index}`, ready: true });
+  }
+  pulls.push({ slug: 'alpha', number: 250, title: 'Demande du projet', ready: true });
+  const stack = await openStack(t, {
+    github: async () => ({ pulls, unavailable: false }),
+  });
+  stack.daemon.projects.set('gamma', {
+    slug: 'gamma',
+    name: 'Gamma',
+    workspace: 'aile',
+    cwd: '/tmp/gamma',
+    status: 'active',
+  });
+  const now = Date.now();
+  for (let index = 1; index <= 101; index += 1) {
+    const cardId = `f1000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`;
+    const card = questionCard(cardId, 'gamma.coder', `Ailleurs ${index}`, ['oui', 'non']);
+    card.created_at = index;
+    stack.daemon.permissions.set(card.id, card);
+    stack.daemon.missions.set(`gmiss${String(index).padStart(3, '0')}`, {
+      id: `gmiss${String(index).padStart(3, '0')}`,
+      agent_name: 'gamma.coder',
+      status: 'failed',
+      title: `Mission ailleurs ${index}`,
+      started_at: now,
+      ended_at: now,
+      running: false,
+    });
+    stack.daemon.tasks.set(`gblock${String(index).padStart(3, '0')}`, {
+      id: `gblock${String(index).padStart(3, '0')}`,
+      title: `Tâche ailleurs ${index}`,
+      status: 'BLOCKED',
+      agent_name: 'gamma.coder',
+      project: 'gamma',
+      type: 'code',
+      priority: 1,
+      deps: '[]',
+      created_at: index,
+      updated_at: index,
+    });
+  }
+  const ownCard = questionCard('f2000000-0000-4000-8000-000000000066', 'alpha.coder', 'Question du projet', ['oui', 'non']);
+  ownCard.created_at = 1_000_000;
+  stack.daemon.permissions.set(ownCard.id, ownCard);
+  stack.daemon.missions.set('ownmiss01', {
+    id: 'ownmiss01',
+    agent_name: 'alpha.coder',
+    status: 'failed',
+    title: 'Mission du projet',
+    started_at: now,
+    ended_at: now,
+    running: false,
+  });
+  stack.daemon.tasks.set('ownblock1', {
+    id: 'ownblock1',
+    title: 'Tâche du projet',
+    status: 'BLOCKED',
+    agent_name: 'alpha.coder',
+    project: 'alpha',
+    type: 'code',
+    priority: 1,
+    deps: '[]',
+    created_at: 1_000_000,
+    updated_at: 1_000_000,
+  });
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  const wanted = ['Question du projet', 'Mission du projet', 'Tâche du projet', 'Demande du projet'];
+  for (const title of wanted) {
+    assert.equal(report.items.some((item) => item.title_spoken === title), true, title);
+    assert.equal(report.spoken.includes(title), true, title);
+  }
+  assert.equal(report.items.some((item) => item.project === 'gamma'), false);
+  assert.equal(report.spoken.includes('ailleurs'), false);
+  assert.equal(report.spoken.includes(BRIEFING_CUT), false);
+  assert.equal(spokenLeak(report.spoken), false);
+  const desk = await callOk(stack, 'activity_report', { scope: 'workspace', slug: 'desk' });
+  for (const title of wanted) {
+    assert.equal(desk.items.some((item) => item.title_spoken === title), true, title);
+  }
+  assert.equal(desk.items.some((item) => item.project === 'gamma'), false);
+  const byTitle = (title) => report.items.find((item) => item.title_spoken === title);
+  const passed = await callOk(stack, 'decide', {
+    handle: byTitle('Question du projet').handle,
+    choice: 'passer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(passed.spoken, 'C\'est passé.');
+  const launched = await callOk(stack, 'decide', {
+    handle: byTitle('Mission du projet').handle,
+    choice: 'lancer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(launched.spoken, 'Le pilote est lancé.');
+  const merged = await callOk(stack, 'decide', {
+    handle: byTitle('Demande du projet').handle,
+    choice: 'lancer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(merged.spoken, 'Le pilote est lancé.');
+  const relanced = await callOk(stack, 'decide', {
+    handle: byTitle('Tâche du projet').handle,
+    choice: 'relancer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(relanced.spoken, 'La tâche est relancée.');
+});
+
+test('a full mission page is said aloud and the kept point still resolves', async (t) => {
+  const stack = await openStack(t, {
+    github: async () => ({ pulls: [], unavailable: false }),
+  });
+  const now = Date.now();
+  stack.daemon.missions.set('aafinal', {
+    id: 'aafinal',
+    agent_name: 'alpha.coder',
+    status: 'failed',
+    title: 'Page gardée',
+    started_at: now,
+    ended_at: now,
+    running: false,
+  });
+  for (let index = 1; index <= 99; index += 1) {
+    const id = `afail${String(index).padStart(3, '0')}`;
+    stack.daemon.missions.set(id, {
+      id,
+      agent_name: 'alpha.coder',
+      status: 'failed',
+      title: 'Page voisine',
+      started_at: now,
+      ended_at: now,
+      running: false,
+    });
+  }
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  assert.equal(report.spoken.includes(MISSION_UNREAD.failed), true);
+  assert.equal(report.spoken.includes(BRIEFING_CUT), true);
+  assert.equal(report.omissions.some((row) => row.source === 'missions' && row.status === 'failed' && row.project === 'alpha'), true);
+  assert.equal(report.omissions.some((row) => row.source === 'briefing' && row.kind === 'mission_failed' && row.dropped === 92), true);
+  const kept = report.items.find((item) => item.title_spoken === 'Page gardée');
+  assert.ok(kept);
+  const decided = await callOk(stack, 'decide', {
+    handle: kept.handle,
+    choice: 'lancer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(decided.spoken, 'Le pilote est lancé.');
+});
+
+test('a full pull-request page is said aloud for the project in scope', async (t) => {
+  const stack = await openStack(t, {
+    github: async () => ({
+      pulls: [{ slug: 'alpha', number: 3, title: 'Petite demande', ready: true }],
+      unavailable: false,
+      truncated: [{ slug: 'alpha' }, { slug: 'beta' }],
+    }),
+  });
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  assert.equal(report.spoken.includes(PULL_UNREAD), true);
+  assert.equal(report.items.some((item) => item.title_spoken === 'Petite demande'), true);
+  assert.equal(report.omissions.some((row) => row.source === 'pulls' && row.slug === 'alpha'), true);
+  assert.equal(report.omissions.some((row) => row.slug === 'beta'), false);
+  assert.equal(spokenLeak(report.spoken), false);
+});
+
+test('an unreadable card list is said aloud and the rest of the briefing remains', async (t) => {
+  const stack = await openStack(t, {
+    github: async () => ({ pulls: [], unavailable: false }),
+  });
+  stack.daemon.tasks.set('stillopen2', {
+    id: 'stillopen2',
+    title: 'Toujours lisible',
+    status: 'PENDING',
+    agent_name: 'alpha.coder',
+    project: 'alpha',
+    type: 'code',
+    priority: 1,
+    deps: '[]',
+    created_at: 1,
+    updated_at: 1,
+  });
+  stack.daemon.setPermissionsRaw('x'.repeat(RESPONSE_MAX_BYTES + 1));
+  const report = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.equal(report.spoken.includes(CARD_UNREAD), true);
+  assert.equal(report.omissions.some((row) => row.source === 'cards' && row.spoken === CARD_UNREAD), true);
+  assert.equal(report.items.some((item) => item.kind === 'question'), false);
+  assert.equal(report.items.some((item) => item.title_spoken === 'Toujours lisible'), true);
+  assert.equal(spokenLeak(report.spoken), false);
+  assert.equal(JSON.stringify(stack.logs).includes('report card list is too large'), true);
 });
 
 test('a recognized secret is masked before it is spoken or listed', async (t) => {

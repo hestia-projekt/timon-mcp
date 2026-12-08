@@ -479,7 +479,12 @@ export function createTaskFacade(deps) {
      * @param {Record<string, unknown>} [opts]
      */
     async listAll(opts = {}) {
-      const filter = taskListFilter(opts);
+      const record = isPlain(opts) ? { ...opts } : {};
+      // `full` is not a tool argument. The report sets it to read every row
+      // already in this response. The tool path never sends it.
+      const full = record.full === true;
+      delete record.full;
+      const filter = taskListFilter(record);
       const query = filter.status ? { status: filter.status } : undefined;
       const result = await callTask(() => client.request('GET', '/api/tasks', undefined, query));
       if (result.status !== 200 || !isPlain(result.json)) throw taskHttpError(result.status, result.json);
@@ -494,7 +499,7 @@ export function createTaskFacade(deps) {
         if (filter.status && row.status !== filter.status) continue;
         if (filter.type && row.type !== filter.type) continue;
         out.push(projectTaskList(row));
-        if (out.length >= filter.limit) break;
+        if (!full && out.length >= filter.limit) break;
       }
       return out;
     },
