@@ -94,7 +94,6 @@ const FORBIDDEN = [
   ['POST', '/api/workflows/wf-1/publish'],
   ['GET', '/api/workflows/runs'],
   ['GET', '/api/workflows/node-types'],
-  ['GET', '/api/workflows/runs/run-wf-1'],
   ['POST', '/api/workflows/import/pipeline/pipe-1'],
   ['GET', '/api/pipelines?limit=1'],
   ['GET', '/api/pipelines/ab%2fcd'],
@@ -137,7 +136,7 @@ test('the daemon client refuses every route outside the closed list', async (t) 
     rmSync(dir, { recursive: true, force: true });
   });
 
-  assert.equal(DAEMON_ROUTES.length, 49);
+  assert.equal(DAEMON_ROUTES.length, 50);
   for (const [method, path] of FORBIDDEN) {
     await assert.rejects(() => client.request(method, path), (err) => {
       assert.equal(err.code, 'route_denied');
@@ -982,17 +981,22 @@ test('migrations apply once and the state file reopens', async (t) => {
   });
   t.after(() => again.close());
   const count = again.ctx.sql.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get();
-  assert.equal(Number(count.n), 11);
+  assert.equal(Number(count.n), 16);
   const applied = again.ctx.sql.prepare('SELECT name FROM schema_migrations ORDER BY name').all().map((row) => row.name);
   assert.deepEqual(applied, [
     '001-oauth.sql',
     '002-list-index.sql',
     '002-oauth-scope.sql',
     '003-pending-cards.sql',
+    '003-watches.sql',
     '004-decisions.sql',
+    '004-watch-occurrence.sql',
     '005-pending-webhook-seq.sql',
+    '005-watch-seen-project.sql',
     '006-report.sql',
+    '006-watch-project.sql',
     '007-report-defer.sql',
+    '007-watch-launched.sql',
     '008-report-since.sql',
     '009-report-scope.sql',
     '010-report-pull.sql',
@@ -1013,6 +1017,31 @@ test('migrations apply once and the state file reopens', async (t) => {
   await again.close();
   await again.close();
 });
+
+test('migration files are numbered without a gap or a duplicate', () => {
+  assertMigrationNumbers(join(ROOT, 'migrations'), true);
+  assertMigrationNumbers(join(ROOT, 'host', 'migrations'), false);
+});
+
+/**
+ * @param {string} dir
+ * @param {boolean} fromOne Plugin migrations start at 1. Host migrations stay contiguous from their first number.
+ */
+function assertMigrationNumbers(dir, fromOne) {
+  const names = readdirSync(dir).filter((name) => name.endsWith('.sql')).sort();
+  assert.ok(names.length > 0, dir);
+  /** @type {number[]} */
+  const numbers = [];
+  for (const name of names) {
+    const match = /^(\d{3})-[a-z0-9]+(?:-[a-z0-9]+)*\.sql$/.exec(name);
+    assert.ok(match, name);
+    numbers.push(Number(match[1]));
+  }
+  assert.equal(new Set(numbers).size, numbers.length, dir);
+  const sorted = [...numbers].sort((left, right) => left - right);
+  const origin = fromOne ? 1 : sorted[0];
+  sorted.forEach((number, index) => assert.equal(number, origin + index, names[index]));
+}
 
 test('a passed env without a daemon URL does not default to a port', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-url-'));

@@ -1,6 +1,6 @@
 /**
  * Mission tools for the standalone host. They are mounted on `POST /mcp`
- * ahead of the plugin's six tools. `lib/` does not list them: inside the
+ * ahead of the plugin tools. `lib/` does not list them: inside the
  * daemon the plugin still speaks only to the pilot.
  *
  * Every call is checked against the closed daemon list before the network.
@@ -30,6 +30,8 @@ import {
   validateInput,
   writeAnnotations,
 } from '../lib/mcp/tools.js';
+import { assertAlertConfigured, noteLaunchFromResult, parseAlert, resolveSubscriber, withUpdates } from '../lib/mcp/watch.js';
+import { installLaunchAlerts } from './watch-tools.js';
 import { AUTOMATION_TOOLS } from './automation-tools.js';
 import { PILOT_TOOLS } from './pilot-tools.js';
 import { ROSTER_TOOLS } from './agent-tools.js';
@@ -220,11 +222,19 @@ export const MISSION_TOOLS = [
      */
     async run(ctx, args) {
       const missionId = await ctx.missions.spawn({ agent: args.agent, mission: args.message });
-      const mission = await ctx.missions.detail(missionId);
+      // A failed read must still return the id, so the watch is recorded
+      // and the caller can follow the mission that is already running.
+      let status = 'running';
+      try {
+        const mission = await ctx.missions.detail(missionId);
+        if (mission && typeof mission.status === 'string' && mission.status) status = mission.status;
+      } catch {
+        /* the spawn already succeeded */
+      }
       return {
         mission_id: missionId,
         agent: args.agent,
-        status: mission.status ?? 'running',
+        status,
       };
     },
   },
@@ -239,6 +249,7 @@ const HOST_TOOLS = MISSION_TOOLS.concat(
   REPORT_TOOLS,
   PILOT_TOOLS,
 );
+installLaunchAlerts(HOST_TOOLS);
 const HOST_BY_NAME = new Map(HOST_TOOLS.map((tool) => [tool.name, tool]));
 
 /**
@@ -288,14 +299,34 @@ async function handle(req, res, next, ctx) {
       res.status(200).json(rpcError(target.message.id, INVALID_PARAMS, validated.message));
       return;
     }
+    let alert = null;
+    if (Object.prototype.hasOwnProperty.call(validated.value, 'alert')) {
+      alert = parseAlert(validated.value.alert);
+    }
+    if (alert) assertAlertConfigured(ctx, alert);
+    const args = { ...validated.value };
+    delete args.alert;
     const caller = target.tool.needsCaller ? await resolveCaller(req, ctx) : undefined;
-    const data = await target.tool.run(ctx, validated.value, caller);
-    res.status(200).json(rpcResult(target.message.id, toolSuccess(data)));
+    const subscriber = await resolveSubscriber(req, ctx);
+    const data = await target.tool.run(ctx, args, caller);
+    try {
+      noteLaunchFromResult(ctx, subscriber, target.tool.name, data, alert);
+    } catch {
+      if (ctx.log && typeof ctx.log.warn === 'function') ctx.log.warn('watch note failed');
+    }
+    const result = withUpdates(ctx, subscriber, toolSuccess(data), target.tool.name);
+    res.status(200).json(rpcResult(target.message.id, result));
   } catch (err) {
     if (res.headersSent) return;
+    if (err && err.name === 'WatchInputError') {
+      res.status(200).json(rpcError(target.message.id, INVALID_PARAMS, err.message));
+      return;
+    }
     const message = explainToolError(err);
     if (message) {
-      res.status(200).json(rpcResult(target.message.id, toolError(message)));
+      const subscriber = await resolveSubscriber(req, ctx);
+      const result = withUpdates(ctx, subscriber, toolError(message), target.tool.name);
+      res.status(200).json(rpcResult(target.message.id, result));
       return;
     }
     noteInternalFailure(ctx, err);

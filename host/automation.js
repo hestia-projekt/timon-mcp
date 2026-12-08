@@ -154,6 +154,29 @@ export function createAutomationFacade(deps) {
     },
 
     /**
+     * One run, by the route `workflow_status` uses. The query is fixed to one
+     * span. Definition, nodes, spans, context, input, and trigger are dropped.
+     * A missing run is null. `too_large` and any other read failure throw, so
+     * the watch can try the same id on the next pass.
+     * @param {unknown} workflowId
+     * @param {unknown} runId
+     * @returns {Promise<Record<string, unknown> | null>}
+     */
+    async findWorkflowRun(workflowId, runId) {
+      requireWorkflow(workflowId);
+      const run = requireId(runId, 'run id is invalid');
+      const result = await callAuto(() => client.request('GET', `/api/workflows/runs/${run}`));
+      if (result.status === 404) return null;
+      if (result.status !== 200 || !isPlain(result.json)) throw httpError(result.status, result.json);
+      const row = /** @type {{ run?: unknown }} */ (result.json).run;
+      const projected = projectWorkflowRun(row);
+      if (!projected || projected.id !== run) {
+        throw new PluginMissionError('invalid', 'daemon response was refused');
+      }
+      return projected;
+    },
+
+    /**
      * Runs the published version. Counts against the window. `draft` is not sent.
      * @param {unknown} id
      * @param {unknown} input

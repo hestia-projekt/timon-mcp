@@ -97,11 +97,14 @@ test('a request without a token is rejected', async (t) => {
   assert.deepEqual(body, { error: 'unauthorized', message: 'authentication required' });
 });
 
-test('tools/list returns exactly the six tools, each with a strict schema', async (t) => {
+test('tools/list returns exactly the plugin tools, each with a strict schema', async (t) => {
   const ctx = await open(t);
   const listed = await post(ctx, rpc('tools/list'));
   const names = listed.json.result.tools.map((tool) => tool.name);
-  assert.deepEqual(names, ['ask_main', 'get_reply', 'wait', 'list_missions', 'list_tasks', 'create_task']);
+  assert.deepEqual(names, [
+    'ask_main', 'get_reply', 'wait', 'list_missions', 'list_tasks', 'create_task',
+    'get_updates', 'list_watches', 'unwatch', 'watch', 'set_alert', 'clear_alert', 'list_alerts', 'watch_until',
+  ]);
   for (const tool of listed.json.result.tools) {
     assert.equal(tool.inputSchema.additionalProperties, false);
     assert.equal(tool.inputSchema.type, 'object');
@@ -1166,7 +1169,12 @@ function client(protocolVersion) {
  */
 function payload(json) {
   assert.equal(json.result.isError, false);
-  return JSON.parse(json.result.content[0].text);
+  let text = json.result.content[0].text;
+  if (typeof text === 'string' && text.startsWith('Entre-temps :')) {
+    const split = text.indexOf('\n');
+    text = split >= 0 ? text.slice(split + 1) : text;
+  }
+  return JSON.parse(text);
 }
 
 /**

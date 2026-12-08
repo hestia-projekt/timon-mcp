@@ -20,6 +20,7 @@ test('initialize, tools/list and ask_main stay on the closed daemon routes', asy
   const names = listed.body.result.tools.map((tool) => tool.name);
   assert.deepEqual(names, [
     'ask_main', 'get_reply', 'wait', 'list_missions', 'list_tasks', 'create_task',
+    'get_updates', 'list_watches', 'unwatch', 'watch', 'set_alert', 'clear_alert', 'list_alerts', 'watch_until',
     'list_all_missions', 'get_mission_state', 'get_mission_message', 'send_mission',
     'steer_mission', 'interrupt_mission', 'stop_mission', 'stop_scope', 'launch_mission',
     'list_all_tasks', 'get_task', 'add_task', 'update_task', 'move_task',

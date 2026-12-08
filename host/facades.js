@@ -34,6 +34,7 @@ import {
   isTaskType,
   isWorkReturnPayload,
   shownAgent,
+  PAGE_CURSOR,
 } from './names.js';
 
 const PROJECT = new RegExp(PROJECT_PATTERN);
@@ -42,7 +43,7 @@ const OVERSIZED_TAIL_MAX = 200;
 const oversizedTails = new Set();
 const LIST_STATUS = new Set(['running', 'completed', 'failed', 'terminated']);
 const LIST_FILTERS = new Set(['project', 'agent', 'status', 'limit']);
-const TASK_LIST_FILTERS = new Set(['project', 'agent', 'status', 'type', 'limit']);
+const TASK_LIST_FILTERS = new Set(['project', 'agent', 'status', 'type', 'limit', 'omit']);
 const OPEN_TASK_KEYS = new Set(['project', 'title', 'description', 'agent', 'type', 'base', 'deps', 'priority']);
 const UPDATE_TASK_KEYS = new Set(['title', 'description', 'priority', 'deps', 'agent']);
 const MOVE_TASK_KEYS = new Set(['status', 'reason', 'comment']);
@@ -234,6 +235,36 @@ export function createMissionFacade(deps) {
         if (out.length >= limit) break;
       }
       return out;
+    },
+
+    /**
+     * One page of `listAll`. `before` is not a tool filter: the watch sends
+     * it only after a page set `has_more`. A body without `has_more` is the
+     * whole observable page.
+     * @param {Record<string, unknown>} [opts]
+     * @returns {Promise<{ rows: Record<string, unknown>[], has_more: boolean, next_before: string | null }>}
+     */
+    async listPage(opts = {}) {
+      const record = isPlain(opts) ? { ...opts } : {};
+      const before = record.before;
+      delete record.before;
+      const query = listQuery(record);
+      if (typeof before === 'string' && PAGE_CURSOR.test(before)) query.before = before;
+      const result = await callMission(() => client.request('GET', '/api/missions', undefined, query));
+      if (result.status !== 200 || !isPlain(result.json)) throw missionHttpError(result.status, result.json);
+      const rows = /** @type {{ missions?: unknown, has_more?: unknown, next_before?: unknown }} */ (result.json).missions;
+      if (!Array.isArray(rows)) throw new PluginMissionError('failed', 'daemon response was refused');
+      const limit = Number(query.limit);
+      /** @type {Record<string, unknown>[]} */
+      const out = [];
+      for (const row of rows) {
+        if (!isPlain(row)) continue;
+        out.push(projectListRow(row));
+        if (out.length >= limit) break;
+      }
+      const next = typeof result.json.next_before === 'string' ? result.json.next_before : '';
+      const hasMore = result.json.has_more === true && PAGE_CURSOR.test(next);
+      return { rows: out, has_more: hasMore, next_before: hasMore ? next : null };
     },
 
     /**
@@ -499,8 +530,11 @@ export function createTaskFacade(deps) {
     /**
      * Every task on the install. Release 0.1.8 is asked for `status` only:
      * it has no limit, project, agent, type, or pagination. Those three filters
-     * are applied here, after the body is read. A body past the list ceiling
-     * is `too_large`, not an unreachable daemon. Overrides and paths are dropped.
+     * are applied here, after the body is read, and before `limit`. `omit` is
+     * an internal id list (not a tool argument): those rows are skipped before
+     * the cap, so a finished task does not hide a newer one. A body past the
+     * list ceiling is `too_large`, not an unreachable daemon. Overrides and
+     * paths are dropped.
      * @param {Record<string, unknown>} [opts]
      */
     async listAll(opts = {}) {
@@ -523,8 +557,28 @@ export function createTaskFacade(deps) {
         if (filter.agent && row.agent_name !== filter.agent) continue;
         if (filter.status && row.status !== filter.status) continue;
         if (filter.type && row.type !== filter.type) continue;
+        if (filter.omit && filter.omit.has(row.id)) continue;
         out.push(projectTaskList(row));
         if (!full && out.length >= filter.limit) break;
+      }
+      return out;
+    },
+
+    /**
+     * Every task, one read, no cap. The watch filters by project afterwards.
+     * Description, comment, overrides, and paths are not copied. A body past
+     * the list ceiling is `too_large`.
+     */
+    async listBoard() {
+      const result = await callTask(() => client.request('GET', '/api/tasks'));
+      if (result.status !== 200 || !isPlain(result.json)) throw taskHttpError(result.status, result.json);
+      const rows = /** @type {{ tasks?: unknown }} */ (result.json).tasks;
+      if (!Array.isArray(rows)) throw new PluginTaskError('invalid', 'daemon response was refused');
+      /** @type {Record<string, unknown>[]} */
+      const out = [];
+      for (const row of rows) {
+        if (!isPlain(row)) continue;
+        out.push(projectTaskList(row));
       }
       return out;
     },
@@ -1020,9 +1074,10 @@ function requireTaskId(id) {
 function taskListFilter(opts) {
   const record = isPlain(opts) ? opts : {};
   refuseTaskKeys(record, TASK_LIST_FILTERS);
-  /** @type {{ limit: number, project?: string, agent?: string, status?: string, type?: string }} */
+  /** @type {{ limit: number, project?: string, agent?: string, status?: string, type?: string, omit: Set<string> | null }} */
   const filter = {
     limit: boundedLimit(record.limit, 50, () => new PluginTaskError('invalid', 'limit is invalid')),
+    omit: omitIds(record.omit),
   };
   if (record.project !== undefined) {
     if (!isProject(record.project)) throw new PluginTaskError('invalid', 'project is invalid');
@@ -1041,6 +1096,25 @@ function taskListFilter(opts) {
     filter.type = record.type;
   }
   return filter;
+}
+
+/**
+ * Ids left out before the list cap. Absent means keep every matching row.
+ * @param {unknown} value
+ * @returns {Set<string> | null}
+ */
+function omitIds(value) {
+  if (value === undefined) return null;
+  if (!Array.isArray(value) || value.length > 5000) {
+    throw new PluginTaskError('invalid', 'omit is invalid');
+  }
+  /** @type {Set<string>} */
+  const ids = new Set();
+  for (const id of value) {
+    if (!isMissionId(id)) throw new PluginTaskError('invalid', 'omit is invalid');
+    ids.add(id);
+  }
+  return ids;
 }
 
 /**
