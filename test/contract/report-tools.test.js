@@ -1649,6 +1649,24 @@ test('an unreadable directory is unavailable and a missing origin stays quiet', 
   }
 });
 
+test('a scoped briefing asks GitHub only for repositories in that scope', async (t) => {
+  const seen = [];
+  const stack = await openStack(t, {
+    github: async (projects) => {
+      seen.push(projects.map((project) => project.slug).sort());
+      return { pulls: [], unavailable: false, unrecognized: [] };
+    },
+  });
+  await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  await callOk(stack, 'activity_report', { scope: 'workspace', slug: 'desk' });
+  await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.deepEqual(seen, [
+    ['alpha'],
+    ['alpha', 'beta'],
+    ['alpha', 'beta'],
+  ]);
+});
+
 test('an unrecognized origin is said once, with the project slug', async (t) => {
   let unrecognized = [{ slug: 'alpha' }, { slug: 'missing' }, { slug: 'alpha' }];
   let pulls = [{ slug: 'beta', number: 4, title: 'Relire', ready: false }];

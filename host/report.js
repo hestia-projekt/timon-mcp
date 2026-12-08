@@ -1625,7 +1625,12 @@ export function createVocalReport(options) {
    */
   async function gather(clock, sinceMs, readGithub, filter) {
     const projects = await loadProjects(options.client);
-    const pullPromise = readGithub ? loadPulls(github, projects, log) : Promise.resolve(null);
+    // Other scopes must not spend the shared GitHub budget before this one.
+    const githubProjects = projects.filter((project) => inScope(filter, {
+      project: project.slug,
+      workspace: project.workspace ?? null,
+    }));
+    const pullPromise = readGithub ? loadPulls(github, githubProjects, log) : Promise.resolve(null);
     const [missionResult, taskResult, cardResult, pullResult] = await Promise.all([
       loadMissions(options.ctx, projects, filter),
       loadTasks(options.ctx, log),
