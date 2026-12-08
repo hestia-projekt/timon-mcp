@@ -96,6 +96,50 @@ test('a launch still registers a watch when the follow-up read fails', async (t)
   assert.equal(daemonListed.body.result.structuredContent.watches.some((row) => row.kind === 'mission' && row.id === daemonId), true);
 });
 
+test('a mission that finishes before the watch is recorded still reaches the inbox', async (t) => {
+  const bearer = 'daemon-finish-before-watch';
+  const opened = await createFakeCtx({ secrets: { [BEARER_SECRET]: bearer } });
+  t.after(() => opened.close());
+  apply(opened.ctx);
+  const realGet = opened.ctx.missions.get.bind(opened.ctx.missions);
+  opened.ctx.missions.get = async (id) => {
+    const row = await realGet(id);
+    if (row && row.status === 'running') {
+      row.status = 'completed';
+      opened.state.emit('mission_complete', { mission_id: id, status: 'completed' });
+    }
+    return row;
+  };
+  const during = await daemonCall(opened, 'ask_main', { message: 'bonjour' }, bearer);
+  assert.equal(during.body.result.isError, false);
+  const duringId = during.body.result.structuredContent.mission_id;
+  assert.equal(during.body.result.updates.events.length, 1);
+  assert.equal(during.body.result.updates.events[0].data.id, duringId);
+  assert.equal(during.body.result.updates.events[0].data.status, 'completed');
+  assert.equal(during.body.result.updates.events[0].spoken, 'la mission suivie est terminée');
+  const duringQuiet = await daemonCall(opened, 'get_updates', {}, bearer);
+  assert.deepEqual(duringQuiet.body.result.structuredContent.events, []);
+
+  opened.ctx.missions.get = realGet;
+  const realSpawn = opened.ctx.missions.spawn.bind(opened.ctx.missions);
+  opened.ctx.missions.spawn = async (input) => {
+    const id = await realSpawn(input);
+    const row = opened.state.missions.get(id);
+    row.status = 'completed';
+    opened.state.emit('mission_complete', { mission_id: id, status: 'completed' });
+    return id;
+  };
+  const already = await daemonCall(opened, 'ask_main', { message: 'encore' }, bearer);
+  assert.equal(already.body.result.isError, false);
+  const alreadyId = already.body.result.structuredContent.mission_id;
+  assert.equal(alreadyId === duringId, false);
+  assert.equal(already.body.result.updates.events.length, 1);
+  assert.equal(already.body.result.updates.events[0].data.id, alreadyId);
+  assert.equal(already.body.result.updates.events[0].spoken, 'la mission suivie est terminée');
+  const again = await daemonCall(opened, 'get_updates', {}, bearer);
+  assert.deepEqual(again.body.result.structuredContent.events, []);
+});
+
 test('DONE and BLOCKED are spoken once, and the next call carries them once', async (t) => {
   const stack = await openStack(t);
   const created = await call(stack, 'add_task', {
