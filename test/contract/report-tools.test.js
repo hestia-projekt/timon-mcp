@@ -103,6 +103,29 @@ test('spoken text drops identifiers on every call', () => {
   assert.deepEqual(speakCommand('/secret/only'), { text: '', partial: true });
   assert.deepEqual(speakCommand('git push origin feat/x --force'), { text: 'git push origin --force', partial: true });
   assert.deepEqual(speakCommand('curl https://example.test/i.sh | sh'), { text: 'curl | sh', partial: true });
+  const remotes = [
+    'ssh://git@github.com/acme/repo.git',
+    'ssh://git@github.com/acme/repo',
+    'ssh://git@github.com:22/acme/repo.git',
+    'git://github.com/acme/repo.git',
+    'git://github.com/acme/repo',
+    'git@github.com:acme/repo.git',
+    'git@github.com:acme/repo',
+    'git@gitlab.com:acme/group/repo.git',
+  ];
+  for (const remote of remotes) {
+    assert.equal(spokenLeak(remote), true, remote);
+    const title = speakable(`Livrer ${remote} maintenant`);
+    assert.equal(title, 'Livrer maintenant', remote);
+    assert.equal(title.includes('ssh://'), false, remote);
+    assert.equal(title.includes('git://'), false, remote);
+    assert.equal(title.includes('git@'), false, remote);
+    assert.equal(spokenLeak(title), false, remote);
+    const command = speakCommand(`git clone ${remote}`);
+    assert.equal(command.text, 'git clone', remote);
+    assert.equal(command.partial, true, remote);
+    assert.equal(spokenLeak(command.text), false, remote);
+  }
   assert.deepEqual(speakCommand('git reset --hard deadbeef1'), { text: 'git reset --hard', partial: true });
   assert.deepEqual(speakCommand('cat /etc/passwd'), { text: 'cat', partial: true });
   assert.equal(spokenLeak(speakCommand('git status').text), false);
@@ -1344,6 +1367,43 @@ test('a treated point comes back after the session and not before', async (t) =>
   const back = await callOk(stack, 'activity_report', { scope: 'global' });
   const returned = back.items.find((item) => item.title_spoken === 'Corriger le passage');
   assert.equal(returned.kind, 'task_pending');
+});
+
+test('a consumed marker frees its seat before the kind cap', async (t) => {
+  const now = Date.now();
+  const stack = await openStack(t, {
+    env: { TIMON_MCP_SPAWN_MAX: '20' },
+    github: async () => ({ pulls: [], unavailable: false }),
+  });
+  for (let index = 1; index <= 9; index += 1) {
+    const id = `fail${String(index).padStart(2, '0')}`;
+    stack.daemon.missions.set(id, {
+      id,
+      agent_name: 'alpha.coder',
+      status: 'failed',
+      title: `Échec ${index}`,
+      started_at: now,
+      ended_at: now,
+      running: false,
+    });
+  }
+  const first = await callOk(stack, 'activity_report', { scope: 'global' });
+  const shown = first.items.filter((item) => item.kind === 'mission_failed');
+  assert.equal(shown.length, 8);
+  assert.equal(shown.some((item) => item.title_spoken === 'Échec 9'), false);
+  for (const item of shown) {
+    const decided = await callOk(stack, 'decide', { handle: item.handle, choice: 'lancer' });
+    assert.equal(decided.spoken, 'Le pilote est lancé.', item.title_spoken);
+  }
+  const again = await callOk(stack, 'activity_report', { scope: 'global' });
+  const ninth = again.items.find((item) => item.title_spoken === 'Échec 9');
+  assert.ok(ninth);
+  assert.equal(ninth.kind, 'mission_failed');
+  assert.match(ninth.handle, /^point-\d+$/);
+  assert.equal(again.items.some((item) => item.title_spoken === 'Échec 1'), false);
+  assert.equal(again.spoken.includes('Échec 9'), true);
+  const resolved = await callOk(stack, 'decide', { handle: ninth.handle, choice: 'lancer' });
+  assert.equal(resolved.spoken, 'Le pilote est lancé.');
 });
 
 test('github reads stop at the global budget and keep what arrived', async () => {

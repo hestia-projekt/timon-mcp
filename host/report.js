@@ -11,6 +11,7 @@
  * `next_decision`, and `decide`. The period (`since`) and the emitting
  * scope travel with the marker, so `decide` reloads the briefing that
  * issued it. A marker is read from its object, not from the capped list.
+ * A consumed marker does not take a seat under the kind caps or the 24.
  * `decide` claims that marker before the action and releases the claim if
  * the action throws. The object key itself never leaves sqlite.
  */
@@ -268,6 +269,23 @@ function dropLeadingUnderscore(value) {
 }
 
 /**
+ * `http(s)://`, `ssh://`, `git://`, and `git@host:owner/repo(.git)`.
+ * The whole token goes, before a slash token can leave `ssh://git@` or
+ * `git@host:` behind. A fresh expression each call: a shared `/g` keeps
+ * `lastIndex`.
+ */
+function remotePattern() {
+  return /(?:https?|ssh|git):\/\/\S*|\bgit@[^\s:@]+:[^\s@]*\/[^\s@]*/gi;
+}
+
+/**
+ * @param {string} text
+ */
+function hasRemote(text) {
+  return /(?:https?|ssh|git):\/\//i.test(text) || /\bgit@[^\s:@]+:[^\s@]*\//i.test(text);
+}
+
+/**
  * Removes paths, URLs, ids, secrets, issue numbers, and branch tokens.
  * Commands and titles both pass through here, so a credential is masked once.
  * A plain word pair and a leading underscore are left for the cosmetic pass.
@@ -275,7 +293,7 @@ function dropLeadingUnderscore(value) {
  */
 function stripRemoved(value) {
   const stripped = mapSlashTokens(stripPaths(maskSecrets(value))
-    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(remotePattern(), ' ')
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, ' '), false)
     .replace(/\b[0-9a-f]{7,40}\b/gi, ' ')
     .replace(/\bRefs\s*#\d+\b|\(#\d+\)|#\d+/gi, ' ')
@@ -380,12 +398,13 @@ export function speakCommand(value, max = 80) {
 /**
  * True when a spoken string still carries an id, a SHA, a URL, a branch,
  * an issue number, a leading list marker, or a leading-underscore name.
+ * `ssh://`, `git://`, and `git@host:owner/repo(.git)` count as URLs.
  * @param {string} text
  */
 export function spokenLeak(text) {
   if (typeof text !== 'string' || text === '') return false;
   return /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(text)
-    || /https?:\/\//i.test(text)
+    || hasRemote(text)
     || /\b[0-9a-f]{7,40}\b/i.test(text)
     || hasHiddenSlash(text)
     || /(?:^|[\s«"])\/[A-Za-z0-9._/-]+/.test(text)
@@ -1489,9 +1508,13 @@ export function createVocalReport(options) {
     const filter = scopeFor(args);
     const sinceMs = sinceFor(args, clock);
     const snapshot = await gather(clock, sinceMs, readGithub, filter);
-    const built = buildItems({ ...snapshot, now: clock, sinceMs, filter });
     const rows = listed.all();
     const stored = Array.isArray(rows) ? rows : [];
+    // A consumed marker is already handled. Drop it before kind caps and the
+    // 24 places, or the treated row keeps its seat until the marker expires
+    // and the next point stays hidden.
+    const open = omitConsumed(snapshot, consumedKeys(stored));
+    const built = buildItems({ ...open, now: clock, sinceMs, filter });
     // Scope first, then the caps. Kind caps inside buildItems ignore other
     // scopes. This slice is the same rule for the 24 places. A cut is reported.
     const ranked = built.filter((entry) => inScope(filter, entry));
@@ -1526,6 +1549,55 @@ export function createVocalReport(options) {
       stored,
       clock,
     };
+  }
+
+  /**
+   * Object keys whose marker is already claimed.
+   * @param {{ object_key?: string, consumed?: number }[]} stored
+   */
+  function consumedKeys(stored) {
+    /** @type {Set<string>} */
+    const keys = new Set();
+    for (const row of stored) {
+      if (!row || Number(row.consumed) !== 1 || typeof row.object_key !== 'string' || !row.object_key) continue;
+      keys.add(row.object_key);
+    }
+    return keys;
+  }
+
+  /**
+   * Source rows of consumed markers. Kind caps and the 24-place slice then
+   * see only what is still open. The full snapshot stays available so a
+   * marker can still be read from its object.
+   * @param {object} snapshot
+   * @param {Set<string>} taken
+   */
+  function omitConsumed(snapshot, taken) {
+    if (taken.size === 0) return snapshot;
+    return {
+      ...snapshot,
+      cards: omitKeyed(snapshot.cards, taken, (card) => (isPlain(card) && typeof card.id === 'string' ? `card:${card.id}` : '')),
+      missions: omitKeyed(snapshot.missions, taken, (mission) => (
+        isPlain(mission) && typeof mission.id === 'string' && mission.id ? `mission:${mission.id}` : ''
+      )),
+      tasks: omitKeyed(snapshot.tasks, taken, (task) => (isPlain(task) && typeof task.id === 'string' ? `task:${task.id}` : '')),
+      pulls: omitKeyed(snapshot.pulls, taken, (pull) => (
+        pull && typeof pull.slug === 'string' && Number.isInteger(pull.number) ? `pr:${pull.slug}#${pull.number}` : ''
+      )),
+    };
+  }
+
+  /**
+   * @param {unknown} rows
+   * @param {Set<string>} taken
+   * @param {(row: object) => string} keyOf
+   */
+  function omitKeyed(rows, taken, keyOf) {
+    if (!Array.isArray(rows)) return [];
+    return rows.filter((row) => {
+      const key = keyOf(row);
+      return !key || !taken.has(key);
+    });
   }
 
   /**
