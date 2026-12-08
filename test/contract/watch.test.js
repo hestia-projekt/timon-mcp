@@ -403,6 +403,51 @@ test('an alert emits one signed webhook, and a restart does not emit it again', 
   }
 });
 
+test('a slow webhook does not block the next poll', async (t) => {
+  const receiver = await startHoldingReceiver();
+  t.after(() => {
+    receiver.release();
+    return receiver.close();
+  });
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    env: webhookEnv(receiver.url),
+  });
+  const sub = await staticSubscriber(stack, 'hold');
+  putTask(stack, 'holda00001', 'alpha', 'PENDING', { title: 'First' });
+  putTask(stack, 'holdb00001', 'alpha', 'PENDING', { title: 'Second' });
+  stack.host.ctx.watchEngine.note(sub, {
+    kind: 'project',
+    target: 'alpha',
+    label: '',
+    project: null,
+  }, { on: ['done'], channel: 'webhook' });
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 0);
+  assert.equal(drain(stack, sub).length, 0);
+
+  stack.daemon.tasks.get('holda00001').status = 'DONE';
+  const first = stack.host.pollWatch();
+  await receiver.untilRequested();
+  stack.daemon.tasks.get('holdb00001').status = 'DONE';
+  const second = await Promise.race([
+    stack.host.pollWatch().then(() => 'done'),
+    new Promise((resolve) => { setTimeout(() => resolve('blocked'), 1000); }),
+  ]);
+  assert.equal(second, 'done');
+  const ids = drain(stack, sub).map((event) => event.data.id);
+  assert.deepEqual(ids, ['holda00001', 'holdb00001']);
+
+  const stillHeld = await Promise.race([
+    first.then(() => 'done'),
+    new Promise((resolve) => { setTimeout(() => resolve('held'), 50); }),
+  ]);
+  assert.equal(stillHeld, 'held');
+  receiver.release();
+  await first;
+  assert.equal(receiver.requests.length, 2);
+});
+
 test('a passive launch sends nothing, set_alert pushes once, and clear_alert stops it', async (t) => {
   const receiver = await startReceiver();
   t.after(() => receiver.close());
@@ -3011,6 +3056,64 @@ function holdNextRead(stack) {
  */
 function emitRows(stack) {
   return stack.host.ctx.sql.prepare('SELECT dedup_key, push FROM mcp_watch_emit').all();
+}
+
+async function startHoldingReceiver() {
+  /** @type {Array<{ url: string, body: string, headers: import('node:http').IncomingHttpHeaders }>} */
+  const requests = [];
+  let opened = false;
+  let released = false;
+  /** @type {(value?: unknown) => void} */
+  let open = () => {};
+  const gate = new Promise((resolve) => { open = resolve; });
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push({
+      url: req.url || '',
+      body: Buffer.concat(chunks).toString('utf8'),
+      headers: req.headers,
+    });
+    if (!opened) {
+      opened = true;
+      await gate;
+    }
+    if (!res.writableEnded) {
+      res.writeHead(204);
+      res.end();
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const bound = server.address();
+  if (!bound || typeof bound === 'string') throw new Error('receiver failed to bind');
+  return {
+    url: `http://127.0.0.1:${bound.port}/hooks/watch`,
+    requests,
+    release() {
+      if (released) return;
+      released = true;
+      open();
+    },
+    async untilRequested() {
+      for (let i = 0; i < 100 && requests.length < 1; i += 1) {
+        await new Promise((resolve) => { setTimeout(resolve, 10); });
+      }
+      if (requests.length < 1) throw new Error('the webhook did not start');
+    },
+    close() {
+      if (!released) {
+        released = true;
+        open();
+      }
+      return new Promise((resolve) => {
+        server.close(() => resolve());
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      });
+    },
+  };
 }
 
 async function startReceiver() {
