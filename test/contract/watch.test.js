@@ -1858,6 +1858,182 @@ test('a workspace watch created during a pass does not emit history', async (t) 
   assert.ok(seenTask(stack, bob, 'p47old0000'));
 });
 
+test('fifty slow mission pages stay inside the pass budget and resume unread projects', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'slow');
+  for (let i = 0; i < 50; i += 1) {
+    const slug = `p${String(i).padStart(2, '0')}`;
+    stack.daemon.projects.set(slug, {
+      slug,
+      name: slug,
+      color: '#112233',
+      icon: '/api/uploads/project.png',
+      workspace: 'slow',
+      cwd: `/secret/${slug}`,
+      speech: 'SECRET SPEECH',
+      kind: 'code',
+      status: 'active',
+      last_activity: 10,
+      grepai_watch: true,
+    });
+  }
+  stack.host.ctx.watchEngine.note(sub, { kind: 'workspace', target: 'slow', label: '', project: null }, null);
+
+  const budget = 1200;
+  const wave = 200;
+  let now = 0;
+  /** @type {{ project: string, resolve: (page: unknown) => void }[]} */
+  const pendingReads = [];
+  /** @type {{ resolve: () => void }[]} */
+  const sleeps = [];
+  let open = 0;
+  let maxOpen = 0;
+  stack.host.ctx.watchDirectBudgetMs = budget;
+  stack.host.ctx.watchDirectNow = () => now;
+  stack.host.ctx.watchDirectSleep = () => new Promise((resolve) => {
+    sleeps.push({ resolve });
+  });
+  stack.host.ctx.missions.listPage = (opts) => {
+    open += 1;
+    if (open > maxOpen) maxOpen = open;
+    return new Promise((resolve) => {
+      pendingReads.push({
+        project: typeof opts.project === 'string' ? opts.project : '',
+        resolve,
+      });
+    }).then((page) => {
+      open -= 1;
+      return page;
+    });
+  };
+  const settle = () => new Promise((resolve) => { setImmediate(resolve); });
+  const blank = { rows: [], has_more: false, next_before: '' };
+  async function takeWave() {
+    for (let i = 0; i < 40 && pendingReads.length < 4; i += 1) await settle();
+    assert.equal(pendingReads.length, 4);
+    return pendingReads.splice(0, 4);
+  }
+  function finishWave(batch) {
+    now += wave;
+    for (const item of batch) item.resolve(blank);
+  }
+
+  const poll1 = stack.host.pollWatch();
+  /** @type {string[]} */
+  const finished = [];
+  for (let i = 0; i < 4; i += 1) {
+    const batch = await takeWave();
+    for (const item of batch) finished.push(item.project);
+    finishWave(batch);
+    await settle();
+  }
+  const hung = await takeWave();
+  const hungNames = hung.map((item) => item.project);
+  now = budget;
+  assert.ok(sleeps.length > 0);
+  sleeps[sleeps.length - 1].resolve();
+  const outcome = await Promise.race([
+    poll1.then(() => 'done'),
+    new Promise((resolve) => { setTimeout(() => resolve('blocked'), 1000); }),
+  ]);
+  assert.equal(outcome, 'done');
+  await poll1;
+  assert.equal(finished.length, 16);
+  assert.equal(maxOpen, 4);
+  assert.equal(baselinedFlag(stack, 'workspace', 'slow'), 0);
+  for (const item of hung) item.resolve(blank);
+  await settle();
+  assert.equal(pendingReads.length, 0);
+
+  now = 0;
+  sleeps.length = 0;
+  const poll2 = stack.host.pollWatch();
+  const resumed = await takeWave();
+  assert.deepEqual(resumed.map((item) => item.project), hungNames);
+  for (const name of hungNames) assert.equal(finished.includes(name), false);
+  now = budget;
+  assert.ok(sleeps.length > 0);
+  sleeps[sleeps.length - 1].resolve();
+  const outcome2 = await Promise.race([
+    poll2.then(() => 'done'),
+    new Promise((resolve) => { setTimeout(() => resolve('blocked'), 1000); }),
+  ]);
+  assert.equal(outcome2, 'done');
+  await poll2;
+  for (const item of resumed) item.resolve(blank);
+  assert.equal(maxOpen, 4);
+});
+
+test('watch_until returns within timeout_s while a pass is still reading', async (t) => {
+  const stack = await openStack(t);
+  const sub = await resolveSubscriber({
+    headers: { authorization: `Bearer ${stack.bearer}` },
+  }, stack.host.ctx);
+  assert.equal(typeof sub, 'string');
+  stack.host.ctx.watchEngine.note(sub, { kind: 'project', target: 'alpha', label: '', project: null }, null);
+  /** @type {(page: unknown) => void} */
+  let releasePage = () => {};
+  let applied = false;
+  let started = 0;
+  const gate = new Promise((resolve) => {
+    releasePage = resolve;
+  });
+  t.after(() => releasePage({ rows: [], has_more: false, next_before: '' }));
+  stack.host.ctx.missions.listPage = () => {
+    started += 1;
+    return gate.then((page) => {
+      applied = true;
+      return page;
+    });
+  };
+  const startedAt = Date.now();
+  const waited = await call(stack, 'watch_until', { timeout_s: 5 });
+  const elapsed = Date.now() - startedAt;
+  assert.equal(waited.body.result.isError, false);
+  assert.equal(waited.body.result.structuredContent.timed_out, true);
+  assert.deepEqual(waited.body.result.structuredContent.events, []);
+  assert.equal(started, 1);
+  assert.equal(applied, false);
+  assert.ok(elapsed >= 4500 && elapsed < 9000, `elapsed ${elapsed}`);
+  releasePage({ rows: [], has_more: false, next_before: '' });
+  for (let i = 0; i < 50 && !applied; i += 1) {
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+  }
+  assert.equal(applied, true);
+});
+
+test('a pull request seen while a task is open is announced once when it finishes', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'prwait');
+  const taskId = 'prpending1';
+  putTask(stack, taskId, 'alpha', 'IN_PROGRESS', { title: 'Open review' });
+  showPr(stack.host, taskId);
+  stack.host.ctx.watchEngine.note(sub, { kind: 'project', target: 'alpha', label: '', project: null }, null);
+  await stack.host.pollWatch();
+  assert.deepEqual(prReady(stack.host, sub), []);
+  assert.equal(prSeen(stack.host, taskId), undefined);
+
+  const mid = await reopen(t, stack);
+  showPr(mid, taskId);
+  await mid.pollWatch();
+  assert.deepEqual(prReady(mid, sub), []);
+  assert.equal(prSeen(mid, taskId), undefined);
+
+  stack.daemon.tasks.get(taskId).status = 'DONE';
+  await mid.pollWatch();
+  const ready = prReady(mid, sub);
+  assert.equal(ready.length, 1);
+  assert.equal(ready[0].data.id, taskId);
+  assert.equal(ready[0].data.pr_url, PR_URL);
+
+  const again = await reopen(t, stack);
+  showPr(again, taskId);
+  await again.pollWatch();
+  assert.deepEqual(prReady(again, sub), []);
+  await again.pollWatch();
+  assert.deepEqual(prReady(again, sub), []);
+});
+
 test('a question card past the page cap emits on the next pass', async (t) => {
   const stack = await openStack(t);
   const sub = await staticSubscriber(stack, 'cards');
@@ -2011,6 +2187,42 @@ function seenTask(stack, subscriber, taskId) {
 /**
  * @param {Awaited<ReturnType<typeof openStack>>} stack
  */
+/**
+ * @param {{ ctx: { kanban: { listBoard: () => Promise<unknown[]> } } }} host
+ * @param {string} taskId
+ */
+function showPr(host, taskId) {
+  const board = host.ctx.kanban.listBoard.bind(host.ctx.kanban);
+  host.ctx.kanban.listBoard = async () => {
+    const rows = await board();
+    if (!Array.isArray(rows)) return [];
+    for (const row of rows) {
+      if (row && typeof row === 'object' && row.id === taskId) {
+        /** @type {{ links?: { url: string }[] }} */ (row).links = [{ url: PR_URL }];
+      }
+    }
+    return rows;
+  };
+}
+
+/**
+ * @param {{ ctx: { watchEngine: { take: (sub: string, opts: object) => { events: object[] } } } }} host
+ * @param {string} sub
+ */
+function prReady(host, sub) {
+  return host.ctx.watchEngine.take(sub, {}).events.filter((event) => event.spoken === 'PR prête à relire.');
+}
+
+/**
+ * @param {{ ctx: { sql: { prepare: (sql: string) => { get: (...args: unknown[]) => { status?: string } | undefined } } } }} host
+ * @param {string} taskId
+ */
+function prSeen(host, taskId) {
+  return host.ctx.sql.prepare(
+    `SELECT status FROM mcp_watch_seen WHERE target_kind = 'pr' AND target = ?`,
+  ).get(taskId);
+}
+
 function detailReads(stack) {
   return stack.daemon.requests.filter((row) => row.method === 'GET' && /^\/api\/tasks\/[^/]+$/.test(row.path)).length;
 }

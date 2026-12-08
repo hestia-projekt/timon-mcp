@@ -6,15 +6,16 @@
  * projects. Finished ids in `omitTasks` are left out only while the row is
  * still `DONE` or `FAILED`. Every other matching
  * task row is kept: the board is already in memory, so there is no
- * per-project cap. Missions are read one page per watched project. The
- * page token is kept only when the daemon says `has_more`. A body past the
- * task list ceiling logs `watch board too_large` and leaves the watch
- * unrecorded.
- * Ids missing from those lists are read four at a time, at most
- * `DIRECT_PASS_CAP` per pass. A pass stops at its time budget and does
- * not wait for a read that is still running. The next pass continues
- * further down the list. A late or failed read adds no row, so it cannot
- * become an event. A workflow run is read from that workflow's run list.
+ * per-project cap. A body past the task list ceiling logs `watch board
+ * too_large` and leaves the watch unrecorded.
+ * Ids missing from those lists, and one mission page per project, are
+ * read four at a time inside one shared pass budget. A pass stops at
+ * that budget and does not wait for a read that is still running. The
+ * next pass continues further down the list. A late or failed read adds
+ * no row, so it cannot become an event. The page token is kept only when
+ * the daemon says `has_more`. A project that was not read, or whose page
+ * still has more, stays open. A workflow run is read from that workflow's
+ * run list.
  * Project rows keep a slug and a workspace token. Paths are not copied.
  */
 import { PROJECT_PATTERN } from '../lib/constants.js';
@@ -35,6 +36,7 @@ export function bindWatchSource(ctx, client) {
   const directCursor = { task: 0, mission: 0 };
   /** @type {Map<string, string>} */
   const missionCursor = new Map();
+  const missionRing = { at: 0 };
   /**
    * @param {{ tasks?: boolean, missions?: boolean, projects?: string[], omitTasks?: string[], taskIds?: string[], missionIds?: string[] }} hint
    */
@@ -59,24 +61,16 @@ export function bindWatchSource(ctx, client) {
           }
         }
       }
-      await appendMissing(out.tasks, hint.taskIds, (id) => ctx.kanban.read(id), directCursor, 'task', ctx);
+    }
+    const deadline = directNow(ctx) + directBudgetMs(ctx);
+    if (hint.tasks) {
+      await appendMissing(out.tasks, hint.taskIds, (id) => ctx.kanban.read(id), directCursor, 'task', ctx, deadline);
     }
     if (hint.missions) {
-      /** @type {string[]} */
-      const missionOpen = [];
-      for (const project of projects) {
-        const before = missionCursor.get(project);
-        const page = await readMissionPage(ctx, project, before);
-        appendUnique(out.missions, takeProjects(page.rows, projects, new Set()));
-        if (page.has_more && page.next_before) {
-          missionCursor.set(project, page.next_before);
-          missionOpen.push(project);
-        } else {
-          missionCursor.delete(project);
-        }
-      }
-      out.missionOpen = missionOpen;
-      await appendMissing(out.missions, hint.missionIds, (id) => ctx.missions.detail(id), directCursor, 'mission', ctx);
+      const pages = await readMissionPages(ctx, [...projects], missionCursor, missionRing, deadline);
+      appendUnique(out.missions, pages.rows);
+      out.missionOpen = pages.open;
+      await appendMissing(out.missions, hint.missionIds, (id) => ctx.missions.detail(id), directCursor, 'mission', ctx, deadline);
     }
     return out;
   };
@@ -273,6 +267,85 @@ async function readMissionPage(ctx, project, before) {
 }
 
 /**
+ * One page per project, four at a time, on the pass budget. A page still
+ * running at the deadline is dropped. The ring resumes at the first
+ * project this pass did not finish, unless that head produced nothing,
+ * in which case it moves past the projects this pass started. A project
+ * that was not read, or whose page has more, stays open.
+ * @param {object} ctx
+ * @param {string[]} slugs
+ * @param {Map<string, string>} pageCursor
+ * @param {{ at: number }} ring
+ * @param {number} deadline
+ * @returns {Promise<{ rows: unknown[], open: string[] }>}
+ */
+async function readMissionPages(ctx, slugs, pageCursor, ring, deadline) {
+  /** @type {unknown[]} */
+  const rows = [];
+  /** @type {string[]} */
+  const open = [];
+  const count = slugs.length;
+  if (count === 0) return { rows, open };
+  const wanted = new Set(slugs);
+  const start = mod(Number(ring.at) || 0, count);
+  const ordered = slugs.slice(start).concat(slugs.slice(0, start));
+  /** @type {Set<string>} */
+  const done = new Set();
+  let closed = false;
+  let next = 0;
+  let started = 0;
+  /** @type {Set<Promise<void>>} */
+  const inflight = new Set();
+
+  const launch = () => {
+    while (inflight.size < DIRECT_READS && next < count && directNow(ctx) < deadline) {
+      const project = ordered[next];
+      next += 1;
+      started += 1;
+      const before = pageCursor.get(project);
+      const job = Promise.resolve(readMissionPage(ctx, project, before)).then(
+        (page) => {
+          if (closed || directNow(ctx) > deadline) return;
+          appendUnique(rows, takeProjects(page.rows, wanted, new Set()));
+          done.add(project);
+          if (page.has_more && page.next_before) pageCursor.set(project, page.next_before);
+          else pageCursor.delete(project);
+        },
+        () => {},
+      ).finally(() => {
+        inflight.delete(job);
+      });
+      inflight.add(job);
+    }
+  };
+
+  launch();
+  while (directNow(ctx) < deadline && (inflight.size > 0 || next < count)) {
+    if (inflight.size === 0) {
+      launch();
+      if (inflight.size === 0) break;
+    }
+    const remaining = deadline - directNow(ctx);
+    if (remaining <= 0) break;
+    const waiter = pause(ctx, remaining);
+    const pendingJobs = inflight.size > 0 ? Promise.race(inflight) : waiter.promise;
+    await Promise.race([pendingJobs, waiter.promise]);
+    waiter.cancel();
+    launch();
+  }
+  closed = true;
+
+  let unreadAt = 0;
+  while (unreadAt < count && done.has(ordered[unreadAt])) unreadAt += 1;
+  if (unreadAt === 0 && started > 0) ring.at = mod(start + started, count);
+  else ring.at = mod(start + unreadAt, count);
+  for (const project of slugs) {
+    if (!done.has(project) || pageCursor.has(project)) open.push(project);
+  }
+  return { rows, open };
+}
+
+/**
  * Reads a directly watched id that the list left out.
  * Four reads run at a time, and the pass stops at its budget instead of
  * waiting for a slow one. The cursor moves past what this pass finished,
@@ -284,8 +357,9 @@ async function readMissionPage(ctx, project, before) {
  * @param {{ task: number, mission: number }} cursor
  * @param {'task' | 'mission'} key
  * @param {object} ctx
+ * @param {number} deadline
  */
-async function appendMissing(rows, ids, read, cursor, key, ctx) {
+async function appendMissing(rows, ids, read, cursor, key, ctx, deadline) {
   if (!Array.isArray(ids)) return;
   const have = new Set(rows.map((row) => row && /** @type {{ id?: unknown }} */ (row).id));
   /** @type {string[]} */
@@ -300,7 +374,6 @@ async function appendMissing(rows, ids, read, cursor, key, ctx) {
   if (count === 0) return;
   const start = mod(Number(cursor[key]) || 0, count);
   const ordered = pending.slice(start).concat(pending.slice(0, start));
-  const deadline = directNow(ctx) + directBudgetMs(ctx);
   /** @type {Set<string>} */
   const done = new Set();
   let closed = false;
