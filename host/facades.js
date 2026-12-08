@@ -17,6 +17,7 @@ import {
   PluginMissionError,
   PluginPolicyError,
   PluginTaskError,
+  afterHttpSuccess,
   markEffectUnknown,
 } from './errors.js';
 import {
@@ -817,27 +818,6 @@ function missionBody(input) {
     throw new PluginMissionError('invalid', 'mission is required');
   }
   return { agent, mission };
-}
-
-/**
- * A status this route treats as success means the mutator may already have
- * landed. The body check, a missing id, and the local sqlite insert run in
- * `finish`: a throw is `effectUnknown`, so `decide` keeps the claim and does
- * not call again. Any other status is a known refusal and stays unmarked.
- * `finish` is synchronous.
- * @template T
- * @param {number} status
- * @param {(status: number) => boolean} landed
- * @param {() => T} finish
- * @returns {T}
- */
-function afterHttpSuccess(status, landed, finish) {
-  if (!landed(status)) return finish();
-  try {
-    return finish();
-  } catch (err) {
-    throw markEffectUnknown(err);
-  }
 }
 
 /**

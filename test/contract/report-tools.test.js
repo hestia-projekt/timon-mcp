@@ -132,6 +132,33 @@ test('spoken text drops identifiers on every call', () => {
   assert.deepEqual(speakCommand('cat /etc/passwd'), { text: 'cat', partial: true });
   assert.equal(spokenLeak(speakCommand('git status').text), false);
   assert.equal(speakCommand('git status').partial, false);
+  const relatives = ['~/.ssh/id_rsa', './secret/file', '../secret/file', '~/docs', './.env', '../../etc/passwd'];
+  for (const token of relatives) {
+    assert.equal(spokenLeak(token), true, token);
+    const spoken = speakable(`Livrer ${token} maintenant`);
+    assert.equal(spoken.includes('/'), false, token);
+    assert.equal(spoken.includes('~'), false, token);
+    assert.equal(spokenLeak(spoken), false, token);
+    const command = speakCommand(`cat ${token}`);
+    assert.equal(command.text, 'cat', token);
+    assert.equal(command.partial, true, token);
+    assert.equal(spokenLeak(command.text), false, token);
+  }
+  const branches = ['feature/login', 'bugfix/fix', 'fix/login', 'hotfix/now', 'release/next', 'login/forgot-password'];
+  for (const token of branches) {
+    assert.equal(spokenLeak(token), true, token);
+    const spoken = speakable(`Livrer ${token} maintenant`);
+    assert.equal(spoken, 'Livrer maintenant', token);
+    assert.equal(spokenLeak(spoken), false, token);
+    const command = speakCommand(`git push origin ${token}`);
+    assert.equal(command.text, 'git push origin', token);
+    assert.equal(command.partial, true, token);
+    assert.equal(spokenLeak(command.text), false, token);
+  }
+  assert.equal(speakable('Lire et/ou écrire'), 'Lire et ou écrire');
+  assert.equal(spokenLeak('Lire et/ou écrire'), false);
+  assert.equal(spokenLeak(speakable('Lire et/ou écrire')), false);
+  assert.deepEqual(speakCommand('choisir et/ou continuer'), { text: 'choisir et ou continuer', partial: false });
   const cut = renderSpoken([{
     decision: true,
     handle: 'point-1',
@@ -724,6 +751,37 @@ test('a shortened approval is not offered as allow', async (t) => {
   assert.equal(afterBranch.next.spoken.includes('un, autoriser'), false);
   assert.deepEqual(afterBranch.next.options.map((option) => option.key), ['deux', 'passer']);
   assert.equal(spokenLeak(afterBranch.next.spoken), false);
+});
+
+test('an approval whose command is a relative path does not offer allow', async (t) => {
+  const home = approvalCard('88888888-8888-4888-8888-888888888888', 'beta.reviewer');
+  home.input.command = 'cat ~/.ssh/id_rsa';
+  home.created_at = 1;
+  const dot = approvalCard('99999999-9999-4999-8999-999999999999', 'beta.reviewer');
+  dot.input.command = 'cat ./secret/file';
+  dot.created_at = 2;
+  const parent = approvalCard('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab', 'beta.reviewer');
+  parent.input.command = 'cat ../secret/file';
+  parent.created_at = 3;
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  for (const card of [home, dot, parent]) stack.daemon.permissions.set(card.id, card);
+  const report = await callOk(stack, 'activity_report', { scope: 'global' });
+  const approvals = report.items.filter((item) => item.kind === 'approval');
+  const allows = (item) => item.actions.some((action) => action.arguments?.behavior === 'allow');
+  assert.equal(approvals.length, 3);
+  assert.equal(approvals.every((item) => !allows(item)), true);
+  assert.equal(approvals.every((item) => item.actions.some((action) => action.arguments?.behavior === 'deny')), true);
+  assert.equal(report.spoken.includes('~/.ssh'), false);
+  assert.equal(report.spoken.includes('./secret'), false);
+  assert.equal(report.spoken.includes('../secret'), false);
+  assert.equal(report.spoken.includes('cat'), true);
+  assert.equal(spokenLeak(report.spoken), false);
+  const next = await callOk(stack, 'next_decision', {});
+  assert.equal(next.options.some((option) => option.key === 'un'), false);
+  assert.deepEqual(next.options.map((option) => option.key), ['deux', 'passer']);
+  const refused = await call(stack, 'decide', { handle: next.handle, choice: 'un' });
+  assert.equal(refused.body.result.isError, true);
+  assert.match(refused.body.result.content[0].text, /unknown choice/);
 });
 
 test('next_decision and decide do not call GitHub', async (t) => {
@@ -2310,6 +2368,42 @@ test('a successful spawn whose local insert fails keeps the marker and does not 
   const second = await call(stack, 'decide', {
     handle: item.handle,
     choice: 'lancer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(second.body.result.isError, true);
+  assert.match(second.body.result.content[0].text, /unknown handle/);
+  assert.equal(posts().length, 1);
+});
+
+test('a resolve that returns 200 with an unreadable body is not sent again', async (t) => {
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  const card = questionCard(QUESTION_ID, 'alpha.coder', 'Faut-il livrer ?', ['oui', 'non']);
+  stack.daemon.permissions.set(card.id, card);
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  const item = report.items.find((row) => row.title_spoken === 'Faut-il livrer ?');
+  assert.ok(item);
+  const resolvePath = `/api/permissions/${QUESTION_ID}/resolve`;
+  stack.daemon.failNext({
+    status: 200,
+    method: 'POST',
+    path: resolvePath,
+    body: 'not-json',
+  });
+  const posts = () => stack.daemon.requests.filter((req) => req.method === 'POST' && req.path === resolvePath);
+  const first = await callOk(stack, 'decide', {
+    handle: item.handle,
+    choice: 'un',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(first.spoken, 'L\'action est peut-être partie.');
+  assert.equal(posts().length, 1);
+  const row = stack.host.ctx.sql.prepare('SELECT consumed FROM host_report_handles WHERE handle = ?').get(item.handle);
+  assert.equal(Number(row.consumed), 1);
+  const second = await call(stack, 'decide', {
+    handle: item.handle,
+    choice: 'un',
     scope: 'project',
     slug: 'alpha',
   });

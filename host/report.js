@@ -220,21 +220,30 @@ export function numberWord(n) {
 }
 
 /**
- * Absolute paths go before branch names. `/secret/cwd` would otherwise
- * leave the leading slash and look like a branch `secret/cwd`.
+ * Absolute and relative paths go before branch names. `/secret/cwd` would
+ * otherwise leave the leading slash and look like a branch `secret/cwd`.
+ * `~/…`, `./…`, and `../…` are paths too. A plain pair such as `et/ou` has
+ * none of these prefixes and is left for the branch pass.
  * @param {string} value
  */
 function stripPaths(value) {
-  return value.replace(/(?:^|[\s«"(=])\/[A-Za-z0-9._~/-]+/g, ' ');
+  return value
+    .replace(/(?:^|[\s«"(=])(?:\.\.\/|\.\/|~\/)[A-Za-z0-9._~/-]*/g, ' ')
+    .replace(/(?:^|[\s«"(=])\/[A-Za-z0-9._~/-]+/g, ' ');
 }
 
-/** Known branch prefixes. A plain pair such as `client/serveur` is not one. */
-const BRANCH_PREFIX = /^(?:feat|fix|chore|docs|refactor|test|hotfix|release|timon|codex|claude|dependabot)\//i;
+/**
+ * Known branch prefixes. A plain pair such as `client/serveur` or `et/ou`
+ * is not one. `feature/login` must not match `feat/` alone: the slash is
+ * part of the prefix.
+ */
+const BRANCH_PREFIX = /^(?:feat|feature|fix|bugfix|chore|docs|refactor|test|hotfix|release|timon|codex|claude|dependabot)\//i;
 
 /**
  * A slash token the voice must not read: a known branch prefix, two slashes
- * or more, or a pair that carries a digit, a hyphen, or a dot.
- * `client/serveur` and `CI/CD` are not hidden.
+ * or more, or a pair that carries a digit, a hyphen, or a dot
+ * (`login/forgot-password` looks like a branch). `client/serveur`, `CI/CD`,
+ * and `et/ou` are not hidden.
  * @param {string} token
  */
 function slashTokenHidden(token) {
@@ -405,9 +414,19 @@ export function speakCommand(value, max = 80) {
 }
 
 /**
- * True when a spoken string still carries an id, a SHA, a URL, a branch,
+ * Absolute `/…` and relative `~/…`, `./…`, `../…`. A fresh test each call.
+ * @param {string} text
+ */
+function hasPath(text) {
+  return /(?:^|[\s«"(=])\/[A-Za-z0-9._~/-]+/.test(text)
+    || /(?:^|[\s«"(=])(?:\.\.\/|\.\/|~\/)/.test(text);
+}
+
+/**
+ * True when a spoken string still carries an id, a SHA, a URL, a path, a branch,
  * an issue number, a leading list marker, or a leading-underscore name.
  * `ssh://`, `git://`, and `git@host:owner/repo(.git)` count as URLs.
+ * `~/…`, `./…`, `../…`, and a prefixed or hyphenated branch count too.
  * @param {string} text
  */
 export function spokenLeak(text) {
@@ -416,7 +435,7 @@ export function spokenLeak(text) {
     || hasRemote(text)
     || /\b[0-9a-f]{7,40}\b/i.test(text)
     || hasHiddenSlash(text)
-    || /(?:^|[\s«"])\/[A-Za-z0-9._/-]+/.test(text)
+    || hasPath(text)
     || /#\d+/.test(text)
     || /\bRefs\s*#\d+\b/i.test(text)
     || /(^|[\s«"(])_[A-Za-z][A-Za-z0-9_]*/.test(text)

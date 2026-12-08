@@ -23,6 +23,27 @@ export function isEffectUnknown(err) {
   return Boolean(err && typeof err === 'object' && /** @type {{ effectUnknown?: boolean }} */ (err).effectUnknown === true);
 }
 
+/**
+ * A status this route treats as success means the mutator may already have
+ * landed. The body check and anything after it run in `finish`: a throw is
+ * `effectUnknown`, so `decide` keeps the claim and does not call again. Any
+ * other status is a known refusal and stays unmarked. `finish` is synchronous.
+ * One envelope for every mutator `decide` can reach.
+ * @template T
+ * @param {number} status
+ * @param {(status: number) => boolean} landed
+ * @param {() => T} finish
+ * @returns {T}
+ */
+export function afterHttpSuccess(status, landed, finish) {
+  if (!landed(status)) return finish();
+  try {
+    return finish();
+  } catch (err) {
+    throw markEffectUnknown(err);
+  }
+}
+
 export class PluginMissionError extends Error {
   /**
    * @param {string} code

@@ -27,6 +27,7 @@ import {
   DaemonCallError,
   DaemonRouteError,
   PluginMissionError,
+  afterHttpSuccess,
   markEffectUnknown,
 } from './errors.js';
 import { CARD_ID } from './permissions.js';
@@ -204,14 +205,18 @@ export function createDecisions(options) {
       throw markEffectUnknown(transport(err));
     }
     if (result.status === 404) throw new PluginMissionError('card_not_found', 'card not found');
-    const status = outcomeOf(kind, sentBehavior, sentCancel, result);
-    if (!status) throw new PluginMissionError('failed', 'daemon refused the decision');
-    try {
-      insert.run(id, kind, status, decidedBy, relay, now());
-    } catch {
-      log(`decision record failed id=${id}`);
-    }
-    return { id, type: kind, status };
+    // 200 may already have applied the card. A body we cannot read is not a
+    // known refusal: keep the claim. Any other status still is.
+    return afterHttpSuccess(result.status, (status) => status === 200, () => {
+      const status = outcomeOf(kind, sentBehavior, sentCancel, result);
+      if (!status) throw new PluginMissionError('failed', 'daemon refused the decision');
+      try {
+        insert.run(id, kind, status, decidedBy, relay, now());
+      } catch {
+        log(`decision record failed id=${id}`);
+      }
+      return { id, type: kind, status };
+    });
   }
 
   return {
