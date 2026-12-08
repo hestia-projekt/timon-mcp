@@ -221,11 +221,19 @@ export const MISSION_TOOLS = [
      */
     async run(ctx, args) {
       const missionId = await ctx.missions.spawn({ agent: args.agent, mission: args.message });
-      const mission = await ctx.missions.detail(missionId);
+      // A failed read must still return the id, so the watch is recorded
+      // and the caller can follow the mission that is already running.
+      let status = 'running';
+      try {
+        const mission = await ctx.missions.detail(missionId);
+        if (mission && typeof mission.status === 'string' && mission.status) status = mission.status;
+      } catch {
+        /* the spawn already succeeded */
+      }
       return {
         mission_id: missionId,
         agent: args.agent,
-        status: mission.status ?? 'running',
+        status,
       };
     },
   },

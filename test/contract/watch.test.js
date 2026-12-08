@@ -48,6 +48,54 @@ test('a launch on the standalone host registers a watch for that caller', async 
   assert.equal(listed.text.includes(SECRET_DESCRIPTION), false);
 });
 
+test('a launch still registers a watch when the follow-up read fails', async (t) => {
+  const stack = await openStack(t);
+  const read = stack.host.ctx.missions.get.bind(stack.host.ctx.missions);
+  stack.host.ctx.missions.get = async () => {
+    throw new Error('read failed');
+  };
+  t.after(() => {
+    stack.host.ctx.missions.get = read;
+  });
+  const asked = await call(stack, 'ask_main', { message: 'réponds OK et termine' });
+  assert.equal(asked.body.result.isError, false);
+  const missionId = asked.body.result.structuredContent.mission_id;
+  assert.equal(typeof missionId, 'string');
+  assert.equal(missionId.length > 0, true);
+  const listed = await call(stack, 'list_watches', {});
+  const watches = listed.body.result.structuredContent.watches;
+  assert.equal(watches.some((row) => row.kind === 'mission' && row.id === missionId), true);
+
+  stack.host.ctx.missions.get = read;
+  const detail = stack.host.ctx.missions.detail.bind(stack.host.ctx.missions);
+  stack.host.ctx.missions.detail = async () => {
+    throw new Error('read failed');
+  };
+  t.after(() => {
+    stack.host.ctx.missions.detail = detail;
+  });
+  const launched = await call(stack, 'launch_mission', { agent: 'alpha.coder', message: 'ship it' });
+  assert.equal(launched.body.result.isError, false);
+  const second = launched.body.result.structuredContent.mission_id;
+  assert.equal(typeof second, 'string');
+  assert.equal(second === missionId, false);
+  const again = await call(stack, 'list_watches', {});
+  assert.equal(again.body.result.structuredContent.watches.some((row) => row.kind === 'mission' && row.id === second), true);
+
+  const bearer = 'daemon-launch-read';
+  const opened = await createFakeCtx({ secrets: { [BEARER_SECRET]: bearer } });
+  t.after(() => opened.close());
+  apply(opened.ctx);
+  opened.ctx.missions.get = async () => {
+    throw new Error('read failed');
+  };
+  const daemonAsked = await daemonCall(opened, 'ask_main', { message: 'bonjour' }, bearer);
+  assert.equal(daemonAsked.body.result.isError, false);
+  const daemonId = daemonAsked.body.result.structuredContent.mission_id;
+  const daemonListed = await daemonCall(opened, 'list_watches', {}, bearer);
+  assert.equal(daemonListed.body.result.structuredContent.watches.some((row) => row.kind === 'mission' && row.id === daemonId), true);
+});
+
 test('DONE and BLOCKED are spoken once, and the next call carries them once', async (t) => {
   const stack = await openStack(t);
   const created = await call(stack, 'add_task', {
@@ -1631,6 +1679,40 @@ test('a pull request added after a terminal baseline emits once', async (t) => {
   assert.equal(ready[0].data.pr_url, PR_URL);
   await stack.host.pollWatch();
   assert.equal(drain(stack, sub).length, 0);
+});
+
+test('a pull request added before the first detail read emits once', async (t) => {
+  const stack = await openStack(t);
+  const sub = await staticSubscriber(stack, 'prlate');
+  const cap = DETAIL_CAP;
+  /** @type {string[]} */
+  const ids = [];
+  for (let i = 0; i <= cap; i += 1) {
+    const id = `p${String(i).padStart(4, '0')}`;
+    ids.push(id);
+    putTask(stack, id, 'alpha', 'DONE', { title: `Late ${i}`, created_at: i, done_comment: null });
+  }
+  stack.host.ctx.watchEngine.note(sub, { kind: 'project', target: 'alpha', label: '', project: null }, null);
+  await stack.host.pollWatch();
+  assert.equal(baselinedFlag(stack, 'project', 'alpha'), 1);
+  assert.equal(drain(stack, sub).length, 0);
+  const last = ids[ids.length - 1];
+  const held = prSeen(stack.host, last);
+  assert.equal(String(held && held.status).startsWith('open:'), true);
+
+  const row = stack.daemon.tasks.get(last);
+  row.done_comment = `see ${PR_URL}`;
+  row.updated_at = 9000;
+  /** @type {object[]} */
+  const ready = [];
+  for (let i = 0; i < 3 && ready.length === 0; i += 1) {
+    await stack.host.pollWatch();
+    ready.push(...drain(stack, sub).filter((event) => event.spoken === 'PR prête à relire.'));
+  }
+  assert.deepEqual(ready.map((event) => event.data.id), [last]);
+  assert.equal(ready[0].data.pr_url, PR_URL);
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, sub).filter((event) => event.spoken === 'PR prête à relire.').length, 0);
 });
 
 test('a workflow run past the detail cap emits on the next pass', async (t) => {
