@@ -18,7 +18,8 @@ import {
   PluginPolicyError,
   PluginTaskError,
   afterHttpSuccess,
-  markEffectUnknown,
+  carrySent,
+  throwMutatorFailure,
 } from './errors.js';
 import {
   DIRECT_FROM_AGENT,
@@ -162,7 +163,7 @@ export function createMissionFacade(deps) {
       try {
         result = await callMission(() => client.request('POST', '/api/missions', body));
       } catch (err) {
-        throw markEffectUnknown(err);
+        throwMutatorFailure(err);
       }
       return afterHttpSuccess(result.status, (status) => status === 201 || status === 200, () => {
         if ((result.status !== 201 && result.status !== 200) || !result.json || typeof result.json !== 'object') {
@@ -305,7 +306,7 @@ export function createMissionFacade(deps) {
       try {
         result = await callMission(() => client.request('DELETE', `/api/missions/${id}`));
       } catch (err) {
-        throw markEffectUnknown(err);
+        throwMutatorFailure(err);
       }
       if (result.status === 404) throw new PluginMissionError('stop_missed', 'The mission is not running.');
       return afterHttpSuccess(result.status, (status) => status === 200, () => {
@@ -587,7 +588,7 @@ export function createTaskFacade(deps) {
       try {
         result = await callTask(() => client.request('PUT', `/api/tasks/${id}`, body));
       } catch (err) {
-        throw markEffectUnknown(err);
+        throwMutatorFailure(err);
       }
       return afterHttpSuccess(result.status, (status) => status === 200, () => taskFromResult(id, result, 200));
     },
@@ -1141,7 +1142,7 @@ async function deliverSend(client, id, text) {
   try {
     result = await callMission(() => client.request('POST', `/api/agents/${id}/send`, { input: text }));
   } catch (err) {
-    throw markEffectUnknown(err);
+    throwMutatorFailure(err);
   }
   return afterHttpSuccess(result.status, (status) => status === 200, () => {
     if (result.status === 200 && isPlain(result.json) && result.json.ok === true) {
@@ -1614,21 +1615,21 @@ async function callTask(run) {
  * @param {unknown} err
  */
 function asMissionTransport(err) {
-  if (err instanceof PluginMissionError || err instanceof PluginPolicyError) return err;
-  if (err instanceof DaemonCallError) return new PluginMissionError('failed', 'daemon is unreachable');
+  if (err instanceof PluginMissionError || err instanceof PluginPolicyError) return carrySent(err, err);
+  if (err instanceof DaemonCallError) return carrySent(err, new PluginMissionError('failed', 'daemon is unreachable'));
   if (err instanceof DaemonRouteError) return new PluginMissionError('failed', 'daemon route is not allowed');
-  return new PluginMissionError('failed', clipped(err));
+  return carrySent(err, new PluginMissionError('failed', clipped(err)));
 }
 
 /**
  * @param {unknown} err
  */
 function asTaskTransport(err) {
-  if (err instanceof PluginTaskError || err instanceof PluginPolicyError) return err;
+  if (err instanceof PluginTaskError || err instanceof PluginPolicyError) return carrySent(err, err);
   if (err instanceof DaemonBodyError) return new PluginTaskError('too_large', TASK_LIST_TOO_LARGE);
-  if (err instanceof DaemonCallError) return new PluginTaskError('invalid', 'daemon is unreachable');
+  if (err instanceof DaemonCallError) return carrySent(err, new PluginTaskError('invalid', 'daemon is unreachable'));
   if (err instanceof DaemonRouteError) return new PluginTaskError('invalid', 'daemon route is not allowed');
-  return new PluginTaskError('invalid', clipped(err));
+  return carrySent(err, new PluginTaskError('invalid', clipped(err)));
 }
 
 /**

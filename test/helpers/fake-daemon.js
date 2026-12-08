@@ -41,6 +41,8 @@ export async function startFakeDaemon(options) {
   const messages = [];
   /** @type {{ status: number, body?: unknown, redirect?: boolean, search?: string, path?: string } | null} */
   let failNext = null;
+  /** Pathname whose response is followed by closing the listener. One shot. */
+  let closeAfterPath = '';
   /** Chat page used for `?tail=`. `null` keeps the built-in short page. */
   /** @type {Array<Record<string, unknown>> | null} */
   let chatEvents = null;
@@ -510,6 +512,15 @@ export async function startFakeDaemon(options) {
       // Release 0.1.8 `mePayload`: the address is on `user`. The host may
       // keep `user.id` and must drop everything else.
       send(res, 200, fakeMe(accountUser));
+      if (closeAfterPath === '/api/auth/me') {
+        closeAfterPath = '';
+        // Stop accepting before this socket dies, so the next request cannot
+        // reuse it and is refused instead of reset.
+        void shut();
+        res.on('finish', () => {
+          req.socket.destroy();
+        });
+      }
       return;
     }
     if (method === 'POST' && url.pathname.startsWith('/api/permissions/') && url.pathname.endsWith('/resolve')) {
@@ -555,6 +566,24 @@ export async function startFakeDaemon(options) {
     server.listen(0, '127.0.0.1', resolve);
   });
   const bound = server.address();
+  /** @type {Promise<void> | null} */
+  let closing = null;
+  /**
+   * Stops accepting. A second call shares the same close.
+   * @returns {Promise<void>}
+   */
+  function shut() {
+    if (!server.listening) return Promise.resolve();
+    if (!closing) {
+      closing = new Promise((resolve) => {
+        server.close(() => {
+          closing = null;
+          resolve();
+        });
+      });
+    }
+    return closing;
+  }
   if (!bound || typeof bound === 'string') {
     server.close();
     throw new Error('fake daemon failed to bind');
@@ -687,6 +716,29 @@ export async function startFakeDaemon(options) {
       return new Promise((resolve) => {
         server.close(() => resolve());
         if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      });
+    },
+    /**
+     * After the next `GET /api/auth/me` response, stop accepting. The following
+     * client call, still in the same `decide`, is `ECONNREFUSED`.
+     */
+    closeAfterAuth() { closeAfterPath = '/api/auth/me'; },
+    /**
+     * Stops accepting connections. The next client call is `ECONNREFUSED`.
+     * `listen()` binds the same port again.
+     */
+    unlisten() {
+      return shut();
+    },
+    async listen() {
+      await shut();
+      await new Promise((resolve, reject) => {
+        const onError = (err) => reject(err);
+        server.once('error', onError);
+        server.listen(bound.port, '127.0.0.1', () => {
+          server.removeListener('error', onError);
+          resolve();
+        });
       });
     },
   };

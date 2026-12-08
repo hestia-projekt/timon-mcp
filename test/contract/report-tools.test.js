@@ -25,6 +25,7 @@ import {
   GITHUB_SENTENCE,
   ITEM_CAP,
   MISSION_UNREAD,
+  PROJECT_UNREAD,
   PULL_UNREAD,
   REPORT_TTL_MS,
   TASK_UNREAD,
@@ -575,15 +576,30 @@ test('github staying silent still returns the briefing', async (t) => {
   assert.match(badSlug.body.result.content[0].text, /slug is invalid/);
 });
 
-test('an unreachable daemon is an error and not an invented briefing', async (t) => {
-  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
-  stack.daemon.failNext({ status: 500, path: '/api/projects' });
-  const failed = await call(stack, 'activity_report', { scope: 'global' });
-  assert.equal(failed.body.result.isError, true);
-  assert.match(failed.body.result.content[0].text, /daemon is unreachable/);
-  assert.equal(failed.body.result.content[0].text.includes('Voici le bilan'), false);
-  const recovered = await callOk(stack, 'activity_report', { scope: 'global' });
-  assert.match(recovered.spoken, /Voici le bilan/);
+test('an unreadable project list stays an omission and the briefing continues', async (t) => {
+  const modes = [
+    { name: '500', fail: { status: 500, method: 'GET', path: '/api/projects' } },
+    { name: 'drop', fail: { drop: true, method: 'GET', path: '/api/projects' } },
+    { name: 'body', fail: { status: 200, method: 'GET', path: '/api/projects', body: { error: 'nope' } } },
+  ];
+  const scopes = [
+    { name: 'global', args: { scope: 'global' } },
+    { name: 'project', args: { scope: 'project', slug: 'alpha' } },
+  ];
+  for (const mode of modes) {
+    for (const scope of scopes) {
+      const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+      stack.daemon.tasks.set('projread1', pendingTask('projread1', 'Tâche malgré les projets'));
+      stack.daemon.failNext(mode.fail);
+      const report = await callOk(stack, 'activity_report', scope.args);
+      const label = `${mode.name} ${scope.name}`;
+      assert.equal(report.spoken.includes(PROJECT_UNREAD), true, label);
+      assert.equal(report.omissions.some((row) => row.source === 'projects' && row.spoken === PROJECT_UNREAD), true, label);
+      assert.equal(report.items.some((item) => item.title_spoken === 'Tâche malgré les projets'), true, label);
+      assert.equal(spokenLeak(report.spoken), false, label);
+      assert.equal(JSON.stringify(stack.logs).includes('report project list is unreadable'), true, label);
+    }
+  }
 });
 
 test('a free-text question and a multi-question form stay speakable', async (t) => {
@@ -1090,6 +1106,29 @@ test('a full pull-request page is said aloud for the project in scope', async (t
   assert.equal(spokenLeak(report.spoken), false);
 });
 
+test('a failed card read stays an omission and the briefing continues', async (t) => {
+  const modes = [
+    { name: '500', prepare: (daemon) => daemon.failNext({ status: 500, method: 'GET', path: '/api/permissions' }) },
+    { name: 'drop', prepare: (daemon) => daemon.failNext({ drop: true, method: 'GET', path: '/api/permissions' }) },
+    { name: 'body', prepare: (daemon) => daemon.setPermissionsRaw('not-json') },
+  ];
+  for (const mode of modes) {
+    const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+    const card = questionCard(QUESTION_ID, 'alpha.coder', 'Question absente', ['oui', 'non']);
+    stack.daemon.permissions.set(card.id, card);
+    stack.daemon.tasks.set('cardbeside1', pendingTask('cardbeside1', 'Tâche à côté des cartes'));
+    mode.prepare(stack.daemon);
+    const report = await callOk(stack, 'activity_report', { scope: 'global' });
+    assert.equal(report.spoken.includes(CARD_UNREAD), true, mode.name);
+    assert.equal(report.omissions.some((row) => row.source === 'cards' && row.spoken === CARD_UNREAD), true, mode.name);
+    assert.equal(report.items.some((item) => item.kind === 'question'), false, mode.name);
+    assert.equal(report.items.some((item) => item.kind === 'approval'), false, mode.name);
+    assert.equal(report.items.some((item) => item.title_spoken === 'Tâche à côté des cartes'), true, mode.name);
+    assert.equal(spokenLeak(report.spoken), false, mode.name);
+    assert.equal(JSON.stringify(stack.logs).includes('report card list is unreadable'), true, mode.name);
+  }
+});
+
 test('an unreadable card list is said aloud and the rest of the briefing remains', async (t) => {
   const stack = await openStack(t, {
     github: async () => ({ pulls: [], unavailable: false }),
@@ -1377,6 +1416,26 @@ test('an assignment or a flag value stays out of spoken text and titles', async 
   }
 });
 
+test('a failed task read stays an omission and the briefing continues', async (t) => {
+  const modes = [
+    { name: '500', fail: { status: 500, method: 'GET', path: '/api/tasks' } },
+    { name: 'drop', fail: { drop: true, method: 'GET', path: '/api/tasks' } },
+    { name: 'body', fail: { status: 200, method: 'GET', path: '/api/tasks', body: { error: 'nope' } } },
+  ];
+  for (const mode of modes) {
+    const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+    stack.daemon.tasks.set('taskread1', pendingTask('taskread1', 'Tâche encore lisible'));
+    stack.daemon.failNext(mode.fail);
+    const report = await callOk(stack, 'activity_report', { scope: 'global' });
+    assert.equal(report.spoken.includes(TASK_UNREAD.BLOCKED), true, mode.name);
+    assert.equal(report.spoken.includes(TASK_UNREAD.PENDING), false, mode.name);
+    assert.equal(report.omissions.some((row) => row.status === 'BLOCKED' && row.spoken === TASK_UNREAD.BLOCKED), true, mode.name);
+    assert.equal(report.items.some((item) => item.title_spoken === 'Tâche encore lisible'), true, mode.name);
+    assert.equal(spokenLeak(report.spoken), false, mode.name);
+    assert.equal(JSON.stringify(stack.logs).includes('report task list is unreadable'), true, mode.name);
+  }
+});
+
 test('an unread task list is said aloud and returned in the data', async (t) => {
   const stack = await openStack(t, {
     github: async () => ({ pulls: [], unavailable: false }),
@@ -1411,6 +1470,36 @@ test('an unread task list is said aloud and returned in the data', async (t) => 
   assert.equal(report.items.some((item) => item.title_spoken === 'Toujours lisible'), true);
   assert.equal(spokenLeak(report.spoken), false);
   assert.equal(JSON.stringify(stack.logs).includes('report task list is too large'), true);
+});
+
+test('a failed mission read stays an omission and the briefing continues', async (t) => {
+  const search = '?status=failed&limit=100';
+  const modes = [
+    { name: '500', fail: { status: 500, method: 'GET', path: '/api/missions', search } },
+    { name: 'drop', fail: { drop: true, method: 'GET', path: '/api/missions', search } },
+    { name: 'body', fail: { status: 200, method: 'GET', path: '/api/missions', search, body: { error: 'nope' } } },
+  ];
+  for (const mode of modes) {
+    const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+    stack.daemon.missions.set('runread1', {
+      id: 'runread1',
+      agent_name: 'alpha.coder',
+      status: 'running',
+      title: 'Mission encore lisible',
+      started_at: Date.now(),
+      ended_at: null,
+      running: true,
+    });
+    stack.daemon.tasks.set('taskbeside1', pendingTask('taskbeside1', 'Tâche à côté des missions'));
+    stack.daemon.failNext(mode.fail);
+    const report = await callOk(stack, 'activity_report', { scope: 'global' });
+    assert.equal(report.spoken.includes(MISSION_UNREAD.failed), true, mode.name);
+    assert.equal(report.spoken.includes(MISSION_UNREAD.running), false, mode.name);
+    assert.equal(report.items.some((item) => item.title_spoken === 'Mission encore lisible'), true, mode.name);
+    assert.equal(report.items.some((item) => item.title_spoken === 'Tâche à côté des missions'), true, mode.name);
+    assert.equal(report.omissions.some((row) => row.source === 'missions' && row.status === 'failed'), true, mode.name);
+    assert.equal(spokenLeak(report.spoken), false, mode.name);
+  }
 });
 
 test('one unreadable mission status stays an omission and the briefing continues', async (t) => {
@@ -2431,7 +2520,10 @@ test('a follow-up read failure keeps the completed action', async (t) => {
     await new Promise((resolve) => setTimeout(resolve, 15));
   }
   assert.equal(posts().length, 1);
-  stack.daemon.failNext({ status: 500, method: 'GET', path: '/api/projects', body: { error: 'failed' } });
+  // A 500, a drop, or an unreadable body is an omission and the next decision
+  // still loads. A policy refusal is not that omission: the follow-up throws,
+  // the claim stays, and the sentence says the next point could not be read.
+  stack.daemon.failNext({ status: 403, method: 'GET', path: '/api/tasks', body: { error: 'denied' } });
   releaseHold();
   const done = await pending;
   assert.equal(done.body.result.isError, false, done.text);
@@ -2444,6 +2536,32 @@ test('a follow-up read failure keeps the completed action', async (t) => {
   assert.equal(second.body.result.isError, true);
   assert.match(second.body.result.content[0].text, /unknown handle/);
   assert.equal(posts().length, 1);
+});
+
+test('a refused connection releases the marker and decide can run again', async (t) => {
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  const card = questionCard(QUESTION_ID, 'alpha.coder', 'Faut-il livrer ?', ['oui', 'non']);
+  stack.daemon.permissions.set(card.id, card);
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  const item = report.items.find((row) => row.title_spoken === 'Faut-il livrer ?');
+  assert.ok(item);
+  const resolvePath = `/api/permissions/${QUESTION_ID}/resolve`;
+  stack.daemon.closeAfterAuth();
+  let failed;
+  try {
+    failed = await call(stack, 'decide', { handle: item.handle, choice: 'un', scope: 'project', slug: 'alpha' });
+  } finally {
+    await stack.daemon.listen();
+  }
+  assert.equal(failed.body.result.isError, true);
+  assert.match(failed.body.result.content[0].text, /daemon is unreachable/);
+  assert.equal(failed.body.result.content[0].text.includes('peut-être'), false);
+  const row = stack.host.ctx.sql.prepare('SELECT consumed FROM host_report_handles WHERE handle = ?').get(item.handle);
+  assert.equal(Number(row.consumed), 0);
+  const retried = await callOk(stack, 'decide', { handle: item.handle, choice: 'un', scope: 'project', slug: 'alpha' });
+  assert.equal(retried.spoken, 'C\'est répondu.');
+  const posts = stack.daemon.requests.filter((req) => req.method === 'POST' && req.path === resolvePath);
+  assert.equal(posts.length, 1);
 });
 
 test('a failed decide releases the marker', async (t) => {
@@ -2701,6 +2819,25 @@ function secretCases() {
  * @param {string} text
  * @param {string[]} labels
  */
+/**
+ * @param {string} id
+ * @param {string} title
+ */
+function pendingTask(id, title) {
+  return {
+    id,
+    title,
+    status: 'PENDING',
+    agent_name: 'alpha.coder',
+    project: 'alpha',
+    type: 'code',
+    priority: 1,
+    deps: '[]',
+    created_at: 1,
+    updated_at: 1,
+  };
+}
+
 function questionCard(id, agent, text, labels) {
   return {
     id,

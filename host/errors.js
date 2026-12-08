@@ -17,6 +17,42 @@ export function markEffectUnknown(err) {
 }
 
 /**
+ * True when this attempt may already have left the machine and no response
+ * came back. A route refusal, an unreadable token, and a refused connection
+ * stay false: nothing was sent.
+ * @param {unknown} err
+ */
+export function requestSent(err) {
+  return Boolean(err && typeof err === 'object' && /** @type {{ sent?: boolean }} */ (err).sent === true);
+}
+
+/**
+ * Copies `sent` onto the error the facade shows. The original is not returned.
+ * @template {Error} T
+ * @param {unknown} err
+ * @param {T} out
+ * @returns {T}
+ */
+export function carrySent(err, out) {
+  if (requestSent(err) && out && typeof out === 'object') {
+    /** @type {{ sent?: boolean }} */ (out).sent = true;
+  }
+  return out;
+}
+
+/**
+ * A throw from the mutator call. Keep the claim only when the request may
+ * already have left and no response came back. Anything raised before
+ * `fetch` obtained a response stays unmarked, so `decide` can run it again.
+ * A success response whose body then fails is marked by `afterHttpSuccess`.
+ * @param {unknown} err
+ */
+export function throwMutatorFailure(err) {
+  if (requestSent(err)) throw markEffectUnknown(err);
+  throw err;
+}
+
+/**
  * @param {unknown} err
  */
 export function isEffectUnknown(err) {
@@ -99,12 +135,20 @@ export class DaemonRouteError extends Error {
   }
 }
 
-/** The daemon could not be called. The message is fixed and carries no secret. */
+/**
+ * The daemon could not be called. The message is fixed and carries no secret.
+ * `sent` is true only when the bytes may already have left and no response
+ * came back. A refused connection is false.
+ */
 export class DaemonCallError extends Error {
-  constructor() {
+  /**
+   * @param {boolean} [sent]
+   */
+  constructor(sent = false) {
     super('daemon is unreachable');
     this.name = 'DaemonCallError';
     this.code = 'unreachable';
+    this.sent = sent === true;
   }
 }
 

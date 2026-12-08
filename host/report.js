@@ -3,8 +3,8 @@
  *
  * The host reads missions, tasks, projects, and waiting cards through the
  * closed daemon client, and open pull requests through `gh`. A failure to
- * reach GitHub does not drop the briefing. Paths, tokens, and message
- * bodies are not logged and are not copied into `spoken`.
+ * read one source, or to reach GitHub, does not drop the briefing. Paths,
+ * tokens, and message bodies are not logged and are not copied into `spoken`.
  *
  * Handles (`point-1`) are remembered in sqlite for a short session so the
  * same object keeps the same marker across `activity_report`,
@@ -17,11 +17,12 @@
  * that memory, `decide` uses the stored row. A marker is read from its
  * object, not from the capped list.
  * A consumed marker does not take a seat under the kind caps or the 24.
- * `decide` claims that marker before the action. The claim is released only
- * when the failure happens before the mutator. Once that call has returned,
- * a later read that fails keeps the marker consumed and answers with a
- * warning and the produced id when there is one. An exception from the
- * mutator keeps the claim and says the action may already have started.
+ * `decide` claims that marker before the action. The claim is released when
+ * the failure is raised before `fetch` has a response: a refused route, an
+ * unreadable token, or a refused connection. A success response followed by
+ * a failure, or a cut after the request was sent, keeps the claim. Once
+ * that call has returned, a later read that fails keeps the marker consumed
+ * and answers with a warning and the produced id when there is one.
  * The object key itself never leaves sqlite.
  */
 import { spawn } from 'node:child_process';
@@ -86,8 +87,11 @@ export const MISSION_UNREAD = Object.freeze({
   terminated: 'Les missions terminées n\'ont pas toutes été lues.',
 });
 
-/** Spoken when `GET /api/permissions` is past the byte cap. */
+/** Spoken when `GET /api/permissions` cannot be read. Questions and approvals are that list. */
 export const CARD_UNREAD = 'Les demandes en attente n\'ont pas pu être lues.';
+
+/** Spoken when `GET /api/projects` cannot be read. The other sources still return. */
+export const PROJECT_UNREAD = 'Les projets n\'ont pas pu être lus.';
 
 /** Spoken when a repository returns as many pull requests as `gh` was asked for. */
 export const PULL_UNREAD = 'Certaines demandes de fusion n\'ont pas toutes été lues.';
@@ -707,7 +711,14 @@ export function buildItems(input) {
    */
   function project(slug) {
     if (!slug) return undefined;
-    return projects.get(slug);
+    const found = projects.get(slug);
+    if (found) return found;
+    // The list itself failed. Keep the slug so the other sources still match
+    // a project scope. The name is the same fallback a row without a name uses.
+    if (input.projectsUnread === true && isProject(slug)) {
+      return { slug, name: 'ce projet', workspace: null };
+    }
+    return undefined;
   }
 
   for (const card of input.cards) {
@@ -857,6 +868,7 @@ function snapshotOf(snapshot, objectKey) {
   if (!snapshot || typeof objectKey !== 'string' || !objectKey) return null;
   const base = {
     projects: snapshot.projects,
+    projectsUnread: snapshot.projectsUnread === true,
     missions: [],
     tasks: [],
     cards: [],
@@ -933,6 +945,7 @@ function storedPullSnapshot(loaded, row) {
   const snapshot = loaded && loaded.snapshot ? loaded.snapshot : {};
   return {
     projects: snapshot.projects,
+    projectsUnread: snapshot.projectsUnread === true,
     missions: [],
     tasks: [],
     cards: [],
@@ -1720,7 +1733,8 @@ export function createVocalReport(options) {
    * @param {ReturnType<typeof parseScope>} filter
    */
   async function gather(clock, sinceMs, readGithub, filter) {
-    const projects = await loadProjects(options.client);
+    const projectResult = await loadProjects(options.client, log);
+    const projects = projectResult.projects;
     // Other scopes must not spend the shared GitHub budget before this one.
     const githubProjects = projects.filter((project) => inScope(filter, {
       project: project.slug,
@@ -1770,7 +1784,14 @@ export function createVocalReport(options) {
       projects: projects.map(({ slug, name, workspace }) => ({ slug, name, workspace })),
       missions: missionResult.rows,
       tasks: taskResult.rows,
-      omissions: [...missionResult.omissions, ...taskResult.omissions, ...cardResult.omissions, ...pullOmissions],
+      omissions: [
+        ...(projectResult.unavailable ? [{ source: 'projects', spoken: PROJECT_UNREAD }] : []),
+        ...missionResult.omissions,
+        ...taskResult.omissions,
+        ...cardResult.omissions,
+        ...pullOmissions,
+      ],
+      projectsUnread: projectResult.unavailable === true,
       cards: cardResult.cards,
       pulls,
       note,
@@ -1975,17 +1996,21 @@ function resultSentence(result, choice) {
 
 /**
  * @param {{ request: Function }} client
+ * @param {(message: string) => void} log
+ * @returns {Promise<{ projects: { slug: string, name: string, workspace: string | null, cwd: string | null }[], unavailable: boolean }>}
  */
-async function loadProjects(client) {
+async function loadProjects(client, log) {
   /** @type {{ status: number, json: unknown }} */
   let result;
   try {
     result = await client.request('GET', '/api/projects');
   } catch {
-    throw new PluginMissionError('failed', 'daemon is unreachable');
+    log('report project list is unreadable');
+    return { projects: [], unavailable: true };
   }
   if (!result || result.status !== 200 || !isPlain(result.json) || !Array.isArray(result.json.projects)) {
-    throw new PluginMissionError('failed', 'daemon is unreachable');
+    log('report project list is unreadable');
+    return { projects: [], unavailable: true };
   }
   /** @type {{ slug: string, name: string, workspace: string | null, cwd: string | null }[]} */
   const projects = [];
@@ -1998,7 +2023,7 @@ async function loadProjects(client) {
       cwd: typeof row.cwd === 'string' ? row.cwd : null,
     });
   }
-  return projects;
+  return { projects, unavailable: false };
 }
 
 /**
@@ -2176,14 +2201,13 @@ async function loadTasks(ctx, log) {
       const list = await ctx.kanban.listAll({ status, full: true });
       if (Array.isArray(list)) rows.push(...list);
     } catch (err) {
+      // 500, a timeout, and a body that is not a task list are the same
+      // omission as a page past the cap. One status must not drop the briefing.
       const code = err && typeof err === 'object' ? err.code : '';
-      if (code === 'too_large') {
-        log('report task list is too large');
-        const spoken = TASK_UNREAD[status];
-        if (spoken) omissions.push({ status, spoken });
-        continue;
-      }
-      throw err;
+      if (code !== 'too_large' && code !== 'invalid' && code !== 'failed' && code !== 'timeout') throw err;
+      log(code === 'too_large' ? 'report task list is too large' : 'report task list is unreadable');
+      const spoken = TASK_UNREAD[status];
+      if (spoken) omissions.push({ status, spoken });
     }
   }
   return { rows, omissions };
@@ -2200,12 +2224,12 @@ async function loadCards(ctx, log) {
     const cards = await ctx.pending.list({ full: true });
     return { cards: Array.isArray(cards) ? cards : [], omissions: [] };
   } catch (err) {
+    // Questions and approvals are this one list. A 500, a timeout, and a
+    // body that is not the pending array are the same omission as the cap.
     const code = err && typeof err === 'object' ? err.code : '';
-    if (code === 'too_large') {
-      log('report card list is too large');
-      return { cards: [], omissions: [{ source: 'cards', spoken: CARD_UNREAD }] };
-    }
-    throw err;
+    if (code !== 'too_large' && code !== 'failed' && code !== 'invalid' && code !== 'timeout') throw err;
+    log(code === 'too_large' ? 'report card list is too large' : 'report card list is unreadable');
+    return { cards: [], omissions: [{ source: 'cards', spoken: CARD_UNREAD }] };
   }
 }
 
