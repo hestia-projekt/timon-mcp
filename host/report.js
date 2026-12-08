@@ -1286,8 +1286,11 @@ async function repoOf(cwd, run, signal) {
     return none(false);
   }
   if (signal.aborted) return none(true);
-  const remote = await run('git', ['-C', cwd, 'remote', 'get-url', 'origin'], 4000, signal);
-  if (remote.timedOut) return none(true);
+  const remote = await run('git', ['-C', cwd, 'remote', 'get-url', 'origin'], 4000, signal, cwd);
+  // `code` -1 with no deadline means `git` did not run (missing binary,
+  // ENOENT, or a directory the process could not use). Same outage as a
+  // timeout. A real non-zero exit is a repository with no origin.
+  if (remote.timedOut || remote.code === -1) return none(true);
   if (remote.code !== 0) return none(false);
   const repo = githubRepo(remote.out.trim());
   return { repo, timedOut: false, unrecognized: repo === null };
@@ -1380,9 +1383,10 @@ function checksGreen(rollup) {
  * @param {string[]} args
  * @param {number} timeoutMs
  * @param {AbortSignal} [signal]
+ * @param {string} [cwd] Working directory. Unreadable there, `git` does not start.
  * @returns {Promise<{ code: number, out: string, timedOut: boolean }>}
  */
-function runCommand(cmd, args, timeoutMs, signal) {
+function runCommand(cmd, args, timeoutMs, signal, cwd) {
   return new Promise((resolve) => {
     if (signal?.aborted) {
       resolve({ code: -1, out: '', timedOut: true });
@@ -1394,7 +1398,11 @@ function runCommand(cmd, args, timeoutMs, signal) {
     delete env.FORCE_COLOR;
     delete env.CLICOLOR_FORCE;
     delete env.GH_FORCE_TTY;
-    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'], env });
+    const child = spawn(cmd, args, {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env,
+      cwd: typeof cwd === 'string' && cwd ? cwd : undefined,
+    });
     const finish = (result) => {
       if (settled) return;
       settled = true;

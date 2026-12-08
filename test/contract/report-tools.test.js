@@ -3,7 +3,8 @@
  * plugin does not mount them: that identity cannot see the fleet.
  */
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -1552,6 +1553,98 @@ test('githubRepo accepts ssh URLs and an unknown origin is reported', async () =
     assert.deepEqual(again.unrecognized, [{ slug: 'gamma' }]);
     assert.equal(gitCalls.length, leaves.length);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a git process that does not run is unavailable, unlike a missing origin', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'report-git-down-'));
+  const leaves = ['down', 'bare', 'live'];
+  for (const leaf of leaves) mkdirSync(join(root, leaf));
+  const gitSeen = [];
+  try {
+    const pulls = createGithubPulls(() => 1_700_000_000_000, {
+      run(cmd, args) {
+        if (cmd === 'git') {
+          const cwd = args[args.indexOf('-C') + 1];
+          const leaf = String(cwd).split('/').pop();
+          gitSeen.push(leaf);
+          if (leaf === 'down') return Promise.resolve({ code: -1, out: '', timedOut: false });
+          if (leaf === 'bare') return Promise.resolve({ code: 2, out: '', timedOut: false });
+          return Promise.resolve({ code: 0, out: 'https://github.com/acme/live.git\n', timedOut: false });
+        }
+        return Promise.resolve({
+          code: 0,
+          out: JSON.stringify([{
+            number: 7,
+            title: 'Ouverte',
+            isDraft: false,
+            reviewDecision: 'APPROVED',
+            mergeStateStatus: 'CLEAN',
+            statusCheckRollup: [{ conclusion: 'SUCCESS' }],
+          }]),
+          timedOut: false,
+        });
+      },
+    });
+    const project = (leaf) => ({ slug: leaf, cwd: join(root, leaf) });
+    const quiet = await pulls([project('bare')]);
+    assert.equal(quiet.unavailable, false);
+    assert.deepEqual(quiet.pulls, []);
+    assert.deepEqual(quiet.unrecognized, []);
+
+    const down = await pulls([project('down')]);
+    assert.equal(down.unavailable, true);
+    assert.deepEqual(down.pulls, []);
+    assert.deepEqual(down.unrecognized, []);
+
+    gitSeen.length = 0;
+    const mixed = await pulls(leaves.map(project));
+    assert.equal(mixed.unavailable, true);
+    assert.deepEqual(mixed.unrecognized, []);
+    assert.deepEqual(mixed.pulls, [{ slug: 'live', number: 7, title: 'Ouverte', ready: true }]);
+    assert.equal(JSON.stringify(mixed).includes('https://'), false);
+    assert.equal(gitSeen.includes('bare'), false);
+    assert.equal(gitSeen.includes('down'), true);
+
+    gitSeen.length = 0;
+    const again = await pulls([project('down')]);
+    assert.equal(again.unavailable, true);
+    assert.deepEqual(gitSeen, ['down']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('an unreadable directory is unavailable and a missing origin stays quiet', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'report-git-cwd-'));
+  const blocked = join(root, 'blocked');
+  const bare = join(root, 'bare');
+  const plain = join(root, 'plain');
+  mkdirSync(blocked);
+  mkdirSync(bare);
+  mkdirSync(plain);
+  execFileSync('git', ['init', '-q', bare]);
+  chmodSync(blocked, 0);
+  try {
+    const pulls = createGithubPulls(() => 1_700_000_000_000);
+    const denied = await pulls([{ slug: 'blocked', cwd: blocked }]);
+    assert.equal(denied.unavailable, true);
+    assert.deepEqual(denied.pulls, []);
+    assert.deepEqual(denied.unrecognized, []);
+    assert.equal(JSON.stringify(denied).includes(root), false);
+
+    const noOrigin = await pulls([{ slug: 'bare', cwd: bare }]);
+    assert.equal(noOrigin.unavailable, false);
+    assert.deepEqual(noOrigin.pulls, []);
+    assert.deepEqual(noOrigin.unrecognized, []);
+
+    const notRepo = await pulls([{ slug: 'plain', cwd: plain }]);
+    assert.equal(notRepo.unavailable, false);
+    assert.deepEqual(notRepo.pulls, []);
+    assert.deepEqual(notRepo.unrecognized, []);
+  } finally {
+    chmodSync(blocked, 0o755);
     rmSync(root, { recursive: true, force: true });
   }
 });
