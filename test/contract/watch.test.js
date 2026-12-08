@@ -1646,6 +1646,218 @@ test('a workflow run past the detail cap emits on the next pass', async (t) => {
   assert.equal(drain(stack, sub).filter((event) => event.data.id === lastId).length, 0);
 });
 
+test('a direct watch on a covered project receives task_done then pr_ready once', async (t) => {
+  const stack = await openStack(t);
+  const alice = await staticSubscriber(stack, 'alice');
+  const bob = await staticSubscriber(stack, 'bob');
+  seedTasks(stack, 'alpha', 150, 'DONE');
+  const taskId = 'alphadone01';
+  putTask(stack, taskId, 'alpha', 'PENDING', { title: 'Ship the review' });
+  stack.host.ctx.watchEngine.note(alice, { kind: 'project', target: 'alpha', label: '', project: null }, null);
+  stack.host.ctx.watchEngine.note(bob, { kind: 'task', target: taskId, label: '', project: 'alpha' }, null);
+  await stack.host.pollWatch();
+  assert.equal(drain(stack, bob).length, 0);
+
+  const row = stack.daemon.tasks.get(taskId);
+  row.status = 'DONE';
+  row.done_comment = `see ${PR_URL}`;
+  /** @type {object[]} */
+  const events = [];
+  for (let i = 0; i < 10; i += 1) {
+    await stack.host.pollWatch();
+    events.push(...drain(stack, bob));
+  }
+  const done = events.filter((event) => event.spoken === 'la tâche Ship the review est terminée');
+  const ready = events.filter((event) => event.spoken === 'PR prête à relire.');
+  assert.equal(done.length, 1);
+  assert.equal(ready.length, 1);
+  assert.equal(done[0].data.id, taskId);
+  assert.equal(done[0].data.pr_url, PR_URL);
+  assert.equal(ready[0].data.id, taskId);
+  assert.equal(ready[0].data.pr_url, PR_URL);
+  assert.ok(events.indexOf(done[0]) < events.indexOf(ready[0]));
+});
+
+test('twelve direct watches receive pr_ready and blocked detail reads go quiet', async (t) => {
+  const stack = await openStack(t);
+  const alice = await staticSubscriber(stack, 'alice');
+  const bob = await staticSubscriber(stack, 'bob');
+  for (let i = 0; i < 60; i += 1) {
+    putTask(stack, `blk${String(i).padStart(4, '0')}`, 'alpha', 'BLOCKED', {
+      title: `Blocked ${i}`,
+      blocked_reason: 'wait',
+    });
+  }
+  /** @type {string[]} */
+  const ids = [];
+  for (let i = 0; i < 12; i += 1) {
+    const id = `dir${String(i).padStart(4, '0')}`;
+    ids.push(id);
+    putTask(stack, id, 'alpha', 'PENDING', { title: `Direct ${i}` });
+    stack.host.ctx.watchEngine.note(bob, { kind: 'task', target: id, label: '', project: 'alpha' }, null);
+  }
+  stack.host.ctx.watchEngine.note(alice, { kind: 'project', target: 'alpha', label: '', project: null }, null);
+
+  let quiet = false;
+  for (let i = 0; i < 8; i += 1) {
+    const before = detailReads(stack);
+    await stack.host.pollWatch();
+    drain(stack, alice);
+    drain(stack, bob);
+    if (detailReads(stack) === before) {
+      quiet = true;
+      break;
+    }
+  }
+  assert.equal(quiet, true);
+
+  /** @type {object[]} */
+  const ready = [];
+  for (const id of ids) {
+    const row = stack.daemon.tasks.get(id);
+    row.status = 'DONE';
+    row.done_comment = `see ${PR_URL}`;
+    await stack.host.pollWatch();
+    ready.push(...drain(stack, bob).filter((event) => event.spoken === 'PR prête à relire.'));
+  }
+  assert.deepEqual(ready.map((event) => event.data.id), ids);
+  const after = detailReads(stack);
+  await stack.host.pollWatch();
+  assert.equal(detailReads(stack), after);
+  assert.equal(drain(stack, bob).filter((event) => event.spoken === 'PR prête à relire.').length, 0);
+});
+
+test('a pr_ready alert from create_task is sent beside a passive project watch', async (t) => {
+  const receiver = await startReceiver();
+  t.after(() => receiver.close());
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    env: webhookEnv(receiver.url),
+  });
+  const sub = await staticSubscriber(stack, 'same');
+  stack.host.ctx.watchEngine.note(sub, { kind: 'project', target: 'alpha', label: '', project: null }, null);
+  const created = await call(stack, 'create_task', {
+    project: 'alpha',
+    title: 'Review the pull request',
+    description: 'réponds OK et termine',
+    alert: { on: ['pr_ready'], channel: 'webhook' },
+  }, { 'mcp-session-id': 'same' });
+  assert.equal(created.body.result.isError, false);
+  const born = created.body.result.structuredContent.id;
+  assert.equal(typeof born, 'string');
+  // The board sorts by id. Pin this task after the blocked rows so a detail
+  // window that ignores direct watches cannot reach it on the next pass.
+  const taskId = 'zdirect01';
+  const stored = stack.daemon.tasks.get(born);
+  assert.ok(stored);
+  stack.daemon.tasks.delete(born);
+  stored.id = taskId;
+  stack.daemon.tasks.set(taskId, stored);
+  stack.host.ctx.sql.prepare(
+    'UPDATE mcp_watches SET target = ? WHERE subscriber = ? AND kind = ? AND target = ?',
+  ).run(taskId, sub, 'task', born);
+  for (let i = 0; i < 60; i += 1) {
+    putTask(stack, `b${String(i).padStart(4, '0')}`, 'alpha', 'BLOCKED', {
+      title: `Hold ${i}`,
+      blocked_reason: 'wait',
+    });
+  }
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 0);
+
+  await daemonSend(stack, 'PUT', `/api/tasks/${taskId}`, {
+    status: 'DONE',
+    done_comment: `see ${PR_URL}`,
+  });
+  await stack.host.pollWatch();
+  assert.equal(receiver.requests.length, 1);
+  const body = JSON.parse(receiver.requests[0].body);
+  assert.equal(body.event, 'pr_ready');
+  assert.equal(body.watch.id, taskId);
+});
+
+test('a project watch created during a pass does not emit history', async (t) => {
+  const stack = await openStack(t);
+  const alice = await staticSubscriber(stack, 'alice');
+  const bob = await staticSubscriber(stack, 'bob');
+  const count = PROJECT_CAP + 1;
+  for (let i = 0; i < count; i += 1) {
+    const slug = `p${String(i).padStart(2, '0')}`;
+    seedTasks(stack, slug, 1, 'DONE');
+    stack.host.ctx.watchEngine.note(alice, { kind: 'project', target: slug, label: '', project: null }, null);
+  }
+  const source = stack.host.ctx.watchSource.bind(stack.host.ctx);
+  let calls = 0;
+  stack.host.ctx.watchSource = async (hint) => {
+    calls += 1;
+    if (calls === 3) {
+      stack.host.ctx.watchEngine.note(bob, { kind: 'project', target: 'p47', label: '', project: null }, null);
+    }
+    return source(hint);
+  };
+  await stack.host.pollWatch();
+  await stack.host.pollWatch();
+  await stack.host.pollWatch();
+  assert.equal(calls, 3);
+  /** @type {object[]} */
+  const events = [];
+  for (let i = 0; i < 6; i += 1) {
+    await stack.host.pollWatch();
+    events.push(...drain(stack, bob));
+  }
+  assert.deepEqual(events, []);
+  assert.equal(watchBaseline(stack, bob, 'project', 'p47'), 1);
+  assert.ok(seenTask(stack, bob, 'p47old0000'));
+  assert.equal(drain(stack, alice).some((event) => event.data.id === 'p47old0000'), false);
+});
+
+test('a workspace watch created during a pass does not emit history', async (t) => {
+  const stack = await openStack(t);
+  const alice = await staticSubscriber(stack, 'alice');
+  const bob = await staticSubscriber(stack, 'bob');
+  const count = PROJECT_CAP + 1;
+  for (let i = 0; i < count; i += 1) {
+    const slug = `p${String(i).padStart(2, '0')}`;
+    stack.daemon.projects.set(slug, {
+      slug,
+      name: slug,
+      color: '#112233',
+      icon: '/api/uploads/project.png',
+      workspace: 'rot',
+      cwd: `/secret/${slug}`,
+      speech: 'SECRET SPEECH',
+      kind: 'code',
+      status: 'active',
+      last_activity: 10,
+      grepai_watch: true,
+    });
+    seedTasks(stack, slug, 1, 'DONE');
+  }
+  stack.host.ctx.watchEngine.note(alice, { kind: 'workspace', target: 'rot', label: '', project: null }, null);
+  const source = stack.host.ctx.watchSource.bind(stack.host.ctx);
+  let calls = 0;
+  stack.host.ctx.watchSource = async (hint) => {
+    calls += 1;
+    if (calls === 3) {
+      stack.host.ctx.watchEngine.note(bob, { kind: 'workspace', target: 'rot', label: '', project: null }, null);
+    }
+    return source(hint);
+  };
+  await stack.host.pollWatch();
+  await stack.host.pollWatch();
+  await stack.host.pollWatch();
+  assert.equal(calls, 3);
+  /** @type {object[]} */
+  const events = [];
+  for (let i = 0; i < 6; i += 1) {
+    await stack.host.pollWatch();
+    events.push(...drain(stack, bob));
+  }
+  assert.deepEqual(events, []);
+  assert.equal(watchBaseline(stack, bob, 'workspace', 'rot'), 1);
+  assert.ok(seenTask(stack, bob, 'p47old0000'));
+});
+
 test('a question card past the page cap emits on the next pass', async (t) => {
   const stack = await openStack(t);
   const sub = await staticSubscriber(stack, 'cards');
@@ -1767,6 +1979,67 @@ function baselinedFlag(stack, kind, target) {
     'SELECT baselined FROM mcp_watches WHERE kind = ? AND target = ?',
   ).get(kind, target);
   return row ? Number(row.baselined) : null;
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ * @param {string} subscriber
+ * @param {string} kind
+ * @param {string} target
+ */
+function watchBaseline(stack, subscriber, kind, target) {
+  const row = stack.host.ctx.sql.prepare(
+    'SELECT baselined FROM mcp_watches WHERE subscriber = ? AND kind = ? AND target = ?',
+  ).get(subscriber, kind, target);
+  return row ? Number(row.baselined) : null;
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ * @param {string} subscriber
+ * @param {string} taskId
+ */
+function seenTask(stack, subscriber, taskId) {
+  return stack.host.ctx.sql.prepare(`
+    SELECT s.target AS target
+    FROM mcp_watch_seen s
+    JOIN mcp_watches w ON w.id = s.watch_id
+    WHERE w.subscriber = ? AND s.target_kind = 'task' AND s.target = ?
+  `).get(subscriber, taskId);
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ */
+function detailReads(stack) {
+  return stack.daemon.requests.filter((row) => row.method === 'GET' && /^\/api\/tasks\/[^/]+$/.test(row.path)).length;
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ * @param {string} id
+ * @param {string} project
+ * @param {string} status
+ * @param {{ title?: string, blocked_reason?: string | null, done_comment?: string | null, created_at?: number }} [extra]
+ */
+function putTask(stack, id, project, status, extra = {}) {
+  const stamp = extra.created_at ?? 100;
+  stack.daemon.tasks.set(id, {
+    id,
+    title: extra.title || id,
+    description: '',
+    status,
+    agent_name: `${project}.coder`,
+    project,
+    type: 'chore',
+    priority: 1,
+    deps: '[]',
+    base_branch: null,
+    blocked_reason: extra.blocked_reason ?? null,
+    done_comment: extra.done_comment ?? null,
+    created_at: stamp,
+    updated_at: stamp,
+  });
 }
 
 function seedTasks(stack, project, count, status) {
