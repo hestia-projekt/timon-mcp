@@ -38,6 +38,7 @@ import { ROSTER_TOOLS } from './agent-tools.js';
 import { KANBAN_TOOLS } from './kanban-tools.js';
 import { DECISION_TOOLS } from './decision-tools.js';
 import { PENDING_TOOLS } from './pending-tools.js';
+import { REPORT_TOOLS } from './report-tools.js';
 import { AGENT_NAME_MAX, AGENT_PATH, AGENT_READ_MAX, MISSION_ID, NAMED_AGENT, PROJECT_NAME } from './names.js';
 
 const STATUS_ENUM = ['running', 'completed', 'failed', 'terminated'];
@@ -245,6 +246,7 @@ const HOST_TOOLS = MISSION_TOOLS.concat(
   AUTOMATION_TOOLS,
   PENDING_TOOLS,
   DECISION_TOOLS,
+  REPORT_TOOLS,
   PILOT_TOOLS,
 );
 installLaunchAlerts(HOST_TOOLS);

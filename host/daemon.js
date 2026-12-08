@@ -683,13 +683,16 @@ export function createDaemonClient(options) {
           redirect: 'manual',
           signal: AbortSignal.timeout(20_000),
         });
-      } catch {
-        throw new DaemonCallError();
+      } catch (err) {
+        // No response. A refused name or connection never left. A timeout or
+        // a socket closed after the write may already have landed.
+        throw new DaemonCallError(requestMayHaveLeft(err));
       }
       // `manual` can surface a 3xx, or an opaque redirect with status 0.
+      // That is a response, and it is not a success of the mutator.
       if (response.status === 0 || (response.status >= 300 && response.status < 400)) {
         try { await response.body?.cancel(); } catch { /* the status is enough */ }
-        throw new DaemonCallError();
+        throw new DaemonCallError(false);
       }
       let text = '';
       try {
@@ -702,8 +705,12 @@ export function createDaemonClient(options) {
           : cap.overflow;
         text = await readCappedText(response, cap.bytes, overflow);
       } catch (err) {
-        if (err instanceof DaemonCallError || err instanceof DaemonBodyError) throw err;
-        throw new DaemonCallError();
+        if (err instanceof DaemonBodyError) throw err;
+        // The status is already known. A success whose body then fails may
+        // have landed. Any other status is a known refusal.
+        if (response.status >= 200 && response.status < 300) throw withSent(err);
+        if (err instanceof DaemonCallError) throw err;
+        throw new DaemonCallError(false);
       }
       let json = null;
       if (text) {
@@ -1013,6 +1020,65 @@ function assertStopBody(method, path, body) {
  */
 function isPlain(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Connection never established. The request did not leave. */
+const NOT_SENT_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EADDRNOTAVAIL',
+]);
+
+/**
+ * True when `fetch` failed after the request may have been written.
+ * A refused connection or an unknown host is false.
+ * @param {unknown} err
+ */
+function requestMayHaveLeft(err) {
+  return !causeCodes(err).some((code) => NOT_SENT_CODES.has(code));
+}
+
+/**
+ * @param {unknown} err
+ * @returns {string[]}
+ */
+function causeCodes(err) {
+  /** @type {string[]} */
+  const codes = [];
+  const seen = new Set();
+  /**
+   * @param {unknown} value
+   * @param {number} depth
+   */
+  const walk = (value, depth) => {
+    if (!value || typeof value !== 'object' || depth > 6 || seen.has(value)) return;
+    seen.add(value);
+    const code = /** @type {{ code?: unknown }} */ (value).code;
+    if (typeof code === 'string' && code) codes.push(code);
+    if (/** @type {{ cause?: unknown }} */ (value).cause) walk(/** @type {{ cause?: unknown }} */ (value).cause, depth + 1);
+    const errors = /** @type {{ errors?: unknown }} */ (value).errors;
+    if (Array.isArray(errors)) {
+      for (const item of errors) walk(item, depth + 1);
+    }
+  };
+  walk(err, 0);
+  return codes;
+}
+
+/**
+ * The response status is a success and the body then failed. The mutator
+ * may already have landed.
+ * @param {unknown} err
+ */
+function withSent(err) {
+  if (err instanceof DaemonCallError) {
+    err.sent = true;
+    return err;
+  }
+  return new DaemonCallError(true);
 }
 
 /**

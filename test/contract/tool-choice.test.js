@@ -7,6 +7,7 @@ import { KANBAN_TOOLS } from '../../host/kanban-tools.js';
 import { MISSION_TOOLS } from '../../host/mission-tools.js';
 import { PENDING_TOOLS } from '../../host/pending-tools.js';
 import { PILOT_TOOLS } from '../../host/pilot-tools.js';
+import { REPORT_TOOLS } from '../../host/report-tools.js';
 import { publishedHostTools } from '../../host/mission-tools.js';
 import { publishedTool } from '../../lib/mcp/annotations.js';
 import { publishedPluginTools } from '../../lib/mcp/index.js';
@@ -20,6 +21,7 @@ const ALL = [
   ...AUTOMATION_TOOLS,
   ...PENDING_TOOLS,
   ...DECISION_TOOLS,
+  ...REPORT_TOOLS,
   ...PILOT_TOOLS,
 ];
 
@@ -33,6 +35,7 @@ const READ_ONLY = new Set([
   'list_workflows', 'get_workflow', 'list_workflow_runs',
   'list_routines', 'get_routine',
   'list_pending', 'list_decisions',
+  'activity_report', 'next_decision',
   'search_missions', 'get_mission_trace',
   'list_project_todos', 'search_memory', 'list_memory_rules',
   'list_triggers', 'list_workspaces',
@@ -40,13 +43,14 @@ const READ_ONLY = new Set([
 
 const DESTRUCTIVE = new Set([
   'stop_mission', 'stop_scope', 'kill_mission', 'delete_task', 'remove_memory_rule',
+  'decide',
   'unwatch',
 ]);
 
 test('every tool tells a model when to use it and whether it writes', () => {
   const names = ALL.map((tool) => tool.name);
   assert.equal(new Set(names).size, names.length);
-  assert.equal(names.length, 66);
+  assert.equal(names.length, 69);
   for (const tool of ALL) {
     assert.equal(typeof tool.description, 'string');
     assert.equal(tool.description.length > 40, true, tool.name);
@@ -90,7 +94,7 @@ test('a description names only a tool that same mode publishes', () => {
   ];
   const known = new Set(modes.flatMap(([, tools]) => tools.map((tool) => tool.name)));
   assert.equal(modes[0][1].length, 14);
-  assert.equal(modes[1][1].length, 66);
+  assert.equal(modes[1][1].length, 69);
   for (const [mode, tools] of modes) {
     const published = new Set(tools.map((tool) => tool.name));
     for (const tool of tools) {

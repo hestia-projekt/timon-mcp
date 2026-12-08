@@ -15,9 +15,10 @@ import { createDaemonClient, resolveDaemonOrigin, scrubValue } from './daemon.js
 import { createAutomationFacade } from './automation.js';
 import { createDecisions } from './decisions.js';
 import { createMissionFacade, createRosterFacade, createSpawnQuota, createTaskFacade } from './facades.js';
+import { MISSION_TOOLS, mountMissionTools } from './mission-tools.js';
 import { createPilotFacade } from './pilot.js';
-import { mountMissionTools } from './mission-tools.js';
 import { createPendingWatcher } from './pending.js';
+import { createVocalReport } from './report.js';
 import { createResponse, createRouter } from './router.js';
 import { readWatchInterval } from '../lib/mcp/watch.js';
 import { readWatchWebhookEvents, resolveTelegramConfig } from '../lib/mcp/watch-deliver.js';
@@ -130,6 +131,8 @@ export async function startStandalone(options = {}) {
   let pending = null;
   /** @type {ReturnType<typeof createDecisions> | null} */
   let decisions = null;
+  /** @type {ReturnType<typeof createVocalReport> | null} */
+  let vocal = null;
   /** @type {ReturnType<typeof createRouter>[]} */
   const routers = [];
   const buckets = new Map();
@@ -186,6 +189,27 @@ export async function startStandalone(options = {}) {
        */
       list(args) {
         return decisions.list(args);
+      },
+    },
+    report: {
+      /**
+       * @param {Record<string, unknown>} args
+       */
+      activity(args) {
+        return vocal.activity(args);
+      },
+      /**
+       * @param {Record<string, unknown>} args
+       */
+      next(args) {
+        return vocal.next(args);
+      },
+      /**
+       * @param {Record<string, unknown>} args
+       * @param {{ kind?: string, subject?: string }} caller
+       */
+      decide(args, caller) {
+        return vocal.decide(args, caller);
       },
     },
     events: {
@@ -252,6 +276,17 @@ export async function startStandalone(options = {}) {
     client,
     sql,
     now,
+    log(message) {
+      ctx.log.warn(message);
+    },
+  });
+  vocal = createVocalReport({
+    client,
+    sql,
+    now,
+    ctx,
+    github: options.github,
+    runners: MISSION_TOOLS,
     log(message) {
       ctx.log.warn(message);
     },

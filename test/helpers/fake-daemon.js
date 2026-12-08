@@ -41,6 +41,10 @@ export async function startFakeDaemon(options) {
   const messages = [];
   /** @type {{ status: number, body?: unknown, redirect?: boolean, search?: string, path?: string } | null} */
   let failNext = null;
+  /** Pathname whose response is followed by closing the listener. One shot. */
+  let closeAfterPath = '';
+  /** After that response, drop any request that still arrives on an open socket. */
+  let refuseRequests = false;
   /** Chat page used for `?tail=`. `null` keeps the built-in short page. */
   /** @type {Array<Record<string, unknown>> | null} */
   let chatEvents = null;
@@ -91,6 +95,8 @@ export async function startFakeDaemon(options) {
   let accountUser = fakeAccountUser();
   /** @type {{ status: number, body?: unknown } | null} */
   let nextResolve = null;
+  /** Promise that holds `POST /api/permissions/:id/resolve` so two decides can overlap. */
+  let resolveHold = null;
 
   if (options.foreignId) {
     missions.set(options.foreignId, missionRow(options.foreignId, '_main', echoToken ? token : null));
@@ -161,6 +167,10 @@ export async function startFakeDaemon(options) {
   }));
 
   const server = createServer(async (req, res) => {
+    if (refuseRequests) {
+      req.socket.destroy();
+      return;
+    }
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -177,9 +187,13 @@ export async function startFakeDaemon(options) {
       send(res, 401, { error: 'unauthorized' });
       return;
     }
-    if (failNext && failNextMatches(failNext, url)) {
+    if (failNext && failNextMatches(failNext, url, req.method || 'GET')) {
       const next = failNext;
       failNext = null;
+      if (next.drop) {
+        res.destroy();
+        return;
+      }
       if (next.redirect) {
         res.writeHead(302, { location: '/' });
         res.end();
@@ -365,8 +379,12 @@ export async function startFakeDaemon(options) {
     }
     if (method === 'GET' && url.pathname === '/api/tasks') {
       if (taskListOverride !== null) {
-        send(res, 200, taskListOverride);
-        return;
+        const status = url.searchParams.get('status');
+        const body = typeof taskListOverride === 'function' ? taskListOverride(status) : taskListOverride;
+        if (body != null) {
+          send(res, 200, body);
+          return;
+        }
       }
       const status = url.searchParams.get('status');
       let rows = [...tasks.values()];
@@ -513,10 +531,27 @@ export async function startFakeDaemon(options) {
     if (method === 'GET' && url.pathname === '/api/auth/me') {
       // Release 0.1.8 `mePayload`: the address is on `user`. The host may
       // keep `user.id` and must drop everything else.
+      if (closeAfterPath === '/api/auth/me') {
+        closeAfterPath = '';
+        // Stop accepting before the body returns. `Connection: close` makes
+        // the next call open a new socket, which is then refused. A
+        // keep-alive socket would still carry that call after `server.close()`,
+        // and destroying it on `finish` loses the race to the pooled write.
+        refuseRequests = true;
+        void shut();
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          connection: 'close',
+        });
+        res.end(JSON.stringify(fakeMe(accountUser)));
+        return;
+      }
       send(res, 200, fakeMe(accountUser));
       return;
     }
     if (method === 'POST' && url.pathname.startsWith('/api/permissions/') && url.pathname.endsWith('/resolve')) {
+      const hold = resolveHold;
+      if (hold) await hold;
       const id = url.pathname.slice('/api/permissions/'.length, -'/resolve'.length);
       if (!CARD_ID.test(id)) {
         send(res, 500, { error: 'unexpected route' });
@@ -558,6 +593,24 @@ export async function startFakeDaemon(options) {
     server.listen(0, '127.0.0.1', resolve);
   });
   const bound = server.address();
+  /** @type {Promise<void> | null} */
+  let closing = null;
+  /**
+   * Stops accepting. A second call shares the same close.
+   * @returns {Promise<void>}
+   */
+  function shut() {
+    if (!server.listening) return Promise.resolve();
+    if (!closing) {
+      closing = new Promise((resolve) => {
+        server.close(() => {
+          closing = null;
+          resolve();
+        });
+      });
+    }
+    return closing;
+  }
   if (!bound || typeof bound === 'string') {
     server.close();
     throw new Error('fake daemon failed to bind');
@@ -578,9 +631,10 @@ export async function startFakeDaemon(options) {
     routines,
     permissions,
     /**
-     * Fails one later request. `search` or `path`, when set, leaves other
-     * requests alone until one matches.
-     * @param {{ status: number, body?: unknown, redirect?: boolean, search?: string, path?: string }} next
+     * Fails one later request. `search`, `path`, `pathPattern`, or `method`,
+     * when set, leaves other requests alone until one matches. `drop` closes
+     * the socket instead of answering.
+     * @param {{ status?: number, body?: unknown, redirect?: boolean, drop?: boolean, search?: string, path?: string, pathPattern?: string, method?: string }} next
      */
     failNext(next) { failNext = next; },
     /**
@@ -599,8 +653,9 @@ export async function startFakeDaemon(options) {
       else rawTails.set(tail, body);
     },
     /**
-     * Body of the next `GET /api/tasks`, instead of the stored rows.
-     * `null` restores the stored rows. The status query is still recorded.
+     * Body of `GET /api/tasks`, instead of the stored rows.
+     * `null` restores the stored rows. A function receives the status query
+     * and may return null to keep the stored rows for that status.
      * @param {unknown} body
      */
     setTaskList(body) { taskListOverride = body; },
@@ -687,10 +742,45 @@ export async function startFakeDaemon(options) {
      * @param {{ status: number, body?: unknown } | null} next
      */
     setNextResolve(next) { nextResolve = next; },
+    /**
+     * Holds every later resolve until the promise settles. `null` stops holding.
+     * The request is already recorded when the wait starts.
+     * @param {Promise<void> | null} promise
+     */
+    holdResolves(promise) { resolveHold = promise; },
     close() {
       return new Promise((resolve) => {
         server.close(() => resolve());
         if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      });
+    },
+    /**
+     * After the next `GET /api/auth/me` response, stop accepting. The following
+     * client call, still in the same `decide`, is `ECONNREFUSED`.
+     * Idle keep-alive sockets from earlier calls are dropped now, while
+     * nothing is in flight, so they cannot carry that call either.
+     */
+    closeAfterAuth() {
+      closeAfterPath = '/api/auth/me';
+      if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+    },
+    /**
+     * Stops accepting connections. The next client call is `ECONNREFUSED`.
+     * `listen()` binds the same port again.
+     */
+    unlisten() {
+      return shut();
+    },
+    async listen() {
+      await shut();
+      refuseRequests = false;
+      await new Promise((resolve, reject) => {
+        const onError = (err) => reject(err);
+        server.once('error', onError);
+        server.listen(bound.port, '127.0.0.1', () => {
+          server.removeListener('error', onError);
+          resolve();
+        });
       });
     },
   };
@@ -986,12 +1076,15 @@ function parseBody(text) {
  * @param {unknown} body
  */
 /**
- * @param {{ search?: string, path?: string }} next
+ * @param {{ search?: string, path?: string, pathPattern?: string, method?: string }} next
  * @param {URL} url
+ * @param {string} method
  */
-function failNextMatches(next, url) {
+function failNextMatches(next, url, method) {
+  if (typeof next.method === 'string' && next.method !== method) return false;
   if (typeof next.search === 'string' && url.search !== next.search) return false;
   if (typeof next.path === 'string' && url.pathname !== next.path) return false;
+  if (typeof next.pathPattern === 'string' && !new RegExp(next.pathPattern).test(url.pathname)) return false;
   return true;
 }
 

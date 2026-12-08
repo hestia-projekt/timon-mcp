@@ -27,6 +27,9 @@ import {
   DaemonCallError,
   DaemonRouteError,
   PluginMissionError,
+  afterHttpSuccess,
+  carrySent,
+  throwMutatorFailure,
 } from './errors.js';
 import { CARD_ID } from './permissions.js';
 
@@ -59,11 +62,11 @@ function boundedLimit(limit) {
  * @param {unknown} err
  */
 function transport(err) {
-  if (err instanceof PluginMissionError) return err;
+  if (err instanceof PluginMissionError) return carrySent(err, err);
   if (err instanceof DaemonBodyError) return new PluginMissionError('too_large', PERMISSIONS_TOO_LARGE);
-  if (err instanceof DaemonCallError) return new PluginMissionError('failed', 'daemon is unreachable');
+  if (err instanceof DaemonCallError) return carrySent(err, new PluginMissionError('failed', 'daemon is unreachable'));
   if (err instanceof DaemonRouteError) return new PluginMissionError('failed', 'daemon route is not allowed');
-  return new PluginMissionError('failed', 'daemon is unreachable');
+  return carrySent(err, new PluginMissionError('failed', 'daemon is unreachable'));
 }
 
 /**
@@ -200,17 +203,21 @@ export function createDecisions(options) {
     try {
       result = await client.request('POST', `/api/permissions/${id}/resolve`, body);
     } catch (err) {
-      throw transport(err);
+      throwMutatorFailure(transport(err));
     }
     if (result.status === 404) throw new PluginMissionError('card_not_found', 'card not found');
-    const status = outcomeOf(kind, sentBehavior, sentCancel, result);
-    if (!status) throw new PluginMissionError('failed', 'daemon refused the decision');
-    try {
-      insert.run(id, kind, status, decidedBy, relay, now());
-    } catch {
-      log(`decision record failed id=${id}`);
-    }
-    return { id, type: kind, status };
+    // 200 may already have applied the card. A body we cannot read is not a
+    // known refusal: keep the claim. Any other status still is.
+    return afterHttpSuccess(result.status, (status) => status === 200, () => {
+      const status = outcomeOf(kind, sentBehavior, sentCancel, result);
+      if (!status) throw new PluginMissionError('failed', 'daemon refused the decision');
+      try {
+        insert.run(id, kind, status, decidedBy, relay, now());
+      } catch {
+        log(`decision record failed id=${id}`);
+      }
+      return { id, type: kind, status };
+    });
   }
 
   return {

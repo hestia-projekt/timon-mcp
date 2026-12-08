@@ -56,6 +56,7 @@ export async function openStack(t, options = {}) {
       pendingPoll: options.pendingPoll === true,
       watchPoll: options.watchPoll === true,
       recordReads: options.recordReads === true,
+      github: options.github,
     });
   } catch (err) {
     if (daemon) await daemon.close();

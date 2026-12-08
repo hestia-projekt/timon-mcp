@@ -17,6 +17,9 @@ import {
   PluginMissionError,
   PluginPolicyError,
   PluginTaskError,
+  afterHttpSuccess,
+  carrySent,
+  throwMutatorFailure,
 } from './errors.js';
 import {
   DIRECT_FROM_AGENT,
@@ -157,14 +160,21 @@ export function createMissionFacade(deps) {
     async spawn(input) {
       const body = missionBody(input);
       takeSpawn(quota);
-      const result = await callMission(() => client.request('POST', '/api/missions', body));
-      if ((result.status !== 201 && result.status !== 200) || !result.json || typeof result.json !== 'object') {
-        throw missionHttpError(result.status, result.json);
+      let result;
+      try {
+        result = await callMission(() => client.request('POST', '/api/missions', body));
+      } catch (err) {
+        throwMutatorFailure(err);
       }
-      const id = safeId(/** @type {{ mission_id?: unknown }} */ (result.json).mission_id);
-      if (!id) throw new PluginMissionError('failed', 'daemon response was refused');
-      insert.run(id, body.agent, Date.now());
-      return id;
+      return afterHttpSuccess(result.status, (status) => status === 201 || status === 200, () => {
+        if ((result.status !== 201 && result.status !== 200) || !result.json || typeof result.json !== 'object') {
+          throw missionHttpError(result.status, result.json);
+        }
+        const id = safeId(/** @type {{ mission_id?: unknown }} */ (result.json).mission_id);
+        if (!id) throw new PluginMissionError('failed', 'daemon response was refused');
+        insert.run(id, body.agent, Date.now());
+        return id;
+      });
     },
 
     /**
@@ -285,14 +295,16 @@ export function createMissionFacade(deps) {
       }
       takeSpawn(quota);
       const result = await callMission(() => client.request('POST', `/api/missions/${id}/steer`, { input: text }));
-      if (result.status === 200 && isPlain(result.json) && result.json.ok === true) {
-        const method = result.json.method;
-        return {
-          ok: true,
-          method: typeof method === 'string' && method.length > 0 && method.length <= 40 ? method : null,
-        };
-      }
-      throw missionHttpError(result.status, result.json, { steer: true });
+      return afterHttpSuccess(result.status, (status) => status === 200, () => {
+        if (result.status === 200 && isPlain(result.json) && result.json.ok === true) {
+          const method = result.json.method;
+          return {
+            ok: true,
+            method: typeof method === 'string' && method.length > 0 && method.length <= 40 ? method : null,
+          };
+        }
+        throw missionHttpError(result.status, result.json, { steer: true });
+      });
     },
 
     /**
@@ -303,13 +315,15 @@ export function createMissionFacade(deps) {
       const id = requireAnyId(missionId);
       const result = await callMission(() => client.request('POST', `/api/missions/${id}/interrupt`));
       if (result.status === 404) throw new PluginMissionError('not_found', 'Mission not found.');
-      if (result.status !== 200 || !isPlain(result.json)) throw missionHttpError(result.status, result.json);
-      return {
-        ok: true,
-        status: typeof result.json.status === 'string' ? result.json.status.slice(0, 40) : null,
-        resumable: result.json.resumable === true,
-        turn_active: result.json.turnActive === true || result.json.turn_active === true,
-      };
+      return afterHttpSuccess(result.status, (status) => status === 200, () => {
+        if (result.status !== 200 || !isPlain(result.json)) throw missionHttpError(result.status, result.json);
+        return {
+          ok: true,
+          status: typeof result.json.status === 'string' ? result.json.status.slice(0, 40) : null,
+          resumable: result.json.resumable === true,
+          turn_active: result.json.turnActive === true || result.json.turn_active === true,
+        };
+      });
     },
 
     /**
@@ -319,16 +333,23 @@ export function createMissionFacade(deps) {
     async stop(missionId) {
       const id = requireAnyId(missionId);
       takeSpawn(quota);
-      const result = await callMission(() => client.request('DELETE', `/api/missions/${id}`));
-      if (result.status === 404) throw new PluginMissionError('stop_missed', 'The mission is not running.');
-      if (result.status !== 200 || !isPlain(result.json) || result.json.ok !== true) {
-        throw missionHttpError(result.status, result.json);
+      let result;
+      try {
+        result = await callMission(() => client.request('DELETE', `/api/missions/${id}`));
+      } catch (err) {
+        throwMutatorFailure(err);
       }
-      const outcome = result.json.outcome;
-      return {
-        ok: true,
-        outcome: outcome === 'killed' || outcome === 'closed' ? outcome : null,
-      };
+      if (result.status === 404) throw new PluginMissionError('stop_missed', 'The mission is not running.');
+      return afterHttpSuccess(result.status, (status) => status === 200, () => {
+        if (result.status !== 200 || !isPlain(result.json) || result.json.ok !== true) {
+          throw missionHttpError(result.status, result.json);
+        }
+        const outcome = result.json.outcome;
+        return {
+          ok: true,
+          outcome: outcome === 'killed' || outcome === 'closed' ? outcome : null,
+        };
+      });
     },
 
     /**
@@ -342,10 +363,12 @@ export function createMissionFacade(deps) {
       takeSpawn(quota);
       const result = await callMission(() => client.request('POST', '/api/stop', body));
       if (result.status === 404) throw new PluginMissionError('not_found', 'Scope not found.');
-      if (result.status !== 200 || !isPlain(result.json) || result.json.ok !== true) {
-        throw missionHttpError(result.status, result.json);
-      }
-      return projectStop(result.json);
+      return afterHttpSuccess(result.status, (status) => status === 200, () => {
+        if (result.status !== 200 || !isPlain(result.json) || result.json.ok !== true) {
+          throw missionHttpError(result.status, result.json);
+        }
+        return projectStop(result.json);
+      });
     },
 
     /**
@@ -493,13 +516,15 @@ export function createTaskFacade(deps) {
       const body = taskBody(input);
       takeSpawn(quota);
       const result = await callTask(() => client.request('POST', '/api/tasks', body));
-      const task = result.status === 201 ? taskRecord(result) : null;
-      if (!task) throw taskHttpError(result.status, result.json);
-      const picked = pickTask(task);
-      const id = safeId(picked.id);
-      if (!id) throw new PluginTaskError('invalid', 'daemon response was refused');
-      insert.run(id, body.project, body.agent_name, body.title, Date.now());
-      return { ...picked, id };
+      return afterHttpSuccess(result.status, (status) => status === 201, () => {
+        const task = result.status === 201 ? taskRecord(result) : null;
+        if (!task) throw taskHttpError(result.status, result.json);
+        const picked = pickTask(task);
+        const id = safeId(picked.id);
+        if (!id) throw new PluginTaskError('invalid', 'daemon response was refused');
+        insert.run(id, body.project, body.agent_name, body.title, Date.now());
+        return { ...picked, id };
+      });
     },
 
     /**
@@ -513,7 +538,12 @@ export function createTaskFacade(deps) {
      * @param {Record<string, unknown>} [opts]
      */
     async listAll(opts = {}) {
-      const filter = taskListFilter(opts);
+      const record = isPlain(opts) ? { ...opts } : {};
+      // `full` is not a tool argument. The report sets it to read every row
+      // already in this response. The tool path never sends it.
+      const full = record.full === true;
+      delete record.full;
+      const filter = taskListFilter(record);
       const query = filter.status ? { status: filter.status } : undefined;
       const result = await callTask(() => client.request('GET', '/api/tasks', undefined, query));
       if (result.status !== 200 || !isPlain(result.json)) throw taskHttpError(result.status, result.json);
@@ -529,7 +559,7 @@ export function createTaskFacade(deps) {
         if (filter.type && row.type !== filter.type) continue;
         if (filter.omit && filter.omit.has(row.id)) continue;
         out.push(projectTaskList(row));
-        if (out.length >= filter.limit) break;
+        if (!full && out.length >= filter.limit) break;
       }
       return out;
     },
@@ -573,13 +603,15 @@ export function createTaskFacade(deps) {
       const body = openTaskBody(input);
       takeSpawn(quota);
       const result = await callTask(() => client.request('POST', '/api/tasks', body));
-      const task = result.status === 201 ? taskRecord(result) : null;
-      if (!task) throw taskHttpError(result.status, result.json);
-      const picked = projectTaskDetail(task);
-      const id = safeId(picked.id);
-      if (!id) throw new PluginTaskError('invalid', 'daemon response was refused');
-      insert.run(id, body.project, body.agent_name, body.title, Date.now());
-      return { ...picked, id };
+      return afterHttpSuccess(result.status, (status) => status === 201, () => {
+        const task = result.status === 201 ? taskRecord(result) : null;
+        if (!task) throw taskHttpError(result.status, result.json);
+        const picked = projectTaskDetail(task);
+        const id = safeId(picked.id);
+        if (!id) throw new PluginTaskError('invalid', 'daemon response was refused');
+        insert.run(id, body.project, body.agent_name, body.title, Date.now());
+        return { ...picked, id };
+      });
     },
 
     /**
@@ -592,7 +624,7 @@ export function createTaskFacade(deps) {
       const id = requireTaskId(taskId);
       const body = updateTaskBody(input);
       const result = await callTask(() => client.request('PUT', `/api/tasks/${id}`, body));
-      return taskFromResult(id, result, 200);
+      return afterHttpSuccess(result.status, (status) => status === 200, () => taskFromResult(id, result, 200));
     },
 
     /**
@@ -606,8 +638,13 @@ export function createTaskFacade(deps) {
     async move(taskId, input) {
       const id = requireTaskId(taskId);
       const body = moveTaskBody(input);
-      const result = await callTask(() => client.request('PUT', `/api/tasks/${id}`, body));
-      return taskFromResult(id, result, 200);
+      let result;
+      try {
+        result = await callTask(() => client.request('PUT', `/api/tasks/${id}`, body));
+      } catch (err) {
+        throwMutatorFailure(err);
+      }
+      return afterHttpSuccess(result.status, (status) => status === 200, () => taskFromResult(id, result, 200));
     },
   };
 }
@@ -725,21 +762,23 @@ export function createRosterFacade(deps) {
         from_agent: DIRECT_FROM_AGENT,
       }));
       if (result.status === 404) throw new PluginMissionError('agent_not_found', 'Agent not found.');
-      if (result.status !== 201 || !isPlain(result.json)) {
-        throw new PluginMissionError('invalid', 'message was refused');
-      }
-      const messageId = result.json.message_id;
-      if (typeof messageId !== 'string' || !/^[A-Za-z0-9-]{1,80}$/.test(messageId)) {
-        throw new PluginMissionError('failed', 'daemon response was refused');
-      }
-      return {
-        message_id: messageId,
-        created_at: asStamp(result.json.created_at),
-        agent: record.agent,
-        kind,
-        from_mission: DIRECT_FROM_MISSION,
-        from_agent: DIRECT_FROM_AGENT,
-      };
+      return afterHttpSuccess(result.status, (status) => status === 201, () => {
+        if (result.status !== 201 || !isPlain(result.json)) {
+          throw new PluginMissionError('invalid', 'message was refused');
+        }
+        const messageId = result.json.message_id;
+        if (typeof messageId !== 'string' || !/^[A-Za-z0-9-]{1,80}$/.test(messageId)) {
+          throw new PluginMissionError('failed', 'daemon response was refused');
+        }
+        return {
+          message_id: messageId,
+          created_at: asStamp(result.json.created_at),
+          agent: record.agent,
+          kind,
+          from_mission: DIRECT_FROM_MISSION,
+          from_agent: DIRECT_FROM_AGENT,
+        };
+      });
     },
   };
 }
@@ -1173,11 +1212,18 @@ function assertSendText(text) {
  * @param {string} text
  */
 async function deliverSend(client, id, text) {
-  const result = await callMission(() => client.request('POST', `/api/agents/${id}/send`, { input: text }));
-  if (result.status === 200 && isPlain(result.json) && result.json.ok === true) {
-    return { resumed: result.json.resumed === true };
+  let result;
+  try {
+    result = await callMission(() => client.request('POST', `/api/agents/${id}/send`, { input: text }));
+  } catch (err) {
+    throwMutatorFailure(err);
   }
-  throw missionHttpError(result.status, result.json, { send: true });
+  return afterHttpSuccess(result.status, (status) => status === 200, () => {
+    if (result.status === 200 && isPlain(result.json) && result.json.ok === true) {
+      return { resumed: result.json.resumed === true };
+    }
+    throw missionHttpError(result.status, result.json, { send: true });
+  });
 }
 
 /**
@@ -1643,21 +1689,21 @@ async function callTask(run) {
  * @param {unknown} err
  */
 function asMissionTransport(err) {
-  if (err instanceof PluginMissionError || err instanceof PluginPolicyError) return err;
-  if (err instanceof DaemonCallError) return new PluginMissionError('failed', 'daemon is unreachable');
+  if (err instanceof PluginMissionError || err instanceof PluginPolicyError) return carrySent(err, err);
+  if (err instanceof DaemonCallError) return carrySent(err, new PluginMissionError('failed', 'daemon is unreachable'));
   if (err instanceof DaemonRouteError) return new PluginMissionError('failed', 'daemon route is not allowed');
-  return new PluginMissionError('failed', clipped(err));
+  return carrySent(err, new PluginMissionError('failed', clipped(err)));
 }
 
 /**
  * @param {unknown} err
  */
 function asTaskTransport(err) {
-  if (err instanceof PluginTaskError || err instanceof PluginPolicyError) return err;
+  if (err instanceof PluginTaskError || err instanceof PluginPolicyError) return carrySent(err, err);
   if (err instanceof DaemonBodyError) return new PluginTaskError('too_large', TASK_LIST_TOO_LARGE);
-  if (err instanceof DaemonCallError) return new PluginTaskError('invalid', 'daemon is unreachable');
+  if (err instanceof DaemonCallError) return carrySent(err, new PluginTaskError('invalid', 'daemon is unreachable'));
   if (err instanceof DaemonRouteError) return new PluginTaskError('invalid', 'daemon route is not allowed');
-  return new PluginTaskError('invalid', clipped(err));
+  return carrySent(err, new PluginTaskError('invalid', clipped(err)));
 }
 
 /**

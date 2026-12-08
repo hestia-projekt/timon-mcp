@@ -455,9 +455,12 @@ export function createPendingWatcher(options) {
      * @param {{ mission_id?: unknown, limit?: unknown }} [args]
      */
     async list(args = {}) {
-      const limit = boundedLimit(args.limit);
+      // `full` is not a tool argument. The report sets it to read every card
+      // already in this response, then scopes that list before any cap.
+      // The watch uses `listOpen`, which is this same read without a cap.
+      const full = args.full === true;
       const cards = await listedCards(args);
-      return cards.slice(0, limit);
+      return full ? cards : cards.slice(0, boundedLimit(args.limit));
     },
     /**
      * Every open card, for the watch. The tool stays on `list` and its cap.
