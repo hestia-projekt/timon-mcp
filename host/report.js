@@ -10,7 +10,9 @@
  * same object keeps the same marker across `activity_report`,
  * `next_decision`, and `decide`. The period (`since`) and the emitting
  * scope travel with the marker, so `decide` reloads the briefing that
- * issued it. A marker is read from its object, not from the capped list.
+ * issued it. The pull row is stored on that marker too: a restart drops
+ * the in-memory map, and `decide` still does not call GitHub. A marker is
+ * read from its object, not from the capped list.
  * A consumed marker does not take a seat under the kind caps or the 24.
  * `decide` claims that marker before the action. The claim is released only
  * when the failure happens before the mutator. Once that call has returned,
@@ -1481,18 +1483,25 @@ export function createVocalReport(options) {
     'SELECT object_key, since_ms, scope, slug FROM host_report_handles WHERE handle = ?',
   );
   const save = options.sql.prepare(`
-    INSERT INTO host_report_handles (object_key, handle, consumed, updated_at, since_ms, scope, slug)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO host_report_handles (object_key, handle, consumed, updated_at, since_ms, scope, slug, pull_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(object_key) DO UPDATE SET
       handle = excluded.handle,
       since_ms = excluded.since_ms,
       scope = excluded.scope,
       slug = excluded.slug,
+      pull_json = COALESCE(excluded.pull_json, host_report_handles.pull_json),
       updated_at = CASE
         WHEN host_report_handles.consumed = 1 THEN host_report_handles.updated_at
         ELSE excluded.updated_at
       END
   `);
+  const storedPulls = options.sql.prepare(
+    'SELECT object_key, scope, slug, updated_at, pull_json FROM host_report_handles WHERE pull_json IS NOT NULL',
+  );
+  const clearPull = options.sql.prepare(
+    'UPDATE host_report_handles SET pull_json = NULL WHERE object_key = ?',
+  );
   // One row, and only while it is still free. A second decide matches nothing.
   const claim = options.sql.prepare(
     'UPDATE host_report_handles SET consumed = 1, updated_at = ? WHERE object_key = ? AND consumed = 0',
@@ -1503,8 +1512,9 @@ export function createVocalReport(options) {
   const defer = options.sql.prepare('UPDATE host_report_handles SET deferred_at = ? WHERE object_key = ? AND consumed = 0');
   /**
    * Pulls of each scope that actually called GitHub. A later, narrower
-   * briefing must not erase the pulls a live handle from another scope needs:
-   * `decide` reloads that scope and does not call GitHub again.
+   * briefing must not erase the pulls a live handle from another scope needs.
+   * `decide` reloads that scope and does not call GitHub again. The map is
+   * empty after a restart; the pull row stored on the marker fills it.
    * @type {Map<string, { at: number, pulls: object[] }>}
    */
   const pullMemory = new Map();
@@ -1572,7 +1582,11 @@ export function createVocalReport(options) {
         sinceMs,
         filter.scope,
         filter.slug,
+        pullJsonOf(entry, snapshot.pulls),
       );
+    }
+    if (snapshot.pullsStored === true && snapshot.pullsUnavailable !== true) {
+      dropAbsentPulls(filter, snapshot.pulls, snapshot.pullsTruncated);
     }
     const visible = assigned.filter((entry) => !entry.consumed);
     const unrecognized = scopeUnrecognized(snapshot.unrecognized, snapshot.projects, filter);
@@ -1677,6 +1691,8 @@ export function createVocalReport(options) {
       }
     } else if (remembered && clock - remembered.at <= REPORT_TTL_MS) {
       pulls = remembered.pulls;
+    } else {
+      pulls = pullsFromStore(filter, clock);
     }
     return {
       projects: projects.map(({ slug, name, workspace }) => ({ slug, name, workspace })),
@@ -1687,9 +1703,65 @@ export function createVocalReport(options) {
       pulls,
       note,
       unrecognized: pullResult ? pullResult.unrecognized : [],
+      pullsStored: Boolean(pullResult),
+      pullsUnavailable: Boolean(pullResult && pullResult.unavailable === true),
+      pullsTruncated: pullResult && Array.isArray(pullResult.truncated) ? pullResult.truncated : [],
       sinceMs,
       now: clock,
     };
+  }
+
+  /**
+   * Pull rows saved with live markers of this scope. Used when the process
+   * has no in-memory copy, which is every restart.
+   * @param {ReturnType<typeof parseScope>} filter
+   * @param {number} clock
+   */
+  function pullsFromStore(filter, clock) {
+    const key = pullKey(filter);
+    const rows = storedPulls.all();
+    /** @type {object[]} */
+    const pulls = [];
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (!row || pullKey({ scope: row.scope, slug: row.slug }) !== key) continue;
+      if (clock - Number(row.updated_at) > REPORT_TTL_MS) continue;
+      const pull = parseStoredPull(row.pull_json);
+      if (pull) pulls.push(pull);
+    }
+    return pulls;
+  }
+
+  /**
+   * A complete read is the new truth for this scope. A pull that was not
+   * listed is no longer resolvable after a restart. A truncated project and
+   * an outage keep what they already stored: the page may be partial.
+   * @param {ReturnType<typeof parseScope>} filter
+   * @param {object[]} pulls
+   * @param {{ slug?: string }[]} truncated
+   */
+  function dropAbsentPulls(filter, pulls, truncated) {
+    const key = pullKey(filter);
+    /** @type {Set<string>} */
+    const live = new Set();
+    for (const pull of Array.isArray(pulls) ? pulls : []) {
+      if (!pull || !isProject(pull.slug) || !Number.isInteger(pull.number) || pull.number < 1) continue;
+      live.add(`pr:${pull.slug}#${pull.number}`);
+    }
+    /** @type {Set<string>} */
+    const skipped = new Set();
+    for (const row of Array.isArray(truncated) ? truncated : []) {
+      if (row && typeof row.slug === 'string' && row.slug) skipped.add(row.slug);
+    }
+    const rows = storedPulls.all();
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (!row || typeof row.object_key !== 'string') continue;
+      if (pullKey({ scope: row.scope, slug: row.slug }) !== key) continue;
+      if (live.has(row.object_key)) continue;
+      const mark = row.object_key.lastIndexOf('#');
+      const slug = row.object_key.startsWith('pr:') && mark > 3 ? row.object_key.slice(3, mark) : '';
+      if (skipped.has(slug)) continue;
+      clearPull.run(row.object_key);
+    }
   }
 
   /**
@@ -1902,6 +1974,46 @@ function capNotices(kindDropped, itemDropped) {
 function pullKey(filter) {
   if (!filter || filter.scope === 'global' || typeof filter.slug !== 'string' || !filter.slug) return 'global';
   return `${filter.scope}:${filter.slug}`;
+}
+
+/**
+ * JSON stored on a pull marker. Other kinds store nothing.
+ * @param {{ object_key?: string }} entry
+ * @param {object[]} pulls
+ */
+function pullJsonOf(entry, pulls) {
+  if (!entry || typeof entry.object_key !== 'string' || !entry.object_key.startsWith('pr:')) return null;
+  const pull = (Array.isArray(pulls) ? pulls : []).find((row) => row && `pr:${row.slug}#${row.number}` === entry.object_key);
+  if (!pull || !isProject(pull.slug) || !Number.isInteger(pull.number) || pull.number < 1) return null;
+  return JSON.stringify({
+    slug: pull.slug,
+    number: pull.number,
+    title: typeof pull.title === 'string' ? pull.title.slice(0, 200) : '',
+    ready: pull.ready === true,
+  });
+}
+
+/**
+ * A stored pull row. Anything else is ignored, so a bad value cannot abort the briefing.
+ * @param {unknown} text
+ */
+function parseStoredPull(text) {
+  if (typeof text !== 'string' || !text) return null;
+  let row;
+  try {
+    row = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!row || typeof row !== 'object') return null;
+  if (!isProject(row.slug) || !Number.isInteger(row.number) || row.number < 1) return null;
+  if (typeof row.ready !== 'boolean') return null;
+  return {
+    slug: row.slug,
+    number: row.number,
+    title: typeof row.title === 'string' ? row.title.slice(0, 200) : '',
+    ready: row.ready,
+  };
 }
 
 /**

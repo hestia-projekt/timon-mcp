@@ -40,6 +40,7 @@ import {
   spokenLeak,
 } from '../../host/report.js';
 import { REPORT_TOOLS } from '../../host/report-tools.js';
+import { startStandalone } from '../../host/standalone.js';
 import { createFakeCtx } from '../helpers/fake-ctx.js';
 import { FAKE_ACCOUNT_EMAIL, FAKE_ACCOUNT_ID } from '../helpers/fake-daemon.js';
 import { openStack } from '../helpers/standalone.js';
@@ -1429,6 +1430,38 @@ test('a scoped report leaves another scope\'s pulls for a live handle', async (t
   assert.equal(calls.length, reads);
   assert.deepEqual(calls[1], ['alpha']);
   assert.deepEqual(calls[2], ['alpha']);
+});
+
+test('a restarted host decides a live pull without calling GitHub', async (t) => {
+  const calls = [];
+  const github = async () => {
+    calls.push('read');
+    return {
+      pulls: [{ slug: 'beta', number: 9, title: 'Fil Beta', ready: true }],
+      unavailable: false,
+    };
+  };
+  const stack = await openStack(t, { github });
+  const report = await callOk(stack, 'activity_report', { scope: 'global' });
+  const beta = report.items.find((item) => item.title_spoken === 'Fil Beta');
+  assert.ok(beta);
+  assert.equal(calls.length, 1);
+  await stack.host.close();
+  const restarted = await startStandalone({
+    port: 0,
+    daemonUrl: stack.daemonUrl,
+    tokenFile: stack.tokenFile,
+    dbFile: stack.dbFile,
+    env: { [BEARER_SECRET]: stack.bearer },
+    journal: stack.journal,
+    logs: stack.logs,
+    pendingPoll: false,
+    github,
+  });
+  t.after(() => restarted.close());
+  const decided = await callOk({ ...stack, host: restarted }, 'decide', { handle: beta.handle, choice: 'lancer' });
+  assert.equal(decided.spoken, 'Le pilote est lancé.');
+  assert.equal(calls.length, 1);
 });
 
 test('a treated point comes back after the session and not before', async (t) => {

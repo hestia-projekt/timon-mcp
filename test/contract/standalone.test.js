@@ -982,7 +982,7 @@ test('migrations apply once and the state file reopens', async (t) => {
   });
   t.after(() => again.close());
   const count = again.ctx.sql.prepare('SELECT COUNT(*) AS n FROM schema_migrations').get();
-  assert.equal(Number(count.n), 10);
+  assert.equal(Number(count.n), 11);
   const applied = again.ctx.sql.prepare('SELECT name FROM schema_migrations ORDER BY name').all().map((row) => row.name);
   assert.deepEqual(applied, [
     '001-oauth.sql',
@@ -995,6 +995,7 @@ test('migrations apply once and the state file reopens', async (t) => {
     '007-report-defer.sql',
     '008-report-since.sql',
     '009-report-scope.sql',
+    '010-report-pull.sql',
   ]);
   const seqTable = again.ctx.sql.prepare(
     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'host_pending_webhook_seq'",
