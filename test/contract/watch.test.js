@@ -9,10 +9,12 @@ import { sha256Hex } from '../../lib/auth/crypto.js';
 import { BEARER_SECRET } from '../../lib/constants.js';
 import { deliverWatch, resolveTelegramConfig } from '../../lib/mcp/watch-deliver.js';
 import { apply } from '../../lib/index.js';
-import { CARD_CAP, DETAIL_CAP, LIST_CAP, PROJECT_CAP, createWatchEngine, resolveSubscriber } from '../../lib/mcp/watch.js';
+import { CARD_CAP, DETAIL_CAP, LIST_CAP, PROJECT_CAP, createWatchEngine, noteLaunchFromResult, resolveSubscriber } from '../../lib/mcp/watch.js';
 import { DIRECT_PASS_CAP } from '../../host/watch.js';
 import { TASK_LIST_MAX_BYTES } from '../../host/daemon.js';
+import { publishedHostTools } from '../../host/mission-tools.js';
 import { startStandalone } from '../../host/standalone.js';
+import { publishedPluginTools } from '../../lib/mcp/index.js';
 import { createFakeCtx } from '../helpers/fake-ctx.js';
 import { openStack } from '../helpers/standalone.js';
 
@@ -2094,6 +2096,146 @@ test('the daemon refuses a project or workspace alert and hides one that would n
   assert.equal(pushed.some((row) => row.kind === 'task' && row.id === 'taskalive01'), true);
 });
 
+test('a pass re-reads the watch after a slow daemon read', async (t) => {
+  const removed = await openRacingWatch(t, null);
+  removed.stack.host.ctx.watchEngine.unwatch(removed.sub, 'project', 'alpha');
+  removed.hold.release();
+  await removed.poll;
+  assert.equal(removed.receiver.requests.length, 0);
+  assert.deepEqual(drain(removed.stack, removed.sub), []);
+  assert.equal(emitRows(removed.stack).some((row) => String(row.dedup_key).includes('raceopen01')), false);
+
+  const cleared = await openRacingWatch(t, { on: ['done'], channel: 'webhook' });
+  cleared.stack.host.ctx.watchEngine.clearAlert(cleared.sub, 'project', 'alpha');
+  cleared.hold.release();
+  await cleared.poll;
+  assert.equal(cleared.receiver.requests.length, 0);
+  const quiet = drain(cleared.stack, cleared.sub).filter((event) => event.data.id === 'raceopen01');
+  assert.equal(quiet.length, 1);
+  assert.equal(quiet[0].data.status, 'DONE');
+  assert.equal(emitRows(cleared.stack).find((row) => String(row.dedup_key).includes('raceopen01'))?.push, 'none');
+
+  const armed = await openRacingWatch(t, null);
+  armed.stack.host.ctx.watchEngine.setAlert(
+    armed.sub,
+    { kind: 'project', target: 'alpha', label: '', project: 'alpha' },
+    { on: ['done'], channel: 'webhook' },
+  );
+  armed.hold.release();
+  await armed.poll;
+  assert.equal(armed.receiver.requests.length, 1);
+  assert.equal(JSON.parse(armed.receiver.requests[0].body).watch.id, 'raceopen01');
+  const pushed = drain(armed.stack, armed.sub).filter((event) => event.data.id === 'raceopen01');
+  assert.equal(pushed.length, 1);
+  assert.equal(emitRows(armed.stack).find((row) => String(row.dedup_key).includes('raceopen01'))?.push, 'webhook');
+});
+
+test('an external project watch suggests no unusable action, and a launch keeps its read', async (t) => {
+  const host = await openStack(t);
+  const hostTools = new Set(publishedHostTools().map((tool) => tool.name));
+  const sub = await staticSubscriber(host, 'acts');
+  const session = { 'mcp-session-id': 'acts' };
+  putTask(host, 'exttask0001', 'alpha', 'IN_PROGRESS', { title: 'External task' });
+  const sample = host.daemon.missions.get('ephmission01');
+  host.daemon.missions.set('extmiss0001', {
+    ...sample,
+    id: 'extmiss0001',
+    agent_name: 'alpha.coder',
+    status: 'running',
+    title: 'External mission',
+  });
+  host.host.ctx.watchEngine.note(sub, { kind: 'project', target: 'alpha', label: '', project: 'alpha' }, null);
+  await host.host.pollWatch();
+  assert.deepEqual(drain(host, sub), []);
+
+  host.daemon.tasks.get('exttask0001').status = 'DONE';
+  host.daemon.missions.get('extmiss0001').status = 'completed';
+  const asked = await call(host, 'ask_main', { project: 'alpha', message: 'réponds OK et termine' }, session);
+  assert.equal(asked.body.result.isError, false);
+  const missionId = asked.body.result.structuredContent.mission_id;
+  host.daemon.missions.get(missionId).status = 'completed';
+  const created = await call(host, 'add_task', {
+    project: 'alpha',
+    title: 'Launched task',
+    agent: 'alpha.coder',
+    type: 'chore',
+  }, session);
+  assert.equal(created.body.result.isError, false);
+  const taskId = created.body.result.structuredContent.id;
+  await daemonSend(host, 'PUT', `/api/tasks/${taskId}`, { status: 'DONE' });
+  await host.host.pollWatch();
+
+  assert.equal(host.host.ctx.sql.prepare('SELECT id FROM host_tasks WHERE id = ?').get('exttask0001'), undefined);
+  assert.equal(host.host.ctx.sql.prepare('SELECT id FROM host_missions WHERE id = ?').get('extmiss0001'), undefined);
+  assert.equal(host.host.ctx.sql.prepare('SELECT id FROM host_missions WHERE id = ?').get(missionId).id, missionId);
+  const events = drain(host, sub);
+  const extTask = events.find((event) => event.data.id === 'exttask0001' && event.data.kind === 'task');
+  const extMission = events.find((event) => event.data.id === 'extmiss0001');
+  const ownTask = events.find((event) => event.data.id === taskId && event.data.kind === 'task');
+  const ownMission = events.find((event) => event.data.id === missionId);
+  assert.ok(extTask);
+  assert.ok(extMission);
+  assert.ok(ownTask);
+  assert.ok(ownMission);
+  assert.equal(extTask.actions.some((action) => action.tool === 'get_task' && action.arguments.task_id === 'exttask0001'), true);
+  assert.equal(extTask.actions.some((action) => action.tool === 'get_reply'), false);
+  assert.equal(extMission.actions.some((action) => action.tool === 'get_mission_state' && action.arguments.mission_id === 'extmiss0001'), true);
+  assert.equal(extMission.actions.some((action) => action.tool === 'get_reply'), false);
+  assert.equal(ownTask.actions.some((action) => action.tool === 'get_task' && action.arguments.task_id === taskId), true);
+  assert.equal(ownMission.actions.some((action) => action.tool === 'get_reply' && action.arguments.mission_id === missionId), true);
+  assert.equal(ownMission.actions.some((action) => action.tool === 'get_mission_state'), false);
+  for (const event of events) {
+    for (const action of event.actions) assert.equal(hostTools.has(action.tool), true, action.tool);
+  }
+
+  const opened = await createFakeCtx();
+  t.after(() => opened.close());
+  const ctx = opened.ctx;
+  /** @type {Map<string, object>} */
+  const tasks = new Map();
+  /** @type {Map<string, object>} */
+  const missions = new Map();
+  ctx.watchSource = async () => ({
+    tasks: [...tasks.values()],
+    missions: [...missions.values()],
+  });
+  const engine = createWatchEngine(ctx);
+  ctx.watchEngine = engine;
+  const pluginTools = new Set(publishedPluginTools().map((tool) => tool.name));
+  const reader = 'token:static';
+  noteLaunchFromResult(ctx, reader, 'ask_main', { mission_id: 'mylaunch01' }, null);
+  noteLaunchFromResult(ctx, reader, 'create_task', { id: 'tasklaunch1', title: 'Launched' }, null);
+  tasks.set('tasklaunch1', { id: 'tasklaunch1', title: 'Launched', status: 'DONE', project: 'alpha', done_comment: '' });
+  missions.set('mylaunch01', { id: 'mylaunch01', title: 'Launched', status: 'completed', project: 'alpha', agent_name: 'alpha.coder' });
+  tasks.set('exttask0001', { id: 'exttask0001', title: 'External', status: 'IN_PROGRESS', project: 'alpha', done_comment: '' });
+  missions.set('extmiss0001', { id: 'extmiss0001', title: 'External', status: 'running', project: 'alpha', agent_name: 'alpha.coder' });
+  engine.note(reader, { kind: 'project', target: 'alpha', label: '', project: 'alpha' }, null);
+  await engine.poll();
+  const launched = engine.take(reader, {}).events;
+  const launchedTask = launched.find((event) => event.data.id === 'tasklaunch1');
+  const launchedMission = launched.find((event) => event.data.id === 'mylaunch01');
+  assert.ok(launchedTask);
+  assert.ok(launchedMission);
+  assert.equal(launched.some((event) => event.data.id === 'exttask0001' || event.data.id === 'extmiss0001'), false);
+  assert.equal(launchedTask.actions.some((action) => action.tool === 'get_task'), false);
+  assert.equal(launchedTask.actions.some((action) => action.tool === 'get_updates'), true);
+  assert.equal(launchedMission.actions.some((action) => action.tool === 'get_reply' && action.arguments.mission_id === 'mylaunch01'), true);
+  assert.equal(launchedMission.actions.some((action) => action.tool === 'get_mission_state'), false);
+  tasks.get('exttask0001').status = 'DONE';
+  missions.get('extmiss0001').status = 'completed';
+  await engine.poll();
+  const external = engine.take(reader, {}).events;
+  const libTask = external.find((event) => event.data.id === 'exttask0001');
+  const libMission = external.find((event) => event.data.id === 'extmiss0001');
+  assert.ok(libTask);
+  assert.ok(libMission);
+  assert.deepEqual(libTask.actions.map((action) => action.tool), ['get_updates']);
+  assert.deepEqual(libMission.actions.map((action) => action.tool), ['get_updates']);
+  for (const event of [...launched, ...external]) {
+    for (const action of event.actions) assert.equal(pluginTools.has(action.tool), true, action.tool);
+  }
+});
+
 for (const mode of ['host', 'lib']) {
   test(`a project that joins a watched workspace is baselined before it alerts (${mode})`, async (t) => {
     const driver = await openWatchDriver(t, mode);
@@ -2719,6 +2861,74 @@ function verifySignature(request, secret) {
   const standardExpected = createHmac('sha256', key).update(`${id}.${seconds}.${request.body}`).digest('base64');
   const got = standard.startsWith('v1,') ? standard.slice(3) : '';
   assert.equal(timingSafeEqual(Buffer.from(standardExpected), Buffer.from(got)), true);
+}
+
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {{ on: string[], channel: string } | null} alert
+ */
+async function openRacingWatch(t, alert) {
+  const receiver = await startReceiver();
+  t.after(() => receiver.close());
+  const stack = await openStack(t, {
+    sleep: async () => {},
+    env: webhookEnv(receiver.url),
+  });
+  const sub = await staticSubscriber(stack, 'race');
+  putTask(stack, 'raceopen01', 'alpha', 'IN_PROGRESS', { title: 'Race' });
+  stack.host.ctx.watchEngine.note(sub, {
+    kind: 'project',
+    target: 'alpha',
+    label: '',
+    project: 'alpha',
+  }, alert);
+  await stack.host.pollWatch();
+  assert.deepEqual(drain(stack, sub), []);
+  stack.daemon.tasks.get('raceopen01').status = 'DONE';
+  const hold = holdNextRead(stack);
+  t.after(() => hold.release());
+  const poll = stack.host.pollWatch();
+  await hold.untilHeld();
+  return { stack, sub, receiver, hold, poll };
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ */
+function holdNextRead(stack) {
+  /** @type {(value?: unknown) => void} */
+  let open = () => {};
+  const gate = new Promise((resolve) => { open = resolve; });
+  const source = stack.host.ctx.watchSource.bind(stack.host.ctx);
+  let held = false;
+  let released = false;
+  stack.host.ctx.watchSource = async (hint) => {
+    if (!held) {
+      held = true;
+      await gate;
+    }
+    return source(hint);
+  };
+  return {
+    release() {
+      if (released) return;
+      released = true;
+      open();
+    },
+    async untilHeld() {
+      for (let i = 0; i < 100 && !held; i += 1) {
+        await new Promise((resolve) => { setTimeout(resolve, 10); });
+      }
+      if (!held) throw new Error('the daemon read did not start');
+    },
+  };
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ */
+function emitRows(stack) {
+  return stack.host.ctx.sql.prepare('SELECT dedup_key, push FROM mcp_watch_emit').all();
 }
 
 async function startReceiver() {
