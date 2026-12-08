@@ -1184,7 +1184,7 @@ export function createGithubPulls(now = Date.now, deps = {}) {
         let known = cwd ? origins.get(cwd) : undefined;
         if (!known || now() - known.at >= GITHUB_CACHE_MS) {
           const looked = await repoOf(cwd || null, run, ac.signal);
-          if (looked.timedOut) {
+          if (looked.outage === true || looked.timedOut) {
             failed = true;
             return;
           }
@@ -1269,31 +1269,45 @@ async function mapLimit(items, limit, fn) {
 }
 
 /**
+ * Quiet only for a project with no configured cwd, or a repository whose
+ * `origin` is absent (git exit 2). Every other miss is an outage, and the
+ * briefing says GitHub could not be read.
  * @param {string | null} cwd
  * @param {typeof runCommand} run
  * @param {AbortSignal} signal
- * @returns {Promise<{ repo: string | null, timedOut: boolean, unrecognized: boolean }>}
+ * @returns {Promise<{ repo: string | null, timedOut: boolean, unrecognized: boolean, outage: boolean }>}
  */
 async function repoOf(cwd, run, signal) {
-  const none = (timedOut) => ({ repo: null, timedOut, unrecognized: false });
+  const quiet = () => ({ repo: null, timedOut: false, unrecognized: false, outage: false });
+  const outage = (timedOut = false) => ({ repo: null, timedOut, unrecognized: false, outage: true });
+  if (cwd == null || cwd === '') return quiet();
   if (typeof cwd !== 'string' || !cwd.startsWith('/') || cwd.includes('\0') || cwd.includes('..')) {
-    return none(false);
+    return outage();
   }
   try {
     const info = await stat(cwd);
-    if (!info.isDirectory()) return none(false);
+    if (!info.isDirectory()) return outage();
   } catch {
-    return none(false);
+    return outage();
   }
-  if (signal.aborted) return none(true);
-  const remote = await run('git', ['-C', cwd, 'remote', 'get-url', 'origin'], 4000, signal, cwd);
+  if (signal.aborted) return outage(true);
+  let remote;
+  try {
+    remote = await run('git', ['-C', cwd, 'remote', 'get-url', 'origin'], 4000, signal, cwd);
+  } catch {
+    return outage();
+  }
   // `code` -1 with no deadline means `git` did not run (missing binary,
   // ENOENT, or a directory the process could not use). Same outage as a
-  // timeout. A real non-zero exit is a repository with no origin.
-  if (remote.timedOut || remote.code === -1) return none(true);
-  if (remote.code !== 0) return none(false);
-  const repo = githubRepo(remote.out.trim());
-  return { repo, timedOut: false, unrecognized: repo === null };
+  // timeout. Exit 2 is git's code for "No such remote". Any other status
+  // failed to read the remote.
+  if (!remote) return outage();
+  if (remote.timedOut || remote.code === -1) return outage(true);
+  if (remote.code === 2) return quiet();
+  if (remote.code !== 0) return outage();
+  const text = typeof remote.out === 'string' ? remote.out.trim() : '';
+  const repo = githubRepo(text);
+  return { repo, timedOut: false, unrecognized: repo === null, outage: false };
 }
 
 /**
@@ -1318,10 +1332,16 @@ export function githubRepo(url) {
  * @param {AbortSignal} signal
  */
 async function listPulls(repo, run, signal) {
-  const ran = await run('gh', [
-    'pr', 'list', '--repo', repo, '--state', 'open', '--limit', String(GITHUB_PR_LIMIT),
-    '--json', 'number,title,isDraft,reviewDecision,mergeStateStatus,statusCheckRollup',
-  ], 8000, signal);
+  let ran;
+  try {
+    ran = await run('gh', [
+      'pr', 'list', '--repo', repo, '--state', 'open', '--limit', String(GITHUB_PR_LIMIT),
+      '--json', 'number,title,isDraft,reviewDecision,mergeStateStatus,statusCheckRollup',
+    ], 8000, signal);
+  } catch {
+    return { pulls: [], error: true, timedOut: false };
+  }
+  if (!ran) return { pulls: [], error: true, timedOut: false };
   if (ran.timedOut) return { pulls: [], error: true, timedOut: true };
   if (ran.code !== 0) return { pulls: [], error: true, timedOut: false };
   return { ...parseGhPulls(ran.out), timedOut: false };

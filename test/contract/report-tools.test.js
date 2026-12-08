@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -1522,7 +1522,7 @@ test('githubRepo accepts ssh URLs and an unknown origin is reported', async () =
           const cwd = args[args.indexOf('-C') + 1];
           gitCalls.push(cwd);
           const leaf = String(cwd).split('/').pop();
-          if (leaf === 'plain') return Promise.resolve({ code: 1, out: '', timedOut: false });
+          if (leaf === 'plain') return Promise.resolve({ code: 2, out: '', timedOut: false });
           return Promise.resolve({ code: 0, out: `${urls[leaf]}\n`, timedOut: false });
         }
         const repo = args[args.indexOf('--repo') + 1];
@@ -1640,11 +1640,253 @@ test('an unreadable directory is unavailable and a missing origin stays quiet', 
     assert.deepEqual(noOrigin.unrecognized, []);
 
     const notRepo = await pulls([{ slug: 'plain', cwd: plain }]);
-    assert.equal(notRepo.unavailable, false);
+    assert.equal(notRepo.unavailable, true);
     assert.deepEqual(notRepo.pulls, []);
     assert.deepEqual(notRepo.unrecognized, []);
   } finally {
     chmodSync(blocked, 0o755);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function openPull(number, title) {
+  return {
+    code: 0,
+    out: JSON.stringify([{
+      number,
+      title,
+      isDraft: false,
+      reviewDecision: 'APPROVED',
+      mergeStateStatus: 'CLEAN',
+      statusCheckRollup: [{ conclusion: 'SUCCESS' }],
+    }]),
+    timedOut: false,
+  };
+}
+
+test('a removed configured cwd is unavailable, and no cwd stays quiet', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'report-gh-gone-'));
+  const gone = join(root, 'gone');
+  const live = join(root, 'live');
+  mkdirSync(gone);
+  mkdirSync(live);
+  rmSync(gone, { recursive: true, force: true });
+  const calls = [];
+  try {
+    const pulls = createGithubPulls(() => 1_700_000_000_000, {
+      run(cmd) {
+        calls.push(cmd);
+        if (cmd === 'git') {
+          return Promise.resolve({ code: 0, out: 'https://github.com/acme/live.git\n', timedOut: false });
+        }
+        return Promise.resolve(openPull(4, 'Ouverte'));
+      },
+    });
+    const quiet = await pulls([{ slug: 'none', cwd: null }, { slug: 'blank' }]);
+    assert.equal(quiet.unavailable, false);
+    assert.deepEqual(quiet.pulls, []);
+    assert.deepEqual(quiet.unrecognized, []);
+    assert.equal(calls.length, 0);
+
+    calls.length = 0;
+    const removed = await pulls([
+      { slug: 'gone', cwd: gone },
+      { slug: 'live', cwd: live },
+    ]);
+    assert.equal(removed.unavailable, true);
+    assert.deepEqual(removed.pulls, [{ slug: 'live', number: 4, title: 'Ouverte', ready: true }]);
+    assert.deepEqual(removed.unrecognized, []);
+    assert.deepEqual(calls.filter((cmd) => cmd === 'git'), ['git']);
+    assert.equal(JSON.stringify(removed).includes(root), false);
+
+    calls.length = 0;
+    const again = await pulls([{ slug: 'gone', cwd: gone }]);
+    assert.equal(again.unavailable, true);
+    assert.deepEqual(again.pulls, []);
+    assert.deepEqual(calls, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a configured cwd whose stat fails is unavailable before git runs', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'report-gh-sealed-'));
+  const parent = join(root, 'sealed');
+  const cwd = join(parent, 'proj');
+  mkdirSync(cwd, { recursive: true });
+  chmodSync(parent, 0);
+  const calls = [];
+  try {
+    const pulls = createGithubPulls(() => 1_700_000_000_000, {
+      run(cmd) {
+        calls.push(cmd);
+        return Promise.resolve({ code: 0, out: 'https://github.com/acme/proj.git\n', timedOut: false });
+      },
+    });
+    const denied = await pulls([{ slug: 'sealed', cwd }]);
+    assert.equal(denied.unavailable, true);
+    assert.deepEqual(denied.pulls, []);
+    assert.deepEqual(denied.unrecognized, []);
+    assert.deepEqual(calls, []);
+    assert.equal(JSON.stringify(denied).includes(root), false);
+
+    const again = await pulls([{ slug: 'sealed', cwd }]);
+    assert.equal(again.unavailable, true);
+    assert.deepEqual(calls, []);
+  } finally {
+    chmodSync(parent, 0o755);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a configured cwd that is not a directory is unavailable', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'report-gh-file-'));
+  const file = join(root, 'notes');
+  writeFileSync(file, 'x');
+  const calls = [];
+  try {
+    const pulls = createGithubPulls(() => 1_700_000_000_000, {
+      run(cmd) {
+        calls.push(cmd);
+        return Promise.resolve({ code: 2, out: '', timedOut: false });
+      },
+    });
+    const result = await pulls([{ slug: 'notes', cwd: file }]);
+    assert.equal(result.unavailable, true);
+    assert.deepEqual(result.pulls, []);
+    assert.deepEqual(result.unrecognized, []);
+    assert.deepEqual(calls, []);
+    assert.equal(JSON.stringify(result).includes(root), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a configured cwd refused before stat is unavailable', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'report-gh-path-'));
+  mkdirSync(join(root, 'leaf'));
+  const calls = [];
+  try {
+    const pulls = createGithubPulls(() => 1_700_000_000_000, {
+      run(cmd) {
+        calls.push(cmd);
+        return Promise.resolve({ code: 0, out: 'https://github.com/acme/leaf.git\n', timedOut: false });
+      },
+    });
+    const cases = [
+      ['relative', 'leaf'],
+      ['dotdot', `${root}/leaf/../leaf`],
+      ['nul', `${root}/leaf\0`],
+    ];
+    for (const [slug, cwd] of cases) {
+      calls.length = 0;
+      const result = await pulls([{ slug, cwd }]);
+      assert.equal(result.unavailable, true, slug);
+      assert.deepEqual(result.pulls, [], slug);
+      assert.deepEqual(result.unrecognized, [], slug);
+      assert.deepEqual(calls, [], slug);
+      assert.equal(JSON.stringify(result).includes(root), false, slug);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a git status other than a missing origin is unavailable', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'report-gh-git-'));
+  for (const leaf of ['alien', 'usage', 'bare']) mkdirSync(join(root, leaf));
+  const gitSeen = [];
+  try {
+    const pulls = createGithubPulls(() => 1_700_000_000_000, {
+      run(cmd, args) {
+        if (cmd !== 'git') return Promise.resolve({ code: 0, out: '[]', timedOut: false });
+        const cwd = args[args.indexOf('-C') + 1];
+        const leaf = String(cwd).split('/').pop();
+        gitSeen.push(leaf);
+        if (leaf === 'alien') return Promise.resolve({ code: 128, out: '', timedOut: false });
+        if (leaf === 'usage') return Promise.resolve({ code: 129, out: '', timedOut: false });
+        return Promise.resolve({ code: 2, out: '', timedOut: false });
+      },
+    });
+    const project = (leaf) => ({ slug: leaf, cwd: join(root, leaf) });
+    const alien = await pulls([project('alien')]);
+    assert.equal(alien.unavailable, true);
+    assert.deepEqual(alien.pulls, []);
+    assert.deepEqual(alien.unrecognized, []);
+    const usage = await pulls([project('usage')]);
+    assert.equal(usage.unavailable, true);
+    assert.deepEqual(usage.pulls, []);
+    const bare = await pulls([project('bare')]);
+    assert.equal(bare.unavailable, false);
+    assert.deepEqual(bare.pulls, []);
+
+    gitSeen.length = 0;
+    const again = await pulls([project('alien'), project('bare')]);
+    assert.equal(again.unavailable, true);
+    assert.deepEqual(gitSeen, ['alien']);
+    assert.equal(JSON.stringify(again).includes(root), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a git or GitHub reader that does not finish is unavailable', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'report-gh-throw-'));
+  mkdirSync(join(root, 'boom'));
+  mkdirSync(join(root, 'live'));
+  mkdirSync(join(root, 'empty'));
+  const gitSeen = [];
+  try {
+    const gitDown = createGithubPulls(() => 1_700_000_000_000, {
+      run(cmd, args) {
+        const cwd = args[args.indexOf('-C') + 1];
+        gitSeen.push(String(cwd).split('/').pop());
+        return Promise.reject(new Error('git failed'));
+      },
+    });
+    const thrown = await gitDown([{ slug: 'boom', cwd: join(root, 'boom') }]);
+    assert.equal(thrown.unavailable, true);
+    assert.deepEqual(thrown.pulls, []);
+    assert.deepEqual(thrown.unrecognized, []);
+
+    gitSeen.length = 0;
+    const again = await gitDown([{ slug: 'boom', cwd: join(root, 'boom') }]);
+    assert.equal(again.unavailable, true);
+    assert.deepEqual(gitSeen, ['boom']);
+
+    const nothing = createGithubPulls(() => 1_700_000_000_000, {
+      run(cmd) {
+        if (cmd === 'git') {
+          return Promise.resolve({ code: 0, out: 'https://github.com/acme/empty.git\n', timedOut: false });
+        }
+        return Promise.resolve(null);
+      },
+    });
+    const missing = await nothing([{ slug: 'empty', cwd: join(root, 'empty') }]);
+    assert.equal(missing.unavailable, true);
+    assert.deepEqual(missing.pulls, []);
+
+    const ghDown = createGithubPulls(() => 1_700_000_000_000, {
+      run(cmd, args) {
+        if (cmd === 'git') {
+          const cwd = args[args.indexOf('-C') + 1];
+          const leaf = String(cwd).split('/').pop();
+          return Promise.resolve({ code: 0, out: `https://github.com/acme/${leaf}.git\n`, timedOut: false });
+        }
+        const repo = args[args.indexOf('--repo') + 1];
+        if (repo === 'acme/boom') return Promise.reject(new Error('gh failed'));
+        return Promise.resolve(openPull(9, 'Ouverte'));
+      },
+    });
+    const mixed = await ghDown([
+      { slug: 'boom', cwd: join(root, 'boom') },
+      { slug: 'live', cwd: join(root, 'live') },
+    ]);
+    assert.equal(mixed.unavailable, true);
+    assert.deepEqual(mixed.pulls, [{ slug: 'live', number: 9, title: 'Ouverte', ready: true }]);
+    assert.deepEqual(mixed.unrecognized, []);
+    assert.equal(JSON.stringify(mixed).includes(root), false);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
