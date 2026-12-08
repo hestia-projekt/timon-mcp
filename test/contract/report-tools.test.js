@@ -2235,6 +2235,89 @@ test('a dropped mutator keeps the marker and does not retry', async (t) => {
   assert.equal(posts().length, 1);
 });
 
+test('a successful spawn with a malformed body keeps the marker and does not retry', async (t) => {
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  stack.daemon.missions.set('failmiss04', {
+    id: 'failmiss04',
+    agent_name: 'alpha.coder',
+    status: 'failed',
+    title: 'Corps illisible',
+    started_at: Date.now(),
+    ended_at: Date.now(),
+    running: false,
+  });
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  const item = report.items.find((row) => row.title_spoken === 'Corps illisible');
+  assert.ok(item);
+  stack.daemon.failNext({
+    status: 201,
+    method: 'POST',
+    path: '/api/missions',
+    body: 'not-a-mission',
+  });
+  const posts = () => stack.daemon.requests.filter((req) => req.method === 'POST' && req.path === '/api/missions');
+  const first = await callOk(stack, 'decide', {
+    handle: item.handle,
+    choice: 'lancer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(first.spoken, 'L\'action est peut-être partie.');
+  assert.equal(posts().length, 1);
+  const row = stack.host.ctx.sql.prepare('SELECT consumed FROM host_report_handles WHERE handle = ?').get(item.handle);
+  assert.equal(Number(row.consumed), 1);
+  const second = await call(stack, 'decide', {
+    handle: item.handle,
+    choice: 'lancer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(second.body.result.isError, true);
+  assert.match(second.body.result.content[0].text, /unknown handle/);
+  assert.equal(posts().length, 1);
+});
+
+test('a successful spawn whose local insert fails keeps the marker and does not retry', async (t) => {
+  const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
+  stack.daemon.missions.set('failmiss05', {
+    id: 'failmiss05',
+    agent_name: 'alpha.coder',
+    status: 'failed',
+    title: 'Journal local refuse',
+    started_at: Date.now(),
+    ended_at: Date.now(),
+    running: false,
+  });
+  const report = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  const item = report.items.find((row) => row.title_spoken === 'Journal local refuse');
+  assert.ok(item);
+  stack.host.ctx.sql.prepare(
+    "CREATE TRIGGER host_missions_refuse_insert BEFORE INSERT ON host_missions BEGIN SELECT RAISE(ABORT, 'insert refused'); END",
+  ).run();
+  const posts = () => stack.daemon.requests.filter((req) => req.method === 'POST' && req.path === '/api/missions');
+  const first = await callOk(stack, 'decide', {
+    handle: item.handle,
+    choice: 'lancer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(first.spoken, 'L\'action est peut-être partie.');
+  assert.equal(posts().length, 1);
+  const row = stack.host.ctx.sql.prepare('SELECT consumed FROM host_report_handles WHERE handle = ?').get(item.handle);
+  assert.equal(Number(row.consumed), 1);
+  const stored = stack.host.ctx.sql.prepare('SELECT COUNT(*) AS n FROM host_missions').get();
+  assert.equal(Number(stored.n), 0);
+  const second = await call(stack, 'decide', {
+    handle: item.handle,
+    choice: 'lancer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(second.body.result.isError, true);
+  assert.match(second.body.result.content[0].text, /unknown handle/);
+  assert.equal(posts().length, 1);
+});
+
 test('a follow-up read failure keeps the completed action', async (t) => {
   const stack = await openStack(t, { github: async () => ({ pulls: [], unavailable: false }) });
   const card = questionCard(QUESTION_ID, 'alpha.coder', 'Faut-il livrer ?', ['oui', 'non']);
