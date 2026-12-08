@@ -1501,8 +1501,13 @@ export function createVocalReport(options) {
     'UPDATE host_report_handles SET consumed = 0 WHERE object_key = ? AND consumed = 1',
   );
   const defer = options.sql.prepare('UPDATE host_report_handles SET deferred_at = ? WHERE object_key = ? AND consumed = 0');
-  /** Pulls from the last briefing that actually called GitHub. Decisions reuse this. */
-  let pullMemory = { at: 0, pulls: /** @type {object[]} */ ([]) };
+  /**
+   * Pulls of each scope that actually called GitHub. A later, narrower
+   * briefing must not erase the pulls a live handle from another scope needs:
+   * `decide` reloads that scope and does not call GitHub again.
+   * @type {Map<string, { at: number, pulls: object[] }>}
+   */
+  const pullMemory = new Map();
 
   /**
    * The period of this call, or the period stored with `handle` when the
@@ -1652,7 +1657,7 @@ export function createVocalReport(options) {
     }));
     const pullPromise = readGithub ? loadPulls(github, githubProjects, log) : Promise.resolve(null);
     const [missionResult, taskResult, cardResult, pullResult] = await Promise.all([
-      loadMissions(options.ctx, projects, filter),
+      loadMissions(options.ctx, projects, filter, log),
       loadTasks(options.ctx, log),
       loadCards(options.ctx, log),
       pullPromise,
@@ -1661,16 +1666,17 @@ export function createVocalReport(options) {
     let note = null;
     /** @type {{ source: string, slug: string, spoken: string }[]} */
     const pullOmissions = [];
+    const remembered = pullMemory.get(pullKey(filter));
     if (pullResult) {
       pulls = pullResult.pulls;
       note = pullResult.unavailable ? GITHUB_SENTENCE : null;
-      pullMemory = { at: clock, pulls };
+      pullMemory.set(pullKey(filter), { at: clock, pulls });
       const named = projects.map(({ slug, name, workspace }) => ({ slug, name, workspace }));
       for (const row of scopeUnrecognized(pullResult.truncated, named, filter)) {
         pullOmissions.push({ source: 'pulls', slug: row.slug, spoken: PULL_UNREAD });
       }
-    } else if (pullMemory.at > 0 && clock - pullMemory.at <= REPORT_TTL_MS) {
-      pulls = pullMemory.pulls;
+    } else if (remembered && clock - remembered.at <= REPORT_TTL_MS) {
+      pulls = remembered.pulls;
     }
     return {
       projects: projects.map(({ slug, name, workspace }) => ({ slug, name, workspace })),
@@ -1890,14 +1896,24 @@ function capNotices(kindDropped, itemDropped) {
 }
 
 /**
+ * Cache key for the pulls of one briefing scope.
+ * @param {ReturnType<typeof parseScope>} filter
+ */
+function pullKey(filter) {
+  if (!filter || filter.scope === 'global' || typeof filter.slug !== 'string' || !filter.slug) return 'global';
+  return `${filter.scope}:${filter.slug}`;
+}
+
+/**
  * One query per project in scope. The daemon filters on `project` before
  * `MISSION_PAGE`, so another project's rows cannot fill the page.
  * A global briefing has no project to send. A full page is then reported.
  * @param {object} ctx
  * @param {{ slug: string, workspace: string | null }[]} projects
  * @param {ReturnType<typeof parseScope>} filter
+ * @param {(message: string) => void} log
  */
-async function loadMissions(ctx, projects, filter) {
+async function loadMissions(ctx, projects, filter, log) {
   /** @type {Record<string, unknown>[]} */
   const rows = [];
   /** @type {{ source: string, status: string, project: string | null, spoken: string }[]} */
@@ -1908,7 +1924,19 @@ async function loadMissions(ctx, projects, filter) {
       /** @type {{ status: string, limit: number, project?: string }} */
       const query = { status, limit: MISSION_PAGE };
       if (project) query.project = project;
-      const list = await ctx.missions.listAll(query);
+      let list;
+      try {
+        list = await ctx.missions.listAll(query);
+      } catch (err) {
+        // The list route reports a body past 1 MiB as a failed read, the same
+        // code as an unreachable daemon. One status must not drop the briefing.
+        const code = err && typeof err === 'object' ? err.code : '';
+        if (code !== 'failed' && code !== 'too_large') throw err;
+        log('report mission list is unreadable');
+        const spoken = MISSION_UNREAD[status];
+        if (spoken) omissions.push({ source: 'missions', status, project, spoken });
+        continue;
+      }
       if (!Array.isArray(list)) continue;
       if (list.length >= MISSION_PAGE) {
         omissions.push({

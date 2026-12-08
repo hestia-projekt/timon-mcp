@@ -1354,6 +1354,83 @@ test('an unread task list is said aloud and returned in the data', async (t) => 
   assert.equal(JSON.stringify(stack.logs).includes('report task list is too large'), true);
 });
 
+test('one unreadable mission status stays an omission and the briefing continues', async (t) => {
+  const stack = await openStack(t, {
+    github: async () => ({ pulls: [], unavailable: false }),
+  });
+  stack.daemon.missions.set('huge-failed', {
+    id: 'huge-failed',
+    agent_name: 'alpha.coder',
+    status: 'failed',
+    title: 'Page illisible',
+    prompt: 'x'.repeat(RESPONSE_MAX_BYTES),
+    started_at: Date.now(),
+    ended_at: Date.now(),
+    running: false,
+  });
+  stack.daemon.missions.set('still-running', {
+    id: 'still-running',
+    agent_name: 'alpha.coder',
+    status: 'running',
+    title: 'Travail lisible',
+    started_at: Date.now(),
+    ended_at: null,
+    running: true,
+  });
+  stack.daemon.tasks.set('stillopen2', {
+    id: 'stillopen2',
+    title: 'Tâche lisible',
+    status: 'PENDING',
+    agent_name: 'alpha.coder',
+    project: 'alpha',
+    type: 'code',
+    priority: 1,
+    deps: '[]',
+    created_at: 1,
+    updated_at: 1,
+  });
+  const report = await callOk(stack, 'activity_report', { scope: 'global' });
+  assert.equal(report.spoken.includes(MISSION_UNREAD.failed), true);
+  assert.equal(report.spoken.includes(MISSION_UNREAD.running), false);
+  assert.equal(report.items.some((item) => item.title_spoken === 'Page illisible'), false);
+  assert.equal(report.items.some((item) => item.title_spoken === 'Travail lisible'), true);
+  assert.equal(report.items.some((item) => item.title_spoken === 'Tâche lisible'), true);
+  assert.equal(report.omissions.some((row) => row.source === 'missions' && row.status === 'failed' && row.spoken === MISSION_UNREAD.failed), true);
+  assert.equal(spokenLeak(report.spoken), false);
+  assert.equal(JSON.stringify(stack.logs).includes('report mission list is unreadable'), true);
+  assert.equal(JSON.stringify(report).includes('x'.repeat(80)), false);
+});
+
+test('a scoped report leaves another scope\'s pulls for a live handle', async (t) => {
+  const calls = [];
+  const stack = await openStack(t, {
+    github: async (projects) => {
+      calls.push(projects.map((project) => project.slug).sort());
+      return {
+        pulls: projects.map((project) => ({
+          slug: project.slug,
+          number: project.slug === 'alpha' ? 8 : 9,
+          title: project.slug === 'alpha' ? 'Fil Alpha' : 'Fil Beta',
+          ready: true,
+        })),
+        unavailable: false,
+      };
+    },
+  });
+  const global = await callOk(stack, 'activity_report', { scope: 'global' });
+  const beta = global.items.find((item) => item.title_spoken === 'Fil Beta');
+  assert.ok(beta);
+  await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  stack.daemon.projects.get('alpha').workspace = 'aile';
+  await callOk(stack, 'activity_report', { scope: 'workspace', slug: 'aile' });
+  const reads = calls.length;
+  const decided = await callOk(stack, 'decide', { handle: beta.handle, choice: 'lancer' });
+  assert.equal(decided.spoken, 'Le pilote est lancé.');
+  assert.equal(calls.length, reads);
+  assert.deepEqual(calls[1], ['alpha']);
+  assert.deepEqual(calls[2], ['alpha']);
+});
+
 test('a treated point comes back after the session and not before', async (t) => {
   let clock = 1_700_000_000_000;
   const stack = await openStack(t, {
