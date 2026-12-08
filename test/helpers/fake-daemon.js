@@ -43,6 +43,8 @@ export async function startFakeDaemon(options) {
   let failNext = null;
   /** Pathname whose response is followed by closing the listener. One shot. */
   let closeAfterPath = '';
+  /** After that response, drop any request that still arrives on an open socket. */
+  let refuseRequests = false;
   /** Chat page used for `?tail=`. `null` keeps the built-in short page. */
   /** @type {Array<Record<string, unknown>> | null} */
   let chatEvents = null;
@@ -165,6 +167,10 @@ export async function startFakeDaemon(options) {
   }));
 
   const server = createServer(async (req, res) => {
+    if (refuseRequests) {
+      req.socket.destroy();
+      return;
+    }
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -525,16 +531,22 @@ export async function startFakeDaemon(options) {
     if (method === 'GET' && url.pathname === '/api/auth/me') {
       // Release 0.1.8 `mePayload`: the address is on `user`. The host may
       // keep `user.id` and must drop everything else.
-      send(res, 200, fakeMe(accountUser));
       if (closeAfterPath === '/api/auth/me') {
         closeAfterPath = '';
-        // Stop accepting before this socket dies, so the next request cannot
-        // reuse it and is refused instead of reset.
+        // Stop accepting before the body returns. `Connection: close` makes
+        // the next call open a new socket, which is then refused. A
+        // keep-alive socket would still carry that call after `server.close()`,
+        // and destroying it on `finish` loses the race to the pooled write.
+        refuseRequests = true;
         void shut();
-        res.on('finish', () => {
-          req.socket.destroy();
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          connection: 'close',
         });
+        res.end(JSON.stringify(fakeMe(accountUser)));
+        return;
       }
+      send(res, 200, fakeMe(accountUser));
       return;
     }
     if (method === 'POST' && url.pathname.startsWith('/api/permissions/') && url.pathname.endsWith('/resolve')) {
@@ -745,8 +757,13 @@ export async function startFakeDaemon(options) {
     /**
      * After the next `GET /api/auth/me` response, stop accepting. The following
      * client call, still in the same `decide`, is `ECONNREFUSED`.
+     * Idle keep-alive sockets from earlier calls are dropped now, while
+     * nothing is in flight, so they cannot carry that call either.
      */
-    closeAfterAuth() { closeAfterPath = '/api/auth/me'; },
+    closeAfterAuth() {
+      closeAfterPath = '/api/auth/me';
+      if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+    },
     /**
      * Stops accepting connections. The next client call is `ECONNREFUSED`.
      * `listen()` binds the same port again.
@@ -756,6 +773,7 @@ export async function startFakeDaemon(options) {
     },
     async listen() {
       await shut();
+      refuseRequests = false;
       await new Promise((resolve, reject) => {
         const onError = (err) => reject(err);
         server.once('error', onError);
