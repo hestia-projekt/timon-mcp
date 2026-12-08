@@ -11,8 +11,11 @@
  * `next_decision`, and `decide`. The period (`since`) and the emitting
  * scope travel with the marker, so `decide` reloads the briefing that
  * issued it. The pull row is stored on that marker too: a restart drops
- * the in-memory map, and `decide` still does not call GitHub. A marker is
- * read from its object, not from the capped list.
+ * the in-memory map, and `decide` still does not call GitHub. A later read
+ * that is unavailable or partial does not replace the last complete pull
+ * snapshot, in memory or in sqlite. When a live pull marker is missing from
+ * that memory, `decide` uses the stored row. A marker is read from its
+ * object, not from the capped list.
  * A consumed marker does not take a seat under the kind caps or the 24.
  * `decide` claims that marker before the action. The claim is released only
  * when the failure happens before the mutator. Once that call has returned,
@@ -884,7 +887,7 @@ function entryFromObject(loaded, handle) {
   const stored = Array.isArray(loaded.stored) ? loaded.stored : [];
   const row = stored.find((item) => item && item.handle === handle);
   if (!row || typeof row.object_key !== 'string') return null;
-  const only = snapshotOf(loaded.snapshot, row.object_key);
+  const only = snapshotOf(loaded.snapshot, row.object_key) ?? storedPullSnapshot(loaded, row);
   if (!only) return null;
   const built = buildItems({ ...only, filter: loaded.filter });
   const found = built.find((item) => item.object_key === row.object_key);
@@ -892,6 +895,32 @@ function entryFromObject(loaded, handle) {
   const [entry] = assignHandles([found], stored, loaded.clock);
   if (!entry || entry.consumed) return null;
   return entry;
+}
+
+/**
+ * A live pull marker the in-memory snapshot does not list. The row stored
+ * with the marker is enough, and only while that marker is still inside
+ * the session window.
+ * @param {{ snapshot?: object, clock?: number }} loaded
+ * @param {{ object_key?: string, updated_at?: number, pull_json?: string }} row
+ */
+function storedPullSnapshot(loaded, row) {
+  if (!row || typeof row.object_key !== 'string' || !row.object_key.startsWith('pr:')) return null;
+  const clock = Number(loaded && loaded.clock);
+  const at = Number(row.updated_at);
+  if (!Number.isFinite(clock) || !Number.isFinite(at) || clock - at > REPORT_TTL_MS) return null;
+  const pull = parseStoredPull(row.pull_json);
+  if (!pull || `pr:${pull.slug}#${pull.number}` !== row.object_key) return null;
+  const snapshot = loaded && loaded.snapshot ? loaded.snapshot : {};
+  return {
+    projects: snapshot.projects,
+    missions: [],
+    tasks: [],
+    cards: [],
+    pulls: [pull],
+    sinceMs: snapshot.sinceMs,
+    now: snapshot.now,
+  };
 }
 
 /**
@@ -1478,7 +1507,9 @@ export function createVocalReport(options) {
   const github = options.github ?? createGithubPulls(now);
   const runners = runnerMap(options.runners ?? []);
   const forget = options.sql.prepare('DELETE FROM host_report_handles WHERE updated_at < ?');
-  const listed = options.sql.prepare('SELECT object_key, handle, consumed, updated_at, deferred_at FROM host_report_handles');
+  const listed = options.sql.prepare(
+    'SELECT object_key, handle, consumed, updated_at, deferred_at, pull_json FROM host_report_handles',
+  );
   const markerOf = options.sql.prepare(
     'SELECT object_key, since_ms, scope, slug FROM host_report_handles WHERE handle = ?',
   );
@@ -1515,7 +1546,9 @@ export function createVocalReport(options) {
    * briefing must not erase the pulls a live handle from another scope needs.
    * `decide` reloads that scope and does not call GitHub again. The map is
    * empty after a restart; the pull row stored on the marker fills it.
-   * @type {Map<string, { at: number, pulls: object[] }>}
+   * `complete` is a read that reached GitHub and was not cut short. A later
+   * unavailable or partial read leaves that list in place.
+   * @type {Map<string, { at: number, pulls: object[], complete: boolean }>}
    */
   const pullMemory = new Map();
 
@@ -1574,6 +1607,11 @@ export function createVocalReport(options) {
     const assigned = assignHandles(scoped, stored, clock);
     for (const entry of assigned) {
       const prev = stored.find((row) => row.object_key === entry.object_key);
+      // An incomplete read must not overwrite a pull row already stored.
+      const kept = snapshot.pullsComplete !== true
+        && prev
+        && typeof prev.pull_json === 'string'
+        && prev.pull_json;
       save.run(
         entry.object_key,
         entry.handle,
@@ -1582,10 +1620,10 @@ export function createVocalReport(options) {
         sinceMs,
         filter.scope,
         filter.slug,
-        pullJsonOf(entry, snapshot.pulls),
+        kept ? null : pullJsonOf(entry, snapshot.pulls),
       );
     }
-    if (snapshot.pullsStored === true && snapshot.pullsUnavailable !== true) {
+    if (snapshot.pullsComplete === true) {
       dropAbsentPulls(filter, snapshot.pulls, snapshot.pullsTruncated);
     }
     const visible = assigned.filter((entry) => !entry.consumed);
@@ -1678,13 +1716,28 @@ export function createVocalReport(options) {
     ]);
     let pulls = [];
     let note = null;
+    let pullsComplete = false;
     /** @type {{ source: string, slug: string, spoken: string }[]} */
     const pullOmissions = [];
     const remembered = pullMemory.get(pullKey(filter));
     if (pullResult) {
-      pulls = pullResult.pulls;
+      const truncated = Array.isArray(pullResult.truncated) ? pullResult.truncated : [];
+      const incomplete = pullResult.unavailable === true || truncated.length > 0;
+      const previous = remembered
+        && remembered.complete === true
+        && clock - remembered.at <= REPORT_TTL_MS
+        ? remembered
+        : null;
+      // Keep the last complete list. The outage or the cut page is only a note.
+      if (incomplete && previous) {
+        pulls = previous.pulls.slice();
+        pullMemory.set(pullKey(filter), { at: clock, pulls, complete: true });
+      } else {
+        pulls = Array.isArray(pullResult.pulls) ? pullResult.pulls : [];
+        pullsComplete = !incomplete;
+        pullMemory.set(pullKey(filter), { at: clock, pulls, complete: pullsComplete });
+      }
       note = pullResult.unavailable ? GITHUB_SENTENCE : null;
-      pullMemory.set(pullKey(filter), { at: clock, pulls });
       const named = projects.map(({ slug, name, workspace }) => ({ slug, name, workspace }));
       for (const row of scopeUnrecognized(pullResult.truncated, named, filter)) {
         pullOmissions.push({ source: 'pulls', slug: row.slug, spoken: PULL_UNREAD });
@@ -1703,8 +1756,7 @@ export function createVocalReport(options) {
       pulls,
       note,
       unrecognized: pullResult ? pullResult.unrecognized : [],
-      pullsStored: Boolean(pullResult),
-      pullsUnavailable: Boolean(pullResult && pullResult.unavailable === true),
+      pullsComplete,
       pullsTruncated: pullResult && Array.isArray(pullResult.truncated) ? pullResult.truncated : [],
       sinceMs,
       now: clock,
@@ -1733,8 +1785,8 @@ export function createVocalReport(options) {
 
   /**
    * A complete read is the new truth for this scope. A pull that was not
-   * listed is no longer resolvable after a restart. A truncated project and
-   * an outage keep what they already stored: the page may be partial.
+   * listed is no longer resolvable after a restart. The caller skips this
+   * when the read was unavailable or the page was partial.
    * @param {ReturnType<typeof parseScope>} filter
    * @param {object[]} pulls
    * @param {{ slug?: string }[]} truncated

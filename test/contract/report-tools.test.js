@@ -1464,6 +1464,68 @@ test('a restarted host decides a live pull without calling GitHub', async (t) =>
   assert.equal(calls.length, 1);
 });
 
+test('an unavailable reread keeps the last complete pull and decide still resolves it', async (t) => {
+  await assertPullSurvivesIncompleteRead(t, {
+    pulls: [],
+    unavailable: true,
+    truncated: [],
+  }, GITHUB_SENTENCE);
+});
+
+test('a partial reread keeps the last complete pull and decide still resolves it', async (t) => {
+  await assertPullSurvivesIncompleteRead(t, {
+    pulls: [{ slug: 'alpha', number: 99, title: 'Autre page', ready: false }],
+    unavailable: false,
+    truncated: [{ slug: 'alpha' }],
+  }, PULL_UNREAD);
+});
+
+test('decide uses the stored pull when the in-memory entry does not list it', async (t) => {
+  let mode = 'complete';
+  const github = async () => {
+    if (mode === 'complete') {
+      return {
+        pulls: [{ slug: 'alpha', number: 12, title: 'Fil complet', ready: true }],
+        unavailable: false,
+        truncated: [],
+      };
+    }
+    return { pulls: [], unavailable: true, truncated: [] };
+  };
+  const stack = await openStack(t, { github });
+  const first = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  const item = first.items.find((row) => row.title_spoken === 'Fil complet');
+  assert.ok(item);
+  await stack.host.close();
+  mode = 'later';
+  const restarted = await startStandalone({
+    port: 0,
+    daemonUrl: stack.daemonUrl,
+    tokenFile: stack.tokenFile,
+    dbFile: stack.dbFile,
+    env: { [BEARER_SECRET]: stack.bearer },
+    journal: stack.journal,
+    logs: stack.logs,
+    pendingPoll: false,
+    github,
+  });
+  t.after(() => restarted.close());
+  const host = { ...stack, host: restarted };
+  const second = await callOk(host, 'activity_report', { scope: 'project', slug: 'alpha' });
+  assert.equal(second.items.some((row) => row.title_spoken === 'Fil complet'), false);
+  const stored = restarted.ctx.sql.prepare(
+    'SELECT pull_json FROM host_report_handles WHERE object_key = ?',
+  ).get('pr:alpha#12');
+  assert.deepEqual(JSON.parse(stored.pull_json), {
+    slug: 'alpha',
+    number: 12,
+    title: 'Fil complet',
+    ready: true,
+  });
+  const decided = await callOk(host, 'decide', { handle: item.handle, choice: 'lancer' });
+  assert.equal(decided.spoken, 'Le pilote est lancé.');
+});
+
 test('a treated point comes back after the session and not before', async (t) => {
   let clock = 1_700_000_000_000;
   const stack = await openStack(t, {
@@ -2302,6 +2364,57 @@ async function callOk(stack, name, args) {
   const sent = await call(stack, name, args);
   assert.equal(sent.body.result?.isError, false, sent.text);
   return sent.body.result.structuredContent;
+}
+
+/**
+ * A complete briefing, then a same-scope read that does not replace it.
+ * The stored pull row and the marker stay resolvable.
+ * @param {import('node:test').TestContext} t
+ * @param {{ pulls: object[], unavailable: boolean, truncated: { slug: string }[] }} later
+ * @param {string} sentence
+ */
+async function assertPullSurvivesIncompleteRead(t, later, sentence) {
+  let mode = 'complete';
+  let calls = 0;
+  const stack = await openStack(t, {
+    github: async () => {
+      calls += 1;
+      if (mode === 'complete') {
+        return {
+          pulls: [{ slug: 'alpha', number: 12, title: 'Fil complet', ready: true }],
+          unavailable: false,
+          truncated: [],
+        };
+      }
+      return later;
+    },
+  });
+  const first = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  const item = first.items.find((row) => row.title_spoken === 'Fil complet');
+  assert.ok(item);
+  assert.equal(calls, 1);
+  mode = 'later';
+  const second = await callOk(stack, 'activity_report', { scope: 'project', slug: 'alpha' });
+  assert.equal(second.spoken.includes(sentence), true);
+  assert.equal(second.items.some((row) => row.handle === item.handle && row.title_spoken === 'Fil complet'), true);
+  const stored = stack.host.ctx.sql.prepare(
+    'SELECT pull_json FROM host_report_handles WHERE object_key = ?',
+  ).get('pr:alpha#12');
+  assert.deepEqual(JSON.parse(stored.pull_json), {
+    slug: 'alpha',
+    number: 12,
+    title: 'Fil complet',
+    ready: true,
+  });
+  const reads = calls;
+  const decided = await callOk(stack, 'decide', {
+    handle: item.handle,
+    choice: 'lancer',
+    scope: 'project',
+    slug: 'alpha',
+  });
+  assert.equal(decided.spoken, 'Le pilote est lancé.');
+  assert.equal(calls, reads);
 }
 
 /**
