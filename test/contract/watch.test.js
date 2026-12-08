@@ -135,6 +135,139 @@ test('a direct watch is read when the board list is past the cap', async (t) => 
   assert.equal(events[0].data.id, taskId);
 });
 
+test('forty slow direct reads stay inside the pass budget and finish next pass', async (t) => {
+  const stack = await openStack(t);
+  /** @type {string[]} */
+  const ids = [];
+  for (let i = 0; i < 40; i += 1) {
+    const created = await daemonSend(stack, 'POST', '/api/tasks', {
+      title: `Held ${i}`,
+      project: 'alpha',
+      agent_name: 'alpha.coder',
+      type: 'chore',
+    });
+    ids.push(created.task.id);
+    const watched = await call(stack, 'watch', { task_id: created.task.id });
+    assert.equal(watched.body.result.isError, false);
+  }
+
+  const budget = 1200;
+  const wave = 200;
+  let now = 0;
+  /** @type {{ id: string, resolve: (row: unknown) => void }[]} */
+  const pendingReads = [];
+  /** @type {{ resolve: () => void }[]} */
+  const sleeps = [];
+  let open = 0;
+  let maxOpen = 0;
+  const realRead = stack.host.ctx.kanban.read.bind(stack.host.ctx.kanban);
+  stack.host.ctx.watchDirectBudgetMs = budget;
+  stack.host.ctx.watchDirectNow = () => now;
+  stack.host.ctx.watchDirectSleep = () => new Promise((resolve) => {
+    sleeps.push({ resolve });
+  });
+  stack.host.ctx.kanban.read = (id) => {
+    open += 1;
+    if (open > maxOpen) maxOpen = open;
+    return new Promise((resolve) => {
+      pendingReads.push({ id, resolve });
+    }).then((row) => {
+      open -= 1;
+      return row;
+    });
+  };
+
+  const seenTargets = () => stack.host.ctx.sql.prepare(
+    "SELECT target FROM mcp_watch_seen WHERE target_kind = 'task'",
+  ).all().map((row) => row.target);
+
+  const settle = () => new Promise((resolve) => { setImmediate(resolve); });
+
+  async function takeWave() {
+    for (let i = 0; i < 20 && pendingReads.length < 4; i += 1) await settle();
+    assert.equal(pendingReads.length, 4);
+    const batch = pendingReads.splice(0, 4);
+    /** @type {unknown[]} */
+    const rows = [];
+    for (const item of batch) rows.push(await realRead(item.id));
+    return { batch, rows };
+  }
+
+  function finishWave(batch, rows) {
+    now += wave;
+    for (let i = 0; i < batch.length; i += 1) batch[i].resolve(rows[i]);
+  }
+
+  const poll1 = stack.host.pollWatch();
+  for (let i = 0; i < 4; i += 1) {
+    const taken = await takeWave();
+    finishWave(taken.batch, taken.rows);
+    await settle();
+  }
+  const hung = await takeWave();
+  now = budget;
+  assert.ok(sleeps.length > 0);
+  sleeps[sleeps.length - 1].resolve();
+  const outcome = await Promise.race([
+    poll1.then(() => 'done'),
+    new Promise((resolve) => { setTimeout(() => resolve('blocked'), 1000); }),
+  ]);
+  assert.equal(outcome, 'done');
+  await poll1;
+  const beforeLate = new Set(seenTargets());
+  assert.equal(beforeLate.size, 16);
+  for (let i = 0; i < hung.batch.length; i += 1) hung.batch[i].resolve(hung.rows[i]);
+  await settle();
+  const first = new Set(seenTargets());
+  assert.equal(first.size, 16);
+  for (const item of hung.batch) assert.equal(first.has(item.id), false);
+  assert.equal(maxOpen, 4);
+
+  const quiet = await call(stack, 'get_updates', {});
+  assert.deepEqual(quiet.body.result.structuredContent.events, []);
+
+  now = 0;
+  sleeps.length = 0;
+  const poll2 = stack.host.pollWatch();
+  for (let i = 0; i < 6; i += 1) {
+    const taken = await takeWave();
+    finishWave(taken.batch, taken.rows);
+    await settle();
+  }
+  const outcome2 = await Promise.race([
+    poll2.then(() => 'done'),
+    new Promise((resolve) => { setTimeout(() => resolve('blocked'), 1000); }),
+  ]);
+  assert.equal(outcome2, 'done');
+  await poll2;
+  const second = seenTargets();
+  assert.equal(new Set(second).size, 40);
+  for (const id of ids) assert.equal(second.includes(id), true);
+  for (const item of hung.batch) assert.equal(second.includes(item.id), true);
+  const stillQuiet = await call(stack, 'get_updates', {});
+  assert.deepEqual(stillQuiet.body.result.structuredContent.events, []);
+
+  delete stack.host.ctx.watchDirectBudgetMs;
+  delete stack.host.ctx.watchDirectNow;
+  delete stack.host.ctx.watchDirectSleep;
+  stack.host.ctx.kanban.read = realRead;
+  for (const id of ids) {
+    await daemonSend(stack, 'PUT', `/api/tasks/${id}`, { status: 'DONE' });
+  }
+  await stack.host.pollWatch();
+  const updates = await call(stack, 'get_updates', {});
+  const events = updates.body.result.structuredContent.events;
+  const eventIds = events.map((event) => event.data.id);
+  assert.equal(eventIds.length, 40);
+  assert.equal(new Set(eventIds).size, 40);
+  for (const id of ids) assert.equal(eventIds.includes(id), true);
+  assert.equal(events.every((event) => event.data.status === 'DONE'), true);
+
+  await stack.host.pollWatch();
+  const again = await call(stack, 'get_updates', {});
+  assert.deepEqual(again.body.result.structuredContent.events, []);
+});
+
 test('one subscriber does not receive another subscriber events', async (t) => {
   const stack = await openStack(t);
   const created = await call(stack, 'add_task', {

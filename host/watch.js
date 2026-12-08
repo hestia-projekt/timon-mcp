@@ -10,6 +10,10 @@
  * project filter applied by the daemon before its limit. A body past the
  * task list ceiling logs `watch board too_large` and leaves the watch
  * unrecorded.
+ * Ids missing from those lists are read four at a time. A pass stops at
+ * its time budget and does not wait for a read that is still running.
+ * The next pass continues further down the list. A late or failed read
+ * adds no row, so it cannot become an event.
  * Project rows keep a slug and a workspace token. Paths are not copied.
  */
 import { PROJECT_PATTERN } from '../lib/constants.js';
@@ -17,12 +21,15 @@ import { PROJECT_PATTERN } from '../lib/constants.js';
 const PROJECT = new RegExp(PROJECT_PATTERN);
 const WORKSPACE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const LIST_LIMIT = 100;
+const DIRECT_READS = 4;
+const DIRECT_BUDGET_MS = 15_000;
 
 /**
  * @param {object} ctx
  * @param {{ request: Function }} client
  */
 export function bindWatchSource(ctx, client) {
+  const directCursor = { task: 0, mission: 0 };
   /**
    * @param {{ tasks?: boolean, missions?: boolean, projects?: string[], omitTasks?: string[], taskIds?: string[], missionIds?: string[] }} hint
    */
@@ -47,14 +54,14 @@ export function bindWatchSource(ctx, client) {
           }
         }
       }
-      await appendMissing(out.tasks, hint.taskIds, (id) => ctx.kanban.read(id));
+      await appendMissing(out.tasks, hint.taskIds, (id) => ctx.kanban.read(id), directCursor, 'task', ctx);
     }
     if (hint.missions) {
       for (const project of projects) {
         const rows = await ctx.missions.listAll({ project, limit: LIST_LIMIT });
         appendUnique(out.missions, takeProjects(rows, projects, new Set()));
       }
-      await appendMissing(out.missions, hint.missionIds, (id) => ctx.missions.detail(id));
+      await appendMissing(out.missions, hint.missionIds, (id) => ctx.missions.detail(id), directCursor, 'mission', ctx);
     }
     return out;
   };
@@ -172,25 +179,132 @@ function appendUnique(into, rows) {
 }
 
 /**
- * Reads a directly watched id that the capped list left out.
- * One failure does not drop the rows already collected.
+ * @param {object} ctx
+ * @returns {number}
+ */
+function directBudgetMs(ctx) {
+  const value = Number(ctx.watchDirectBudgetMs);
+  if (Number.isFinite(value) && value > 0 && value <= 60_000) return value;
+  return DIRECT_BUDGET_MS;
+}
+
+/**
+ * @param {object} ctx
+ * @returns {number}
+ */
+function directNow(ctx) {
+  if (typeof ctx.watchDirectNow === 'function') return Number(ctx.watchDirectNow());
+  return Date.now();
+}
+
+/**
+ * @param {object} ctx
+ * @param {number} ms
+ * @returns {{ promise: Promise<void>, cancel: () => void }}
+ */
+function pause(ctx, ms) {
+  if (typeof ctx.watchDirectSleep === 'function') {
+    return { promise: Promise.resolve(ctx.watchDirectSleep(ms)), cancel() {} };
+  }
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  const promise = new Promise((resolve) => {
+    timer = setTimeout(resolve, Math.max(0, ms));
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
+  return {
+    promise,
+    cancel() { clearTimeout(timer); },
+  };
+}
+
+/**
+ * @param {number} value
+ * @param {number} size
+ */
+function mod(value, size) {
+  if (size <= 0) return 0;
+  const rest = value % size;
+  return rest < 0 ? rest + size : rest;
+}
+
+/**
+ * Reads a directly watched id that the list left out.
+ * Four reads run at a time, and the pass stops at its budget instead of
+ * waiting for a slow one. The cursor moves past what this pass finished,
+ * or past a head that produced nothing, so the next pass is not stuck on
+ * the same ids. A row is added only when the read finished in time.
  * @param {unknown[]} rows
  * @param {unknown} ids
  * @param {(id: string) => Promise<unknown>} read
+ * @param {{ task: number, mission: number }} cursor
+ * @param {'task' | 'mission'} key
+ * @param {object} ctx
  */
-async function appendMissing(rows, ids, read) {
+async function appendMissing(rows, ids, read, cursor, key, ctx) {
   if (!Array.isArray(ids)) return;
   const have = new Set(rows.map((row) => row && /** @type {{ id?: unknown }} */ (row).id));
+  /** @type {string[]} */
+  const pending = [];
+  const seenId = new Set();
   for (const id of ids) {
-    if (typeof id !== 'string' || have.has(id)) continue;
-    try {
-      const row = await read(id);
-      if (row && typeof row === 'object') {
-        rows.push(row);
-        have.add(id);
-      }
-    } catch {
-      /* the next pass tries this id again */
-    }
+    if (typeof id !== 'string' || !id || have.has(id) || seenId.has(id)) continue;
+    seenId.add(id);
+    pending.push(id);
   }
+  const count = pending.length;
+  if (count === 0) return;
+  const start = mod(Number(cursor[key]) || 0, count);
+  const ordered = pending.slice(start).concat(pending.slice(0, start));
+  const deadline = directNow(ctx) + directBudgetMs(ctx);
+  /** @type {Set<string>} */
+  const done = new Set();
+  let closed = false;
+  let next = 0;
+  let started = 0;
+  /** @type {Set<Promise<void>>} */
+  const inflight = new Set();
+
+  const launch = () => {
+    while (inflight.size < DIRECT_READS && next < count && directNow(ctx) < deadline) {
+      const id = ordered[next];
+      next += 1;
+      started += 1;
+      const job = Promise.resolve(read(id)).then(
+        (row) => {
+          if (closed || directNow(ctx) > deadline) return;
+          if (row && typeof row === 'object') {
+            rows.push(row);
+            have.add(id);
+            done.add(id);
+          }
+        },
+        () => {},
+      ).finally(() => {
+        inflight.delete(job);
+      });
+      inflight.add(job);
+    }
+  };
+
+  launch();
+  while (directNow(ctx) < deadline && (inflight.size > 0 || next < count)) {
+    if (inflight.size === 0) {
+      launch();
+      if (inflight.size === 0) break;
+    }
+    const remaining = deadline - directNow(ctx);
+    if (remaining <= 0) break;
+    const waiter = pause(ctx, remaining);
+    const pendingJobs = inflight.size > 0 ? Promise.race(inflight) : waiter.promise;
+    await Promise.race([pendingJobs, waiter.promise]);
+    waiter.cancel();
+    launch();
+  }
+  closed = true;
+
+  let unreadAt = 0;
+  while (unreadAt < count && done.has(ordered[unreadAt])) unreadAt += 1;
+  if (unreadAt === 0 && started > 0) cursor[key] = mod(start + started, count);
+  else cursor[key] = mod(start + unreadAt, count);
 }
