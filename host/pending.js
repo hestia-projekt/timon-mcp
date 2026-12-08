@@ -456,36 +456,53 @@ export function createPendingWatcher(options) {
      */
     async list(args = {}) {
       const limit = boundedLimit(args.limit);
-      if (args.mission_id !== undefined && !isMissionId(args.mission_id)) {
-        throw new PluginMissionError('invalid', 'mission_id is invalid');
-      }
-      const missionId = typeof args.mission_id === 'string' ? args.mission_id : undefined;
-      /** @type {{ status: number, json: unknown }} */
-      let result;
-      try {
-        result = await options.client.request('GET', '/api/permissions');
-      } catch (err) {
-        if (err instanceof DaemonBodyError) throw new PluginMissionError('too_large', PERMISSIONS_TOO_LARGE);
-        if (err instanceof DaemonCallError) throw new PluginMissionError('failed', 'daemon is unreachable');
-        if (err instanceof DaemonRouteError) throw new PluginMissionError('failed', 'daemon route is not allowed');
-        throw new PluginMissionError('failed', 'daemon is unreachable');
-      }
-      if (result.status !== 200 || !isPlain(result.json) || !Array.isArray(result.json.pending)) {
-        throw new PluginMissionError('failed', 'daemon is unreachable');
-      }
-      /** @type {Record<string, unknown>[]} */
-      const cards = [];
-      for (const raw of result.json.pending) {
-        const card = projectListedCard(raw);
-        if (!card) {
-          noteDropped(raw);
-          continue;
-        }
-        if (missionId && card.mission_id !== missionId) continue;
-        cards.push(card);
-      }
-      cards.sort((a, b) => Number(a.created_at) - Number(b.created_at) || String(a.id).localeCompare(String(b.id)));
+      const cards = await listedCards(args);
       return cards.slice(0, limit);
     },
+    /**
+     * Every open card, for the watch. The tool stays on `list` and its cap.
+     */
+    async listOpen() {
+      return listedCards({});
+    },
   };
+
+  /**
+   * Tool and watch listing. Unlike `readCards`, a bad body is an error and
+   * a long list is returned whole. The caller slices it.
+   * @param {{ mission_id?: unknown }} args
+   * @returns {Promise<Record<string, unknown>[]>}
+   */
+  async function listedCards(args) {
+    if (args.mission_id !== undefined && !isMissionId(args.mission_id)) {
+      throw new PluginMissionError('invalid', 'mission_id is invalid');
+    }
+    const missionId = typeof args.mission_id === 'string' ? args.mission_id : undefined;
+    /** @type {{ status: number, json: unknown }} */
+    let result;
+    try {
+      result = await options.client.request('GET', '/api/permissions');
+    } catch (err) {
+      if (err instanceof DaemonBodyError) throw new PluginMissionError('too_large', PERMISSIONS_TOO_LARGE);
+      if (err instanceof DaemonCallError) throw new PluginMissionError('failed', 'daemon is unreachable');
+      if (err instanceof DaemonRouteError) throw new PluginMissionError('failed', 'daemon route is not allowed');
+      throw new PluginMissionError('failed', 'daemon is unreachable');
+    }
+    if (result.status !== 200 || !isPlain(result.json) || !Array.isArray(result.json.pending)) {
+      throw new PluginMissionError('failed', 'daemon is unreachable');
+    }
+    /** @type {Record<string, unknown>[]} */
+    const cards = [];
+    for (const raw of result.json.pending) {
+      const card = projectListedCard(raw);
+      if (!card) {
+        noteDropped(raw);
+        continue;
+      }
+      if (missionId && card.mission_id !== missionId) continue;
+      cards.push(card);
+    }
+    cards.sort((a, b) => Number(a.created_at) - Number(b.created_at) || String(a.id).localeCompare(String(b.id)));
+    return cards;
+  }
 }

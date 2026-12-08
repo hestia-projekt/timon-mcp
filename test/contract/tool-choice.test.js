@@ -25,6 +25,7 @@ const ALL = [
 
 const READ_ONLY = new Set([
   'get_reply', 'wait', 'list_missions', 'list_tasks',
+  'list_watches', 'list_alerts',
   'list_all_missions', 'get_mission_state', 'get_mission_message',
   'list_all_tasks', 'get_task',
   'list_projects', 'list_agents', 'get_agent',
@@ -39,12 +40,13 @@ const READ_ONLY = new Set([
 
 const DESTRUCTIVE = new Set([
   'stop_mission', 'stop_scope', 'kill_mission', 'delete_task', 'remove_memory_rule',
+  'unwatch',
 ]);
 
 test('every tool tells a model when to use it and whether it writes', () => {
   const names = ALL.map((tool) => tool.name);
   assert.equal(new Set(names).size, names.length);
-  assert.equal(names.length, 58);
+  assert.equal(names.length, 66);
   for (const tool of ALL) {
     assert.equal(typeof tool.description, 'string');
     assert.equal(tool.description.length > 40, true, tool.name);
@@ -87,8 +89,8 @@ test('a description names only a tool that same mode publishes', () => {
     ['host', publishedHostTools()],
   ];
   const known = new Set(modes.flatMap(([, tools]) => tools.map((tool) => tool.name)));
-  assert.equal(modes[0][1].length, 6);
-  assert.equal(modes[1][1].length, 58);
+  assert.equal(modes[0][1].length, 14);
+  assert.equal(modes[1][1].length, 66);
   for (const [mode, tools] of modes) {
     const published = new Set(tools.map((tool) => tool.name));
     for (const tool of tools) {

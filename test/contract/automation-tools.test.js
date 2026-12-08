@@ -19,6 +19,7 @@ const AUTOMATION_TOO_LARGE = Object.freeze({
   'GET /api/workflows': 'too_large: GET /api/workflows exceeded 8 MiB. Release 0.1.8 returns every workflow and has no query that shrinks this response. The host cannot reduce this response.',
   'GET /api/workflows/:auto': 'too_large: GET /api/workflows/:auto exceeded 8 MiB. This call already reads one workflow. Release 0.1.8 has no query that shrinks it, so the host cannot reduce this response.',
   'GET /api/workflows/:auto/runs': 'too_large: GET /api/workflows/:auto/runs exceeded 8 MiB. Release 0.1.8 returns every run of this workflow and has no query that shrinks this response. The host cannot reduce this response.',
+  'GET /api/workflows/runs/:auto': 'too_large: GET /api/workflows/runs/:auto exceeded 8 MiB. This call already reads one workflow run and one span. Release 0.1.8 still returns the definition, so the host cannot reduce this response.',
   'GET /api/routines': 'too_large: GET /api/routines exceeded 8 MiB. Release 0.1.8 returns every routine and has no query that shrinks this response. The host cannot reduce this response.',
   'GET /api/routines/:auto': 'too_large: GET /api/routines/:auto exceeded 8 MiB. This call already reads one routine. Release 0.1.8 has no query that shrinks it, so the host cannot reduce this response.',
 });
@@ -406,7 +407,6 @@ test('write methods, reserved paths, queries, encoded paths, and override bodies
     ['POST', '/api/workflows/wf-1/publish'],
     ['GET', '/api/workflows/runs'],
     ['GET', '/api/workflows/node-types'],
-    ['GET', '/api/workflows/runs/run-wf-1'],
     ['GET', '/api/workflows/import/pipeline/pipe-1'],
     ['POST', '/api/workflows/import/pipeline/pipe-1'],
     ['POST', '/api/workflows/wf-1/chat-agent'],

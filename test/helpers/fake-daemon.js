@@ -65,6 +65,8 @@ export async function startFakeDaemon(options) {
   let workspaceListOverride = null;
   /** @type {unknown} */
   let pipelinesListOverride = null;
+  /** @type {Map<string, { status: number, body?: unknown }>} */
+  const workflowRunFaults = new Map();
   /** @type {unknown} */
   let workflowGetOverride = null;
   /** @type {Map<string, Record<string, unknown>>} */
@@ -236,7 +238,19 @@ export async function startFakeDaemon(options) {
         rows = rows.filter((row) => row.agent_name === project || row.agent_name.startsWith(`${project}.`));
       }
       if (status) rows = rows.filter((row) => row.status === status);
-      send(res, 200, { missions: rows.slice(0, Number.isInteger(limit) ? limit : 100) });
+      const before = url.searchParams.get('before');
+      if (before) {
+        const at = rows.findIndex((row) => row.id === before);
+        rows = at >= 0 ? rows.slice(at + 1) : [];
+      }
+      const limitN = Number.isInteger(limit) && limit > 0 ? limit : 100;
+      const page = rows.slice(0, limitN);
+      const hasMore = rows.length > limitN;
+      send(res, 200, {
+        missions: page,
+        has_more: hasMore,
+        next_before: hasMore ? page[page.length - 1].id : null,
+      });
       return;
     }
     const messagePath = url.pathname.match(/^\/api\/missions\/([^/]+)\/messages\/([^/]+)$/);
@@ -534,6 +548,7 @@ export async function startFakeDaemon(options) {
       routines,
       pipelinesListOverride,
       workflowGetOverride,
+      workflowRunFaults,
     })) return;
     send(res, 500, { error: 'unexpected route' });
   });
@@ -637,6 +652,15 @@ export async function startFakeDaemon(options) {
      * @param {unknown} body
      */
     setPipelinesList(body) { pipelinesListOverride = body; },
+    /**
+     * Reads of one workflow run, until cleared with `null`.
+     * @param {string} id
+     * @param {{ status: number, body?: unknown } | null} fault
+     */
+    setWorkflowRunFault(id, fault) {
+      if (fault == null) workflowRunFaults.delete(id);
+      else workflowRunFaults.set(id, fault);
+    },
     /**
      * Body of the next `GET /api/workflows/:id`, instead of the stored row.
      * `null` restores the stored row. The path is still matched.
@@ -1218,7 +1242,7 @@ function seededRoutines() {
 function serveAutomation(method, pathname, bodyText, res, store) {
   const {
     pipelines, pipelineRuns, workflows, workflowRuns, routines,
-    pipelinesListOverride, workflowGetOverride,
+    pipelinesListOverride, workflowGetOverride, workflowRunFaults,
   } = store;
 
   if (method === 'GET' && pathname === '/api/pipelines') {
@@ -1323,6 +1347,33 @@ function serveAutomation(method, pathname, bodyText, res, store) {
             : null,
         };
       }),
+    });
+    return true;
+  }
+
+  const oneRun = pathname.match(/^\/api\/workflows\/runs\/([^/]+)$/);
+  if (method === 'GET' && oneRun) {
+    const fault = workflowRunFaults && workflowRunFaults.get(oneRun[1]);
+    if (fault) {
+      send(res, fault.status, fault.body ?? { error: 'failed' });
+      return true;
+    }
+    const run = workflowRuns.get(oneRun[1]);
+    if (!run) {
+      send(res, 404, { error: 'not found', code: 'not_found' });
+      return true;
+    }
+    const workflow = workflows.get(String(run.workflow_id));
+    send(res, 200, {
+      run,
+      workflow: workflow
+        ? { id: workflow.id, slug: workflow.slug, name: workflow.name, published_version: workflow.published_version }
+        : null,
+      definition: { nodes: [{ id: 'agent', type: 'agent', config: { prompt: 'SECRET WORKFLOW DRAFT' } }] },
+      nodes: [{ node_id: 'agent', status: 'done' }],
+      spans: [{ id: 'span-1', name: 'agent' }],
+      spans_total: 1,
+      spans_truncated: false,
     });
     return true;
   }

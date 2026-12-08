@@ -19,6 +19,7 @@ import {
   DIRECT_FROM_MISSION,
   EVENT_ID,
   LIST_LIMIT,
+  PAGE_CURSOR,
   LIST_STATUS,
   MESSAGE_KIND_NAMES,
   AGENT_PATH,
@@ -52,11 +53,12 @@ export const TASK_LIST_TOO_LARGE = `too_large: GET /api/tasks exceeded ${TASK_LI
  * Pipelines, workflows, and routines. A workflow list carries every draft,
  * and a run list carries every `context`. Same ceiling as `GET /api/tasks`.
  *
- * Release 0.1.8 has no query that shrinks the eight routes this host reads.
+ * Release 0.1.8 has no query that shrinks the eight list and get routes.
  * `limit` and `project` run after that body is in memory, and a get already
- * asks for one row. `GET /api/workflows/runs` does take `limit`, and
- * `GET /api/workflows/runs/:runId` takes `spans_limit`, but this host does
- * not call those routes.
+ * asks for one row. The watch reads one workflow run with
+ * `GET /api/workflows/runs/:runId` and a fixed `spans_limit=1`. It does not
+ * call `GET /api/workflows/runs`. The definition still rides on the one-run
+ * body, so that read keeps the same ceiling.
  */
 export const AUTOMATION_READ_MAX_BYTES = 8 * 1024 * 1024;
 
@@ -98,6 +100,7 @@ const AUTOMATION_TOO_LARGE_NOTE = Object.freeze({
   'GET /api/workflows': 'Release 0.1.8 returns every workflow and has no query that shrinks this response. The host cannot reduce this response.',
   'GET /api/workflows/:auto': 'This call already reads one workflow. Release 0.1.8 has no query that shrinks it, so the host cannot reduce this response.',
   'GET /api/workflows/:auto/runs': 'Release 0.1.8 returns every run of this workflow and has no query that shrinks this response. The host cannot reduce this response.',
+  'GET /api/workflows/runs/:auto': 'This call already reads one workflow run and one span. Release 0.1.8 still returns the definition, so the host cannot reduce this response.',
   'GET /api/routines': 'Release 0.1.8 returns every routine and has no query that shrinks this response. The host cannot reduce this response.',
   'GET /api/routines/:auto': 'This call already reads one routine. Release 0.1.8 has no query that shrinks it, so the host cannot reduce this response.',
 });
@@ -123,9 +126,9 @@ const CARD_SEGMENT = CARD_ID.source.slice(1, -1);
  * Couples the host is allowed to call. `:id` is one mission id.
  * `GET /api/missions/:id` asks `view=status` unless the caller passes
  * `tail` of `3`, `8` or `24`. The host tries `8`, then `24`, then `3`.
- * `view=raw`, `before`, and any other query are refused.
+ * `view=raw` and any other query on one mission are refused.
  * The list's query keys are the only ones accepted, and only when passed as
- * `query`, never as a string glued to the path.
+ * `query`, never as a string glued to the path. `before` is a page token.
  */
 export const DAEMON_ROUTES = Object.freeze([
   Object.freeze({
@@ -138,7 +141,7 @@ export const DAEMON_ROUTES = Object.freeze([
     name: 'missions.list',
     method: 'GET',
     path: '/api/missions',
-    query: Object.freeze(['project', 'agent', 'status', 'limit']),
+    query: Object.freeze(['project', 'agent', 'status', 'limit', 'before']),
   }),
   Object.freeze({
     // Before `:id`. The word `search` would otherwise be a mission id.
@@ -322,6 +325,15 @@ export const DAEMON_ROUTES = Object.freeze([
     name: 'workflows.runs',
     method: 'GET',
     path: '/api/workflows/:auto/runs',
+    maxBytes: AUTOMATION_READ_MAX_BYTES,
+  }),
+  Object.freeze({
+    // `workflow_status` in release 0.1.8. One span: the definition still
+    // travels with the run, and a larger page is not a smaller body.
+    name: 'workflows.runStatus',
+    method: 'GET',
+    path: '/api/workflows/runs/:auto',
+    fixedQuery: 'spans_limit=1',
     maxBytes: AUTOMATION_READ_MAX_BYTES,
   }),
   Object.freeze({
@@ -571,15 +583,17 @@ function reservedAgentPath(path) {
 }
 
 /**
- * `GET /api/workflows/runs`, `GET /api/workflows/runs/:runId`,
- * `GET /api/workflows/node-types`, and `POST /api/workflows/import/…` are
- * real daemon routes. `:auto` must not carry those words. `hooks` is the
- * retired token URL and is refused the same way.
+ * `GET /api/workflows/runs`, `GET /api/workflows/node-types`, and
+ * `POST /api/workflows/import/…` are real daemon routes. `:auto` must not
+ * carry those words. `hooks` is the retired token URL and is refused the
+ * same way. `GET /api/workflows/runs/:runId` is `workflows.runStatus` and
+ * is the one exception: the watch reads that run by id.
  * @param {string} path
  */
 function reservedWorkflowPath(path) {
   const parts = path.split('/');
   if (parts[1] !== 'api' || parts[2] !== 'workflows') return false;
+  if (parts[3] === 'runs' && parts.length === 5 && AUTOMATION_ID.test(parts[4])) return false;
   return RESERVED_WORKFLOW_IDS.has(parts[3]);
 }
 
@@ -766,6 +780,7 @@ function queryValueOk(route, key, value) {
   if (key === 'agent') return isAgentPath(value);
   if (key === 'status') return (route.queryStatus ?? LIST_STATUS).test(value);
   if (key === 'limit') return LIST_LIMIT.test(value);
+  if (key === 'before') return PAGE_CURSOR.test(value);
   return false;
 }
 
