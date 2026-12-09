@@ -1915,6 +1915,93 @@ test('a failed session span read marks the session and the view partial', async 
   assert.equal(kept.data.workspaces[0].projects[0].lots[0].sessions[0].partial, undefined);
 });
 
+test('a failed or non-integer turn count marks the session and the view partial', async (t) => {
+  /**
+   * @param {{ spanList?: Function, turns?: Record<string, unknown> }} [extra]
+   */
+  function viewsFor(extra = {}) {
+    return createViews({
+      client: fakeDaemon({
+        tasks: {
+          IN_PROGRESS: [{
+            id: 'task-lot',
+            title: 'Lot SIGTURN',
+            status: 'IN_PROGRESS',
+            project: 'alpha',
+            agent_name: 'alpha.coder',
+            priority: 1,
+          }],
+        },
+        projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
+        workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+        missions: [{
+          id: 'alpha01',
+          status: 'running',
+          agent_name: 'alpha.coder',
+          task_id: 'task-lot',
+          liveness: 'working',
+          last_event_at: NOW - 60_000,
+        }],
+        spans: { alpha01: [{ id: 'edit-1', name: 'Edit', ended_at: NOW - 60_000 }] },
+        turns: { alpha01: 3 },
+        ...extra,
+      }),
+      env: emptyFiches(t),
+      now: () => NOW,
+      github: async () => ({ open: [], merged: [], state: 'ok' }),
+    });
+  }
+
+  /** @type {{ name: string, extra: { spanList?: Function, turns?: Record<string, unknown> } }[]} */
+  const incomplete = [
+    {
+      name: 'status',
+      extra: { spanList: (_id, query) => (query.kind === 'turn' ? { status: 503, json: null } : null) },
+    },
+    {
+      name: 'network',
+      extra: {
+        spanList: (_id, query) => {
+          if (query.kind === 'turn') throw new Error('network');
+          return null;
+        },
+      },
+    },
+    {
+      name: 'absent',
+      extra: { spanList: (_id, query) => (query.kind === 'turn' ? { status: 200, json: { spans: [] } } : null) },
+    },
+    { name: 'null', extra: { turns: { alpha01: null } } },
+    { name: 'string', extra: { turns: { alpha01: '3' } } },
+    { name: 'float', extra: { turns: { alpha01: 1.5 } } },
+  ];
+  for (const row of incomplete) {
+    const built = await viewsFor(row.extra).enCours({ format: 'json' });
+    assert.equal(built.text.includes('lecture partielle'), true, row.name);
+    assert.equal(built.text.includes('sessions partielles'), true, row.name);
+    assert.equal(built.text.includes('tour '), false, `${row.name}\n${built.text}`);
+    assert.equal(built.text.includes('Edit'), true, `${row.name}\n${built.text}`);
+    assert.equal(built.data.unread.includes('sessions partielles'), true, row.name);
+    const session = built.data.workspaces[0].projects[0].lots[0].sessions[0];
+    assert.equal(session.partial, true, row.name);
+    assert.equal(session.tour, null, row.name);
+    assert.equal(session.lastAction, 'Edit', row.name);
+    assert.equal(JSON.stringify(built.data).includes('"partial":true'), true, row.name);
+  }
+
+  for (const total of [0, 3]) {
+    const built = await viewsFor({ turns: { alpha01: total } }).enCours({ format: 'json' });
+    assert.equal(built.text.includes(`tour ${total}`), true, String(total));
+    assert.equal(built.text.includes('lecture partielle'), false, String(total));
+    assert.equal(built.text.includes('sessions partielles'), false, String(total));
+    assert.equal(built.data.unread.includes('sessions partielles'), false, String(total));
+    const session = built.data.workspaces[0].projects[0].lots[0].sessions[0];
+    assert.equal(session.partial, undefined, String(total));
+    assert.equal(session.tour, total, String(total));
+    assert.equal(session.lastAction, 'Edit', String(total));
+  }
+});
+
 test('prefixed credentials stay out of free-form text and json', () => {
   const needleFor = (name, index) => `q${index}q${name}`.replace(/[^a-z0-9]/gi, 'q').padEnd(28, 'q');
   /** @type {{ name: string, secret: string, needle: string }[]} */

@@ -487,7 +487,10 @@ async function readSession(client, id) {
   /** @type {{ tour: number | null, steps: object | null, lastAction: string, lastAt: number | null, partial: boolean }} */
   const out = { tour: null, steps: null, lastAction: '', lastAt: null, partial: false };
   const turns = await readJson(client, 'GET', `/api/missions/${id}/spans`, { kind: 'turn', limit: '1' });
+  // A non-ok read, a network error, or a body with no integer total drops the
+  // advertised turn count. The session stays partial even when tool spans succeed.
   if (turns.ok && Number.isInteger(turns.json.total)) out.tour = turns.json.total;
+  else out.partial = true;
   const tools = await readJson(client, 'GET', `/api/missions/${id}/spans`, { kind: 'tool', limit: String(SPAN_PAGE_LIMIT) });
   if (!tools.ok || !Array.isArray(tools.json.spans)) {
     out.partial = true;
