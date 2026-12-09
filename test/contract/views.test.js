@@ -20,6 +20,7 @@ import {
   parseDepuis,
   parseFiche,
   replayTodos,
+  scrubText,
   viewResult,
 } from '../../lib/mcp/views.js';
 import { openStack } from '../helpers/standalone.js';
@@ -458,42 +459,49 @@ test('a path glued to a colon is scrubbed in text and json', () => {
   }
 });
 
+/** @type {{ text: string, absent?: string[], keep?: boolean }[]} */
+const PATH_SCRUB_ROWS = [
+  { text: 'ENOENT:/home/ubuntu/.timon/agents/x', absent: ['/home/ubuntu', '.timon/agents'] },
+  { text: 'scp vps:/home/ubuntu/.config/secrets/a.env', absent: ['/home/ubuntu', '.config/secrets'] },
+  { text: 'voir file:///home/ubuntu/x/y', absent: ['file://', '/home/ubuntu'] },
+  { text: 'C:/Users/bob/x', absent: ['Users/bob'] },
+  { text: 'cwd:~/secrets/k', absent: ['~/', 'secrets/k'] },
+  { text: '/srv/x', absent: ['/srv/'] },
+  { text: '/mnt/y', absent: ['/mnt/'] },
+  { text: 'raison bearer abcdefghijklmnop', absent: ['bearer', 'abcdefghijklmnop'] },
+  { text: 'git -C/home/ubuntu/harness status', absent: ['/home/ubuntu', 'harness'] },
+  { text: 'gcc -I/home/ubuntu/inc', absent: ['/home/ubuntu', 'ubuntu/inc'] },
+  { text: '//home/ubuntu/.config/secrets/a.env', absent: ['/home/ubuntu', '.config/secrets'] },
+  { text: '/srv//home/ubuntu/x', absent: ['/home/ubuntu', '/srv/'] },
+  { text: 'ssh://vps/home/ubuntu/x', absent: ['/home/ubuntu'] },
+  { text: 'x_/home/ubuntu/x', absent: ['/home/ubuntu'] },
+  { text: 'a_/etc/passwd', absent: ['/etc/'] },
+  { text: 'a_/opt/app', absent: ['/opt/'] },
+  { text: 'a_/tmp/x', absent: ['/tmp/'] },
+  { text: 'a_/var/log', absent: ['/var/'] },
+  { text: 'a_/usr/bin', absent: ['/usr/'] },
+  { text: 'a_/root/secret', absent: ['/root/'] },
+  { text: 'a_/Users/ada', absent: ['/Users/'] },
+  { text: 'HKLM:\\Software\\Secret\\k', absent: ['Software', 'Secret'] },
+  { text: 'cert:\\CurrentUser\\My', absent: ['CurrentUser'] },
+  { text: 'xC:\\Users\\bob\\k', absent: ['Users', 'bob'] },
+  { text: 'a~//Z', absent: ['~//'] },
+  { text: 'x~/a//b', absent: ['~/'] },
+  { text: '/~//ubuntu', absent: ['ubuntu', '~/'] },
+  { text: 'réalisé/prévu', keep: true },
+  { text: 'validé/refusé', keep: true },
+  { text: 'santé/sécurité', keep: true },
+  { text: 'https://github.com/a/b/pull/43', keep: true },
+  { text: '6/8', keep: true },
+  { text: '09/12', keep: true },
+  { text: '1/2', keep: true },
+  { text: 'CI/CD', keep: true },
+  { text: 'et/ou', keep: true },
+];
+
 test('path scrubbing is the union of the listed roots and the general rule', () => {
   const roots = ['/home/', '/Users/', '/root/'];
-  /** @type {{ text: string, absent?: string[], keep?: boolean }[]} */
-  const rows = [
-    { text: 'ENOENT:/home/ubuntu/.timon/agents/x', absent: ['/home/ubuntu', '.timon/agents'] },
-    { text: 'scp vps:/home/ubuntu/.config/secrets/a.env', absent: ['/home/ubuntu', '.config/secrets'] },
-    { text: 'voir file:///home/ubuntu/x/y', absent: ['file://', '/home/ubuntu'] },
-    { text: 'C:/Users/bob/x', absent: ['Users/bob'] },
-    { text: 'cwd:~/secrets/k', absent: ['~/', 'secrets/k'] },
-    { text: '/srv/x', absent: ['/srv/'] },
-    { text: '/mnt/y', absent: ['/mnt/'] },
-    { text: 'raison bearer abcdefghijklmnop', absent: ['bearer', 'abcdefghijklmnop'] },
-    { text: 'git -C/home/ubuntu/harness status', absent: ['/home/ubuntu', 'harness'] },
-    { text: 'gcc -I/home/ubuntu/inc', absent: ['/home/ubuntu', 'ubuntu/inc'] },
-    { text: '//home/ubuntu/.config/secrets/a.env', absent: ['/home/ubuntu', '.config/secrets'] },
-    { text: '/srv//home/ubuntu/x', absent: ['/home/ubuntu', '/srv/'] },
-    { text: 'ssh://vps/home/ubuntu/x', absent: ['/home/ubuntu'] },
-    { text: 'x_/home/ubuntu/x', absent: ['/home/ubuntu'] },
-    { text: 'a_/etc/passwd', absent: ['/etc/'] },
-    { text: 'a_/opt/app', absent: ['/opt/'] },
-    { text: 'a_/tmp/x', absent: ['/tmp/'] },
-    { text: 'a_/var/log', absent: ['/var/'] },
-    { text: 'a_/usr/bin', absent: ['/usr/'] },
-    { text: 'a_/root/secret', absent: ['/root/'] },
-    { text: 'a_/Users/ada', absent: ['/Users/'] },
-    { text: 'réalisé/prévu', keep: true },
-    { text: 'validé/refusé', keep: true },
-    { text: 'santé/sécurité', keep: true },
-    { text: 'https://github.com/a/b/pull/43', keep: true },
-    { text: '6/8', keep: true },
-    { text: '09/12', keep: true },
-    { text: '1/2', keep: true },
-    { text: 'CI/CD', keep: true },
-    { text: 'et/ou', keep: true },
-  ];
-  for (const row of rows) {
+  for (const row of PATH_SCRUB_ROWS) {
     const input = enCoursInput();
     const lot = input.tasks.find((task) => task.status === 'BLOCKED');
     lot.blocked_reason = row.text;
@@ -511,6 +519,48 @@ test('path scrubbing is the union of the listed roots and the general rule', () 
         }
       }
     }
+  }
+});
+
+/**
+ * Frozen copy of `scrubText` at 7eb5097 (`lib/mcp/views.js`). The live mask
+ * must still remove every character this copy removes.
+ * @param {unknown} value
+ */
+function scrubText7eb5097(value) {
+  return String(value || '')
+    .replace(/bearer\s+[A-Za-z0-9._~+/-]{8,}/gi, '')
+    .replace(/(?:\/(?:home|Users|etc|opt|tmp|var|usr)\/\S+|~\/\S+|[A-Za-z]:\\\S+)/g, '')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '')
+    .replace(/\b[0-9a-f]{32,}\b/gi, '')
+    .replace(/[\u2013\u2014]/g, ', ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+test('the live scrub removes every character the 7eb5097 scrub removed', () => {
+  /** @type {string[]} */
+  const samples = PATH_SCRUB_ROWS.map((row) => row.text);
+  const alphabet = ['/', '\\', '~', ':', ' ',
+    ...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ',
+    ...'0123456789',
+    ...'àâäéèêëïîôùûüçÀÂÄÉÈÊËÏÎÔÙÛÜÇ'];
+  let state = 0x7eb5097;
+  const next = () => {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let mixed = state;
+    mixed = Math.imul(mixed ^ (mixed >>> 15), mixed | 1);
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+    return (mixed ^ (mixed >>> 14)) >>> 0;
+  };
+  for (let index = 0; index < 4000; index += 1) {
+    const length = (next() % 48) + 1;
+    let sample = '';
+    for (let at = 0; at < length; at += 1) sample += alphabet[next() % alphabet.length];
+    samples.push(sample);
+  }
+  for (const sample of samples) {
+    assert.equal(scrubText(sample), scrubText(scrubText7eb5097(sample)), sample);
   }
 });
 
@@ -755,6 +805,59 @@ test('a capped running-mission list is marked partial', async () => {
   assert.equal(full.text.includes('missions partielles'), false, full.text);
   assert.equal(full.text.includes('Lot m001'), true, full.text);
   assert.equal(full.text.includes('Lot m005'), true, full.text);
+});
+
+test('a mission page that cannot be continued is marked partial', async () => {
+  const quiet = { TIMON_MCP_FICHES_DIR: '/tmp/timon-mcp-no-fiches' };
+  const github = async () => ({ open: [], merged: [], state: 'ok' });
+  const project = {
+    projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
+    workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+  };
+  const mission = { id: 'm001', status: 'running', agent_name: 'alpha.coder', task_id: 'task-m001', liveness: 'working' };
+  const task = {
+    id: 'task-m001',
+    title: 'Lot m001',
+    status: 'PENDING',
+    project: 'alpha',
+    agent_name: 'alpha.coder',
+    priority: 1,
+  };
+
+  /**
+   * @param {(query: Record<string, string>) => { missions: object[], has_more: boolean, next_before?: string | null }} page
+   */
+  async function read(page) {
+    const views = createViews({
+      client: fakeDaemon({ ...project, tasks: { PENDING: [task] }, missionsPage: page }),
+      env: quiet,
+      now: () => NOW,
+      github,
+    });
+    return views.enCours({ format: 'json' });
+  }
+
+  const missing = await read(() => ({ missions: [mission], has_more: true }));
+  assert.equal(missing.text.includes('missions partielles'), true, missing.text);
+  assert.equal(missing.data.unread.includes('missions partielles'), true);
+  assert.equal(missing.text.includes('Lot m001'), true, missing.text);
+
+  const invalid = await read(() => ({ missions: [mission], has_more: true, next_before: 'bad cursor' }));
+  assert.equal(invalid.text.includes('missions partielles'), true, invalid.text);
+
+  /** @type {string[]} */
+  const calls = [];
+  const repeated = await read((query) => {
+    calls.push(query.before || '');
+    return { missions: [mission], has_more: true, next_before: 'm001' };
+  });
+  assert.deepEqual(calls, ['', 'm001']);
+  assert.equal(repeated.text.includes('missions partielles'), true, repeated.text);
+  assert.equal(repeated.text.includes('Lot m001'), true, repeated.text);
+
+  const done = await read(() => ({ missions: [mission], has_more: false, next_before: null }));
+  assert.equal(done.text.includes('missions partielles'), false, done.text);
+  assert.equal(done.text.includes('Lot m001'), true, done.text);
 });
 
 test('a pull on a shared origin follows its task, and an unmatched pull is listed once', () => {

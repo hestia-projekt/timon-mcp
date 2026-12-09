@@ -340,7 +340,10 @@ async function listRunning(client) {
     }
     if (read.json.has_more !== true) return { ok: true, rows };
     const next = typeof read.json.next_before === 'string' ? read.json.next_before : '';
-    if (!next || next === before || !/^(?:[A-Za-z0-9_-]{1,200}|[1-9][0-9]{0,14})$/.test(next)) return { ok: true, rows };
+    // No usable cursor, same as stopping at the page cap: the rows stay and the read is partial.
+    if (!next || next === before || !/^(?:[A-Za-z0-9_-]{1,200}|[1-9][0-9]{0,14})$/.test(next)) {
+      return { ok: true, partial: true, rows };
+    }
     before = next;
   }
   // Five pages is the budget. Stopping while a page still says there is more
