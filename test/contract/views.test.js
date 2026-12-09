@@ -435,21 +435,71 @@ test('absolute paths outside the listed roots stay out of every free field', () 
   }
 });
 
+test('a path glued to a colon is scrubbed in text and json', () => {
+  const input = enCoursInput();
+  const lot = input.tasks.find((task) => task.status === 'BLOCKED');
+  lot.blocked_reason = [
+    'ENOENT:/home/ubuntu/.timon/agents/x',
+    'scp vps:/home/ubuntu/.config/secrets/a.env',
+    'voir file:///home/ubuntu/x/y',
+    'C:/Users/bob/x',
+    'cwd:~/secrets/k',
+    'voir https://github.com/a/b/pull/43',
+    'marque 6/8',
+    'jour 09/12',
+  ].join(' ');
+  const built = buildEnCours(input);
+  const blob = `${built.text}\n${JSON.stringify(viewResult(built, 'json').data)}`;
+  for (const leaked of ['/home/ubuntu', '.timon/agents', '.config/secrets', 'file://', 'Users/bob', 'cwd:~', 'secrets/k']) {
+    assert.equal(blob.includes(leaked), false, leaked);
+  }
+  for (const kept of ['https://github.com/a/b/pull/43', 'marque 6/8', 'jour 09/12']) {
+    assert.equal(blob.includes(kept), true, kept);
+  }
+});
+
 test('a negated finish stays open for plan and out of realise', () => {
-  for (const phrase of ['pas atteint', 'non atteint', 'pas encore atteint', 'Pas Encore Atteint', "n'est pas atteint", 'pas clos', 'non clôturé', 'pas abandonné']) {
+  for (const phrase of [
+    'pas atteint', 'non atteint', 'pas encore atteint', 'Pas Encore Atteint', "n'est pas atteint", 'pas clos', 'non clôturé', 'pas abandonné',
+    'pas encore été atteint', "n'a pas encore été atteint", 'non-atteint', 'non encore atteint', 'jamais atteint', 'pas du tout atteint', 'pas tout à fait clos',
+  ]) {
     assert.equal(finOutcome(phrase), 'ouvert', phrase);
   }
   assert.equal(finOutcome('atteint'), 'atteint');
   assert.equal(finOutcome('atteint le 09/12'), 'atteint');
   assert.equal(finOutcome('clos'), 'atteint');
   assert.equal(finOutcome('abandonné'), 'abandonné');
-  for (const phrase of ['pas atteint', 'pas encore atteint']) {
+  for (const phrase of [
+    'pas atteint', 'pas encore atteint',
+    'pas encore été atteint', "n'a pas encore été atteint", 'non-atteint', 'non encore atteint', 'jamais atteint', 'pas du tout atteint', 'pas tout à fait clos',
+  ]) {
     const input = planInput();
     input.window = parseDepuis(undefined, NOW);
     input.fiches[0].fiche.ephemeral[0].avancement = phrase;
     assert.equal(buildPlan(input).text.includes('Ontologie du cocon'), true, phrase);
     assert.equal(buildRealise(input).text.includes('Ontologie du cocon atteinte'), false, phrase);
   }
+});
+
+test('the noun clôture does not close a finish', () => {
+  assert.equal(finOutcome('clôture prévue le 15/12'), 'ouvert');
+  assert.equal(finOutcome('en cours de clôture'), 'ouvert');
+  assert.equal(finOutcome('clos'), 'atteint');
+  assert.equal(finOutcome('clôturé'), 'atteint');
+  assert.equal(finOutcome('atteint'), 'atteint');
+  assert.equal(finOutcome('abandonné'), 'abandonné');
+  for (const phrase of ['clôture prévue le 15/12', 'en cours de clôture']) {
+    const input = planInput();
+    input.window = parseDepuis(undefined, NOW);
+    input.fiches[0].fiche.ephemeral[0].avancement = phrase;
+    assert.equal(buildPlan(input).text.includes('Ontologie du cocon'), true, phrase);
+    assert.equal(buildRealise(input).text.includes('Ontologie du cocon atteinte'), false, phrase);
+  }
+  const closed = planInput();
+  closed.window = parseDepuis(undefined, NOW);
+  closed.fiches[0].fiche.ephemeral[0].avancement = 'clôturé';
+  assert.equal(buildRealise(closed).text.includes('Ontologie du cocon atteinte'), true);
+  assert.equal(buildPlan(closed).text.includes('Ontologie du cocon'), false);
 });
 
 test('a workspace filter keeps tasks, sessions, pulls, fiches, and waits inside it', () => {
@@ -475,6 +525,44 @@ test('an unknown workspace adds nothing from tasks, sessions, pulls, fiches, or 
 
 test('an unknown project adds nothing from tasks, sessions, pulls, fiches, or waits', () => {
   assertEmptyScope({ ...scopeInput(), projet: 'no-such' });
+});
+
+test('a project listed in two workspaces is listed once under sans projet', () => {
+  const base = scopeInput();
+  base.workspaces = [
+    { slug: 'wsa', name: 'WsAlpha', projects: ['alpha', 'dual'] },
+    { slug: 'wsb', name: 'WsBeta', projects: ['beta', 'dual'] },
+  ];
+  base.projects.push({ slug: 'dual', name: 'Dual' });
+  base.tasks.push(
+    { id: 'd-done', title: 'Lot SIGDUAL livre', status: 'DONE', project: 'dual', updated_at: NOW - 1000, merged_sha: 'd'.repeat(40) },
+    { id: 'd-go', title: 'Lot SIGDUAL cours', status: 'IN_PROGRESS', agent: 'dual.coder', project: 'dual', priority: 2 },
+    { id: 'd-plan', title: 'Lot SIGDUAL plan', status: 'PENDING', project: 'dual', priority: 1 },
+  );
+  const note = 'dual · ambigu, rattaché à plusieurs workspaces';
+  for (const build of [buildRealise, buildEnCours, buildPlan]) {
+    const view = build(base);
+    const parts = view.text.split('(sans projet)');
+    assert.equal(parts.length, 2, view.text);
+    assert.equal(parts[0].includes('SIGDUAL'), false, view.text);
+    assert.equal(parts[1].includes('SIGDUAL'), true, view.text);
+    assert.equal(parts[1].includes(note), true, view.text);
+    assert.equal(view.data.workspaces.some((ws) => ws.projects.some((project) => project.slug === 'dual')), false);
+    assert.equal(view.data.unassigned.some((lot) => String(lot.title).includes('SIGDUAL')), true);
+  }
+  const filtered = { ...base, projet: 'dual' };
+  for (const build of [buildRealise, buildEnCours, buildPlan]) {
+    const view = build(filtered);
+    assert.equal(view.text.includes('WsAlpha'), false, view.text);
+    assert.equal(view.text.includes('WsBeta'), false, view.text);
+    assert.equal(view.text.includes('(sans projet)'), true, view.text);
+    assert.equal(view.text.includes(note), true, view.text);
+    assert.equal(view.text.includes('SIGDUAL'), true, view.text);
+    assert.equal(view.data.workspaces.some((ws) => ws.projects.some((project) => project.slug === 'dual')), false);
+  }
+  const scoped = buildEnCours({ ...base, workspaceSlug: 'wsa' });
+  assert.equal(scoped.text.includes('SIGDUAL'), false, scoped.text);
+  assert.equal(scoped.text.includes(note), false, scoped.text);
 });
 
 test('a pull on a shared origin follows its task, and an unmatched pull is listed once', () => {
@@ -702,6 +790,47 @@ test('a fresh codex cache is not reused when the pull head changes', async (t) =
   assert.equal(moved.open[0].headSha, SHA_B);
   assert.equal(moved.open[0].codex, 'périmé');
   assert.equal(commentReads, 2);
+});
+
+test('the newest codex comment page wins when the first page is full', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-gh-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const stale = `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: SHA_B, has_unresolved_findings: false, status: 'completed' } })} -->`;
+  const fresh = `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: SHA_A, has_unresolved_findings: false, status: 'completed' } })} -->`;
+  const page1 = Array.from({ length: 100 }, (_, index) => ({
+    login: index === 0 ? 'chatgpt-codex-connector[bot]' : 'octocat',
+    body: index === 0 ? stale : `note ${index}`,
+  }));
+  const page2 = [{ login: 'chatgpt-codex-connector[bot]', body: fresh }];
+  let commentCalls = 0;
+  const github = createViewGithub(() => NOW, {
+    run(cmd, args) {
+      if (cmd === 'git') return Promise.resolve({ code: 0, out: 'https://github.com/acme/app.git\n', timedOut: false });
+      if (args[0] === 'pr' && args.includes('merged')) return Promise.resolve({ code: 0, out: '[]', timedOut: false });
+      if (args[0] === 'pr' && args.includes('open')) {
+        return Promise.resolve({
+          code: 0,
+          out: JSON.stringify([{
+            number: 12,
+            title: 'Lot',
+            isDraft: false,
+            headRefName: 'timon/task/lot',
+            headRefOid: SHA_A,
+            statusCheckRollup: [{ conclusion: 'SUCCESS' }],
+          }]),
+          timedOut: false,
+        });
+      }
+      commentCalls += 1;
+      const endpoint = args.find((part) => String(part).includes('/comments'));
+      const page = /[?&]page=(\d+)/.exec(String(endpoint || ''))?.[1] || '1';
+      const rows = page === '2' ? page2 : (page === '1' ? page1 : []);
+      return Promise.resolve({ code: 0, out: JSON.stringify(rows), timedOut: false });
+    },
+  });
+  const snap = await github([{ slug: 'alpha', cwd: dir }], { branches: ['timon/task/lot'] });
+  assert.equal(snap.open[0].codex, 'pass');
+  assert.equal(commentCalls, 2);
 });
 
 test('github lists stay cached for five minutes and a budget cut is fetched again', async (t) => {

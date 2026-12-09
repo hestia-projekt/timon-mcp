@@ -3,8 +3,10 @@
  * A missing checkout is an outage and does not call `gh`.
  * Lists are cached for five minutes. A read cut by the budget is not cached.
  * Comments are fetched only for branches the caller names, and only from
- * `chatgpt-codex-connector[bot]`. The verdict cache key includes the pull head,
- * so a pass for an older commit is not shown after the head moves.
+ * `chatgpt-codex-connector[bot]`. Issue comments are oldest first, so a pull
+ * with more than one page is read forward, at most ten pages, and the newest
+ * block wins. The verdict cache key includes the pull head, so a pass for an
+ * older commit is not shown after the head moves.
  * Several Timon projects may share one origin:
  * every slug is kept, and `gh` runs only for origins `fetchSlugs` names.
  */
@@ -14,6 +16,7 @@ import { GITHUB_BUDGET_MS, GITHUB_CACHE_MS, GITHUB_PARALLEL, GITHUB_PR_LIMIT, gi
 import { classifyChecks, codexFromComments } from '../lib/mcp/views.js';
 
 const COMMENT_CAP = 8;
+const COMMENT_PAGE_CAP = 10;
 
 /**
  * @param {() => number} [now]
@@ -265,24 +268,44 @@ async function readLists(repo, run, signal) {
  * @param {AbortSignal} signal
  */
 async function readComments(repo, number, run, signal) {
-  const ran = await gh(run, signal, [
-    'api', `repos/${repo}/issues/${number}/comments?per_page=100`,
-    '--jq', '[.[] | {login: .user.login, body: .body}]',
-  ]);
-  if (ran.error) return { comments: [], error: true };
+  /** @type {{ login: string, body: string }[]} */
+  const comments = [];
+  for (let page = 1; page <= COMMENT_PAGE_CAP; page += 1) {
+    if (signal.aborted) return { comments: [], error: true };
+    const ran = await gh(run, signal, [
+      'api', `repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`,
+      '--jq', '[.[] | {login: .user.login, body: .body}]',
+    ]);
+    // A later page that cannot be read would hide a newer verdict behind an older one.
+    if (ran.error) return { comments: [], error: true };
+    const parsed = parseCommentRows(ran.out);
+    if (!parsed) return { comments: [], error: true };
+    comments.push(...parsed.rows);
+    if (!parsed.full) break;
+  }
+  return { comments, error: false };
+}
+
+/**
+ * A full page is 100 rows before dropping a row with no login, so one empty
+ * login does not hide the next page.
+ * @param {unknown} text
+ * @returns {{ rows: { login: string, body: string }[], full: boolean } | null}
+ */
+function parseCommentRows(text) {
   let parsed;
   try {
-    parsed = JSON.parse(String(ran.out).replace(/\u001b\[[0-9;]*m/g, ''));
+    parsed = JSON.parse(String(text).replace(/\u001b\[[0-9;]*m/g, ''));
   } catch {
-    return { comments: [], error: true };
+    return null;
   }
-  if (!Array.isArray(parsed)) return { comments: [], error: true };
+  if (!Array.isArray(parsed)) return null;
   return {
-    comments: parsed.filter((row) => row && typeof row.login === 'string').map((row) => ({
+    full: parsed.length >= 100,
+    rows: parsed.filter((row) => row && typeof row.login === 'string').map((row) => ({
       login: row.login,
       body: typeof row.body === 'string' ? row.body : '',
     })),
-    error: false,
   };
 }
 
