@@ -8,7 +8,7 @@ import { publishedHostTools } from '../../host/mission-tools.js';
 import { GITHUB_CACHE_MS } from '../../host/report.js';
 import { createViewGithub, parseMergedPulls, parseOpenPulls } from '../../host/view-github.js';
 import { VIEW_TOOLS } from '../../host/view-tools.js';
-import { SESSION_MAX, SPAN_PAGE_LIMIT, TODO_READ_MAX, createViews } from '../../host/views.js';
+import { FICHE_MAX, SESSION_MAX, SPAN_PAGE_LIMIT, TODO_READ_MAX, createViews } from '../../host/views.js';
 import { publishedPluginTools } from '../../lib/mcp/index.js';
 import { validateInput } from '../../lib/mcp/tools.js';
 import {
@@ -1503,8 +1503,12 @@ test('an unreadable fiche source is not offered as a fiche to write', async (t) 
   });
   const absentRoot = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
   const empty = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
+  // Mode 0 does not stop root, so the directory stays readable and the case
+  // cannot prove an unreadable source. A path through a file fails for every uid.
   const blocked = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
-  chmodSync(blocked, 0);
+  const blockedFile = join(blocked, 'not-a-directory');
+  writeFileSync(blockedFile, '');
+  const blockedSource = join(blockedFile, 'fiches');
   const fileRoot = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
   const fileSource = join(fileRoot, 'source');
   writeFileSync(fileSource, 'not a directory');
@@ -1581,7 +1585,7 @@ test('an unreadable fiche source is not offered as a fiche to write', async (t) 
   assert.equal(quiet.text.includes('fiches illisibles'), false, quiet.text);
   assert.deepEqual(finLines(quiet, 'alpha'), ['fiche à écrire']);
 
-  for (const dir of [blocked, fileSource, loopSource, dangling]) {
+  for (const dir of [blockedSource, fileSource, loopSource, dangling]) {
     const views = open(alpha, dir);
     for (const name of ['realise', 'enCours', 'plan']) {
       const view = await views[name]({ format: 'json' });
@@ -1634,6 +1638,122 @@ test('an unreadable fiche source is not offered as a fiche to write', async (t) 
     assert.equal(view.data.unread.includes('fiches illisibles'), true);
     assert.equal(`${view.text}\n${JSON.stringify(view.data)}`.includes('fiche à écrire'), false, view.text);
   }
+});
+
+test('an unreadable fiche whose file name matches no workspace is not a fiche to write', () => {
+  const orphan = buildPlan({
+    now: NOW,
+    workspaceSlug: null,
+    workspaceMiss: false,
+    projet: null,
+    github: 'ok',
+    unread: [],
+    fichesUnreadable: false,
+    ficheFailures: ['fiche-alpha'],
+    workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+    projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
+    tasks: [{ id: 'task-alpha', title: 'Lot SIGALPHA', status: 'PENDING', project: 'alpha', priority: 1 }],
+    missions: [],
+    cards: [],
+    fiches: [],
+    openPulls: [],
+    mergedPulls: [],
+  });
+  assert.equal(orphan.text.includes('Lot SIGALPHA'), true, orphan.text);
+  assert.equal(orphan.text.includes('fiche à écrire'), false, orphan.text);
+  assert.equal(orphan.text.includes('fiches illisibles'), true, orphan.text);
+  assert.equal(orphan.data.unread.includes('fiches illisibles'), true);
+  assert.deepEqual(listedFins(orphan, 'alpha'), ['fiches illisibles']);
+
+  const named = buildPlan({
+    now: NOW,
+    workspaceSlug: null,
+    workspaceMiss: false,
+    projet: null,
+    github: 'ok',
+    unread: [],
+    fichesUnreadable: false,
+    ficheFailures: ['beta'],
+    workspaces: [
+      { slug: 'alpha', name: 'Alpha', projects: ['alpha'] },
+      { slug: 'beta', name: 'Beta', projects: ['beta'] },
+    ],
+    projects: [
+      { slug: 'alpha', name: 'Alpha', workspace: 'alpha' },
+      { slug: 'beta', name: 'Beta', workspace: 'beta' },
+    ],
+    tasks: [
+      { id: 'task-alpha', title: 'Lot SIGALPHA', status: 'PENDING', project: 'alpha', priority: 1 },
+      { id: 'task-beta', title: 'Lot SIGBETA', status: 'PENDING', project: 'beta', priority: 2 },
+    ],
+    missions: [],
+    cards: [],
+    fiches: [],
+    openPulls: [],
+    mergedPulls: [],
+  });
+  assert.deepEqual(listedFins(named, 'alpha'), ['fiche à écrire']);
+  assert.deepEqual(listedFins(named, 'beta'), ['fiches illisibles']);
+  assert.equal(named.data.unread.includes('fiches illisibles'), true);
+});
+
+test('a fiche present on disk but not read is not offered as a fiche to write', async (t) => {
+  /** @type {string[]} */
+  const kept = [];
+  /**
+   * @param {string} dir
+   */
+  function track(dir) {
+    kept.push(dir);
+    return dir;
+  }
+  t.after(() => {
+    for (const dir of kept) rmSync(dir, { recursive: true, force: true });
+  });
+  const asDir = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
+  mkdirSync(join(asDir, 'alpha.md'));
+  const huge = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
+  writeFileSync(join(huge, 'alpha.md'), Buffer.alloc(FICHE_MAX + 1, 0x61));
+  const titled = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
+  mkdirSync(join(titled, 'fiche-alpha.md'));
+  const blank = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
+  writeFileSync(join(blank, 'alpha.md'), '   \n');
+  const spec = {
+    tasks: {
+      PENDING: [{ id: 'task-alpha', title: 'Lot SIGALPHA', status: 'PENDING', project: 'alpha', priority: 1 }],
+    },
+    projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
+    workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+  };
+  /**
+   * @param {string} dir
+   */
+  function open(dir) {
+    return createViews({
+      client: fakeDaemon(spec),
+      env: { TIMON_MCP_FICHES_DIR: dir },
+      now: () => NOW,
+      github: async () => ({ open: [], merged: [], state: 'ok' }),
+    });
+  }
+  for (const dir of [asDir, huge, titled]) {
+    const views = open(dir);
+    for (const name of ['realise', 'enCours', 'plan']) {
+      const view = await views[name]({ format: 'json' });
+      const blob = `${view.text}\n${JSON.stringify(view.data)}`;
+      assert.equal(view.data.unread.includes('fiches illisibles'), true, `${name} ${dir}\n${view.text}`);
+      assert.equal(blob.includes('fiche à écrire'), false, `${name} ${dir}\n${blob}`);
+    }
+    const planned = await views.plan({ format: 'json' });
+    assert.equal(planned.text.includes('Lot SIGALPHA'), true, planned.text);
+    assert.deepEqual(listedFins(planned, 'alpha'), ['fiches illisibles']);
+  }
+  const read = await open(blank).plan({ format: 'json' });
+  assert.equal(read.text.includes('Lot SIGALPHA'), true, read.text);
+  assert.equal(read.text.includes('fiche à écrire'), true, read.text);
+  assert.equal(read.text.includes('fiches illisibles'), false, read.text);
+  assert.equal(read.data.unread.includes('fiches illisibles'), false);
+  assert.deepEqual(listedFins(read, 'alpha'), ['fiche à écrire']);
 });
 
 test('en_cours json includes stray sessions already shown in the text', () => {
@@ -2496,6 +2616,16 @@ async function call(stack, name, args) {
 
 function viewBlob(view) {
   return `${view.text}\n${JSON.stringify(view.data)}`;
+}
+
+/**
+ * @param {{ text: string, data: { workspaces: { slug?: string, fins?: { line: string }[] }[] } }} view
+ * @param {string} slug
+ */
+function listedFins(view, slug) {
+  const workspace = view.data.workspaces.find((item) => item.slug === slug);
+  assert.equal(workspace && workspace.slug, slug, view.text);
+  return (workspace.fins || []).map((fin) => fin.line);
 }
 
 function assertScope(view, present, absent) {

@@ -19,7 +19,7 @@ import {
   viewResult,
 } from '../lib/mcp/views.js';
 
-const FICHE_MAX = 200_000;
+export const FICHE_MAX = 200_000;
 const FICHES_ENV = 'TIMON_MCP_FICHES_DIR';
 export const SESSION_MAX = 8;
 /** Detail reads of todo_write, newest first, before the walk stops. */
@@ -624,6 +624,8 @@ function cardSubject(card) {
  * An absent directory stays an empty source, so plan may still say the fiche is to write.
  * A path that is present but unreadable, or not a directory, is a failed source.
  * One fiche that cannot be read does not drop the others, and is not treated as absent.
+ * A .md that is not a regular file, or that is above FICHE_MAX, was not read: it is a
+ * failure. A file that was read and that parseFiche rejects stays absent.
  * @param {NodeJS.ProcessEnv} env
  * @returns {{ ok: boolean, rows: { stem: string, fiche: object }[], failed: string[] }}
  */
@@ -644,9 +646,15 @@ function loadFiches(env) {
     try {
       const file = join(dir, name);
       const info = statSync(file);
-      if (!info.isFile() || info.size > FICHE_MAX) continue;
+      if (!info.isFile() || info.size > FICHE_MAX) {
+        failed.push(stem);
+        continue;
+      }
       const text = readFileSync(file, 'utf8');
-      if (text.length > FICHE_MAX) continue;
+      if (text.length > FICHE_MAX) {
+        failed.push(stem);
+        continue;
+      }
       const fiche = parseFiche(text);
       if (!fiche) continue;
       rows.push({ stem, fiche });
