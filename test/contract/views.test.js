@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -7,7 +7,7 @@ import { matchDaemonRoute } from '../../host/daemon.js';
 import { publishedHostTools } from '../../host/mission-tools.js';
 import { GITHUB_CACHE_MS } from '../../host/report.js';
 import { createViewGithub, parseMergedPulls, parseOpenPulls } from '../../host/view-github.js';
-import { SPAN_PAGE_LIMIT, TODO_READ_MAX, createViews } from '../../host/views.js';
+import { SESSION_MAX, SPAN_PAGE_LIMIT, TODO_READ_MAX, createViews } from '../../host/views.js';
 import { publishedPluginTools } from '../../lib/mcp/index.js';
 import {
   buildEnCours,
@@ -431,8 +431,11 @@ test('thirty merges without a replacement stop at the read bound', async (t) => 
   assert.ok(TODO_READ_MAX < events.length);
   const reads = { details: 0 };
   const built = await loadTodoSession(t, events, { reads });
+  // One detail GET per merge would be 30. The walk stops at 24.
+  assert.equal(TODO_READ_MAX, 24);
+  assert.equal(reads.details, 24);
   assert.equal(reads.details, TODO_READ_MAX);
-  assert.ok(reads.details <= TODO_READ_MAX && reads.details < events.length);
+  assert.ok(reads.details < events.length);
   assert.equal(built.text.includes('étapes ≥ 1/3'), true, built.text);
   assert.equal(built.text.includes('étapes 1/3'), false, built.text);
   assert.equal(built.text.includes('Ecrire'), true, built.text);
@@ -858,7 +861,7 @@ test('a project listed in two workspaces is listed once under sans projet', () =
   assert.equal(scoped.text.includes(note), false, scoped.text);
 });
 
-test('a project with no resolved workspace stays visible under sans projet', async () => {
+test('a project with no resolved workspace stays visible under sans projet', async (t) => {
   const input = {
     now: NOW,
     window: parseDepuis(undefined, NOW),
@@ -918,7 +921,7 @@ test('a project with no resolved workspace stays visible under sans projet', asy
       },
       projects: [{ slug: 'gamma', name: 'Gamma', workspace: 'gamma' }],
     }),
-    env: { TIMON_MCP_FICHES_DIR: '/tmp/timon-mcp-no-fiches' },
+    env: emptyFiches(t),
     now: () => NOW,
     github: async () => ({ open: [], merged: [], state: 'ok' }),
   });
@@ -928,8 +931,8 @@ test('a project with no resolved workspace stays visible under sans projet', asy
   assert.equal(hosted.text.includes(note), true, hosted.text);
 });
 
-test('a capped running-mission list is marked partial', async () => {
-  const quiet = { TIMON_MCP_FICHES_DIR: '/tmp/timon-mcp-no-fiches' };
+test('a capped running-mission list is marked partial', async (t) => {
+  const quiet = emptyFiches(t);
   const github = async () => ({ open: [], merged: [], state: 'ok' });
   const project = {
     projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
@@ -994,8 +997,8 @@ test('a capped running-mission list is marked partial', async () => {
   assert.equal(full.text.includes('Lot m005'), true, full.text);
 });
 
-test('a mission page that cannot be continued is marked partial', async () => {
-  const quiet = { TIMON_MCP_FICHES_DIR: '/tmp/timon-mcp-no-fiches' };
+test('a mission page that cannot be continued is marked partial', async (t) => {
+  const quiet = emptyFiches(t);
   const github = async () => ({ open: [], merged: [], state: 'ok' });
   const project = {
     projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
@@ -1444,6 +1447,276 @@ test('a workspace filter skips other repositories and other sessions', async (t)
   assert.equal(repos.includes('acme/beta'), false);
 });
 
+test('view tests do not point fiche fixtures at a fixed shared directory', () => {
+  const source = readFileSync(new URL('./views.test.js', import.meta.url), 'utf8');
+  const name = 'timon-mcp-no-fiches';
+  assert.equal(source.includes(`'/tmp/${name}'`), false);
+  assert.equal(source.includes(`"/tmp/${name}"`), false);
+});
+
+test('an empty fiche fixture ignores a fiche left in the shared directory', async (t) => {
+  const shared = join(tmpdir(), 'timon-mcp-no-fiches');
+  mkdirSync(shared, { recursive: true });
+  const leak = join(shared, 'alpha.md');
+  writeFileSync(leak, [
+    '# Fiche du workspace Alpha',
+    '## Projets permanents (niveau à tenir)',
+    '| Projet | Niveau à tenir | État constaté |',
+    '| --- | --- | --- |',
+    '| SIGLEAK | tenue | ok |',
+  ].join('\n'));
+  t.after(() => rmSync(leak, { force: true }));
+  const views = createViews({
+    client: fakeDaemon({
+      tasks: {
+        PENDING: [{ id: 'task-a', title: 'Lot alpha', status: 'PENDING', project: 'alpha', priority: 1 }],
+      },
+      projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
+      workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+    }),
+    env: emptyFiches(t),
+    now: () => NOW,
+    github: async () => ({ open: [], merged: [], state: 'ok' }),
+  });
+  const built = await views.plan({ format: 'json' });
+  assert.equal(built.text.includes('Lot alpha'), true, built.text);
+  assert.equal(built.text.includes('SIGLEAK'), false, built.text);
+});
+
+test('en_cours json includes stray sessions already shown in the text', () => {
+  const input = {
+    now: NOW,
+    workspaceSlug: null,
+    workspaceMiss: false,
+    projet: null,
+    github: 'ok',
+    unread: [],
+    workspaces: [
+      { slug: 'one', name: 'One', projects: ['alpha', 'dual'] },
+      { slug: 'two', name: 'Two', projects: ['dual'] },
+    ],
+    projects: [
+      { slug: 'alpha', name: 'Alpha', workspace: 'one' },
+      { slug: 'dual', name: 'Dual' },
+    ],
+    tasks: [],
+    missions: [
+      { id: 'strayloose01', task_id: '', project: '', tour: 2, steps: null, lastAction: 'SIGLOOSESTRAY', lastAt: NOW },
+      { id: 'strayambig01', task_id: '', project: 'dual', tour: 3, steps: null, lastAction: 'SIGAMBIGSTRAY', lastAt: NOW },
+    ],
+    cards: [],
+    fiches: [],
+    openPulls: [],
+    mergedPulls: [],
+  };
+  const built = buildEnCours(input);
+  assert.equal(built.text.includes('SIGLOOSESTRAY'), true, built.text);
+  assert.equal(built.text.includes('SIGAMBIGSTRAY'), true, built.text);
+  const blob = JSON.stringify(built.data.unassigned);
+  assert.equal(blob.includes('SIGLOOSESTRAY'), true, blob);
+  assert.equal(blob.includes('SIGAMBIGSTRAY'), true, blob);
+});
+
+test('tasks stay in the three views when the project list cannot be read', async (t) => {
+  const views = createViews({
+    client: fakeDaemon({
+      projectsStatus: 500,
+      tasks: {
+        DONE: [{
+          id: 'task-done',
+          title: 'Lot SIGREAD',
+          status: 'DONE',
+          project: 'alpha',
+          agent_name: 'alpha.coder',
+          updated_at: NOW - 1000,
+        }],
+        IN_PROGRESS: [{
+          id: 'task-run',
+          title: 'Lot SIGRUN',
+          status: 'IN_PROGRESS',
+          project: 'alpha',
+          agent_name: 'alpha.coder',
+          priority: 1,
+        }],
+        PENDING: [{
+          id: 'task-wait',
+          title: 'Lot SIGWAIT',
+          status: 'PENDING',
+          project: 'beta',
+          agent_name: 'beta.coder',
+          priority: 2,
+        }],
+      },
+      workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+    }),
+    env: emptyFiches(t),
+    now: () => NOW,
+    github: async () => ({ open: [], merged: [], state: 'ok' }),
+  });
+  const realised = await views.realise({ format: 'json' });
+  const current = await views.enCours({ format: 'json' });
+  const planned = await views.plan({ format: 'json' });
+  for (const view of [realised, current, planned]) {
+    assert.equal(view.text.includes('projets illisibles'), true, view.text);
+    assert.equal(view.data.unread.includes('projets illisibles'), true);
+  }
+  assert.equal(realised.text.includes('Lot SIGREAD'), true, realised.text);
+  assert.equal(current.text.includes('Lot SIGRUN'), true, current.text);
+  assert.equal(planned.text.includes('Lot SIGWAIT'), true, planned.text);
+  assert.equal(planned.text.includes('beta · sans workspace'), true, planned.text);
+  const filtered = await views.enCours({ workspace: 'alpha', format: 'json' });
+  assert.equal(filtered.text.includes('Lot SIGRUN'), true, filtered.text);
+  assert.equal(filtered.text.includes('Lot SIGWAIT'), false, filtered.text);
+  const named = await views.plan({ projet: 'beta', format: 'json' });
+  assert.equal(named.text.includes('Lot SIGWAIT'), true, named.text);
+});
+
+test('sessions beyond the enrichment cap are marked partial', async (t) => {
+  /**
+   * @param {number} count
+   */
+  function stack(count) {
+    /** @type {object[]} */
+    const tasks = [];
+    /** @type {object[]} */
+    const missions = [];
+    /** @type {Record<string, object[]>} */
+    const spans = {};
+    /** @type {Record<string, number>} */
+    const turns = {};
+    /** @type {string[]} */
+    const spanIds = [];
+    for (let index = 1; index <= count; index += 1) {
+      const id = `sess${String(index).padStart(2, '0')}`;
+      tasks.push({
+        id: `task-${id}`,
+        title: `Lot ${id}`,
+        status: 'IN_PROGRESS',
+        project: 'alpha',
+        agent_name: 'alpha.coder',
+        priority: 1,
+      });
+      missions.push({ id, status: 'running', agent_name: 'alpha.coder', task_id: `task-${id}`, liveness: 'working' });
+      spans[id] = [{ id: `edit-${id}`, name: 'Edit', ended_at: NOW - 60_000 }];
+      turns[id] = index;
+    }
+    const views = createViews({
+      client: fakeDaemon({
+        tasks: { IN_PROGRESS: tasks },
+        projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
+        workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+        missions,
+        spans,
+        turns,
+        onSpan(path) {
+          const id = path.split('/')[3];
+          if (id && !spanIds.includes(id)) spanIds.push(id);
+        },
+      }),
+      env: emptyFiches(t),
+      now: () => NOW,
+      github: async () => ({ open: [], merged: [], state: 'ok' }),
+    });
+    return { views, spanIds };
+  }
+
+  const over = stack(SESSION_MAX + 1);
+  const built = await over.views.enCours({ format: 'json' });
+  assert.equal(over.spanIds.length, SESSION_MAX, over.spanIds.join(','));
+  assert.equal(over.spanIds.includes('sess09'), false);
+  assert.equal(built.text.includes('sessions partielles'), true, built.text);
+  assert.equal(built.data.unread.includes('sessions partielles'), true);
+  const skippedLine = built.text.split('\n').find((line) => line.includes('◐ sess09'));
+  assert.equal(typeof skippedLine, 'string');
+  assert.equal(skippedLine.includes('détail non lu'), true, skippedLine);
+  assert.equal(skippedLine.includes(`limite ${SESSION_MAX}`), true, skippedLine);
+  assert.equal(skippedLine.includes('tour'), false, skippedLine);
+  assert.equal(skippedLine.includes('Edit'), false, skippedLine);
+  const skipped = built.data.workspaces
+    .flatMap((workspace) => workspace.projects)
+    .flatMap((project) => project.lots)
+    .flatMap((lot) => lot.sessions)
+    .find((session) => session.id === 'sess09');
+  assert.equal(skipped.partial, true);
+  assert.equal(skipped.tour, null);
+  assert.equal(skipped.steps, null);
+  assert.equal(skipped.lastAction, '');
+  const kept = built.data.workspaces
+    .flatMap((workspace) => workspace.projects)
+    .flatMap((project) => project.lots)
+    .flatMap((lot) => lot.sessions)
+    .find((session) => session.id === 'sess01');
+  assert.equal(kept.partial, undefined);
+  assert.equal(kept.tour, 1);
+  assert.equal(kept.lastAction, 'Edit');
+
+  const under = stack(SESSION_MAX);
+  const full = await under.views.enCours({ format: 'json' });
+  assert.equal(under.spanIds.length, SESSION_MAX, under.spanIds.join(','));
+  assert.equal(full.text.includes('sessions partielles'), false, full.text);
+  assert.equal(full.text.includes('détail non lu'), false, full.text);
+  assert.equal(full.text.includes('Lot sess08'), true, full.text);
+  assert.equal(full.text.includes('tour 8'), true, full.text);
+});
+
+test('a truncated workspace membership is named when a filter cannot see every project', async (t) => {
+  const views = createViews({
+    client: fakeDaemon({
+      tasks: {
+        DONE: [
+          { id: 'a-done', title: 'Lot SIGKEPTDONE', status: 'DONE', project: 'alpha', agent_name: 'alpha.coder', updated_at: NOW - 1000 },
+          { id: 'g-done', title: 'Lot SIGCUTDONE', status: 'DONE', project: 'gamma', agent_name: 'gamma.coder', updated_at: NOW - 1000 },
+        ],
+        IN_PROGRESS: [
+          { id: 'a-go', title: 'Lot SIGKEPT', status: 'IN_PROGRESS', project: 'alpha', agent_name: 'alpha.coder', priority: 1 },
+          { id: 'g-go', title: 'Lot SIGCUT', status: 'IN_PROGRESS', project: 'gamma', agent_name: 'gamma.coder', priority: 2 },
+        ],
+        PENDING: [
+          { id: 'g-plan', title: 'Lot SIGCUTPLAN', status: 'PENDING', project: 'gamma', agent_name: 'gamma.coder', priority: 1 },
+        ],
+      },
+      projects: [
+        { slug: 'alpha', name: 'Alpha', workspace: 'alpha' },
+        { slug: 'gamma', name: 'Gamma' },
+      ],
+      workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'], projects_truncated: true }],
+    }),
+    env: emptyFiches(t),
+    now: () => NOW,
+    github: async () => ({ open: [], merged: [], state: 'ok' }),
+  });
+  const current = await views.enCours({ workspace: 'alpha', format: 'json' });
+  assert.equal(current.text.includes('Lot SIGKEPT'), true, current.text);
+  assert.equal(current.text.includes('Lot SIGCUT'), false, current.text);
+  assert.equal(current.text.includes('appartenance partielle'), true, current.text);
+  assert.equal(current.data.unread.includes('appartenance partielle'), true);
+  assert.equal(current.data.workspaces.some((workspace) => workspace.projects_truncated === true), true);
+  const realised = await views.realise({ workspace: 'alpha', format: 'json' });
+  assert.equal(realised.text.includes('Lot SIGKEPTDONE'), true, realised.text);
+  assert.equal(realised.text.includes('Lot SIGCUTDONE'), false, realised.text);
+  assert.equal(realised.text.includes('appartenance partielle'), true, realised.text);
+  assert.equal(realised.data.workspaces.some((workspace) => workspace.projects_truncated === true), true);
+  const planned = await views.plan({ workspace: 'alpha', format: 'json' });
+  assert.equal(planned.text.includes('Lot SIGKEPT'), true, planned.text);
+  assert.equal(planned.text.includes('Lot SIGCUTPLAN'), false, planned.text);
+  assert.equal(planned.text.includes('appartenance partielle'), true, planned.text);
+  const open = await views.enCours({ format: 'json' });
+  assert.equal(open.text.includes('Lot SIGCUT'), true, open.text);
+  assert.equal(open.text.includes('gamma · sans workspace'), true, open.text);
+  assert.equal(open.text.includes('appartenance partielle'), true, open.text);
+  assert.equal(open.data.workspaces.some((workspace) => workspace.projects_truncated === true), true);
+});
+
+/**
+ * A private empty directory. The historical shared path is not a fixture.
+ * @param {import('node:test').TestContext} t
+ */
+function emptyFiches(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-no-fiches-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return { TIMON_MCP_FICHES_DIR: dir };
+}
+
 /**
  * @param {import('node:test').TestContext} t
  * @param {object[]} events oldest first
@@ -1525,7 +1798,10 @@ function fakeDaemon(spec) {
      */
     async request(method, path, body, query = {}) {
       if (path === '/api/tasks') return { status: 200, json: { tasks: tasks[query.status] || [] } };
-      if (path === '/api/projects') return { status: 200, json: { projects: spec.projects || [] } };
+      if (path === '/api/projects') {
+        if (spec.projectsStatus && spec.projectsStatus !== 200) return { status: spec.projectsStatus, json: null };
+        return { status: 200, json: { projects: spec.projects || [] } };
+      }
       if (path === '/api/workspaces') {
         if (spec.workspacesStatus && spec.workspacesStatus !== 200) return { status: spec.workspacesStatus, json: null };
         return { status: 200, json: { workspaces: spec.workspaces || [] } };

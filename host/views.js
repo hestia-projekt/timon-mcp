@@ -21,7 +21,7 @@ import {
 
 const FICHE_MAX = 200_000;
 const FICHES_ENV = 'TIMON_MCP_FICHES_DIR';
-const SESSION_MAX = 8;
+export const SESSION_MAX = 8;
 /** Detail reads of todo_write, newest first, before the walk stops. */
 export const TODO_READ_MAX = 24;
 /** One page of tool spans. A full page without `total` may hide older writes. */
@@ -318,10 +318,15 @@ function workspaceRow(row) {
   const record = /** @type {Record<string, unknown>} */ (row);
   if (typeof record.slug !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(record.slug)) return null;
   const name = safeWorkspace(record.name) || record.slug;
-  const projects = Array.isArray(record.projects)
-    ? record.projects.filter((item) => typeof item === 'string' && PROJECT_NAME.test(item)).slice(0, 100)
+  const accepted = Array.isArray(record.projects)
+    ? record.projects.filter((item) => typeof item === 'string' && PROJECT_NAME.test(item))
     : [];
-  return { slug: record.slug, name, projects };
+  const projects = accepted.slice(0, 100);
+  const projected = { slug: record.slug, name, projects };
+  // The daemon cap, or a list this reader had to cut. A filter cannot tell a
+  // missing slug from one that was left out.
+  if (record.projects_truncated === true || accepted.length > projects.length) projected.projects_truncated = true;
+  return projected;
 }
 
 /**
@@ -388,7 +393,7 @@ function projectOfAgent(agent) {
 
 /**
  * @param {{ request: Function }} client
- * @param {{ missions: object[], tasks: object[] }} loaded
+ * @param {{ missions: object[], tasks: object[], unread: string[] }} loaded
  * @param {{ slug: string | null, miss: boolean, projet: string | null }} scope
  */
 async function enrichSessions(client, loaded, scope) {
@@ -403,13 +408,24 @@ async function enrichSessions(client, loaded, scope) {
     if (wanted.length >= SESSION_MAX) break;
     if (!wanted.includes(mission)) wanted.push(mission);
   }
+  const note = `détail non lu, limite ${SESSION_MAX}`;
+  /** @type {Set<object>} */
+  const enriched = new Set();
   for (const mission of wanted.slice(0, SESSION_MAX)) {
+    enriched.add(mission);
     const extra = await readSession(client, mission.id);
     if (Number.isInteger(extra.tour)) mission.tour = extra.tour;
     if (extra.steps) mission.steps = extra.steps;
     if (extra.lastAction) mission.lastAction = extra.lastAction;
     if (typeof extra.lastAt === 'number') mission.lastAt = extra.lastAt;
   }
+  const skipped = visible.filter((mission) => !enriched.has(mission));
+  if (skipped.length === 0) return;
+  for (const mission of skipped) {
+    mission.detailLimited = true;
+    mission.detailNote = note;
+  }
+  loaded.unread.push('sessions partielles');
 }
 
 /**
