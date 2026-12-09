@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -1483,6 +1483,157 @@ test('an empty fiche fixture ignores a fiche left in the shared directory', asyn
   const built = await views.plan({ format: 'json' });
   assert.equal(built.text.includes('Lot alpha'), true, built.text);
   assert.equal(built.text.includes('SIGLEAK'), false, built.text);
+});
+
+test('an unreadable fiche source is not offered as a fiche to write', async (t) => {
+  /** @type {string[]} */
+  const kept = [];
+  /**
+   * @param {string} dir
+   */
+  function track(dir) {
+    kept.push(dir);
+    return dir;
+  }
+  t.after(() => {
+    for (const dir of kept) {
+      try { chmodSync(dir, 0o700); } catch { /* already open, or not a directory */ }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  const absentRoot = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
+  const empty = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
+  const blocked = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
+  chmodSync(blocked, 0);
+  const fileRoot = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
+  const fileSource = join(fileRoot, 'source');
+  writeFileSync(fileSource, 'not a directory');
+  const loopRoot = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
+  const loopSource = join(loopRoot, 'source');
+  symlinkSync('source', loopSource);
+  const danglingRoot = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
+  const dangling = join(danglingRoot, 'source');
+  symlinkSync(join(danglingRoot, 'missing-target'), dangling);
+  const mixed = track(mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-')));
+  symlinkSync('alpha.md', join(mixed, 'alpha.md'));
+  writeFileSync(join(mixed, 'gamma.md'), [
+    '# Fiche du workspace Gamma',
+    '## Projets permanents (niveau à tenir)',
+    '| Projet | Niveau à tenir | État constaté |',
+    '| --- | --- | --- |',
+    '| SIGGAMMA | tenue | ok |',
+  ].join('\n'));
+  const alpha = {
+    tasks: {
+      PENDING: [{ id: 'task-alpha', title: 'Lot SIGALPHA', status: 'PENDING', project: 'alpha', priority: 1 }],
+    },
+    projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
+    workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+  };
+  /**
+   * @param {object} spec
+   * @param {string} dir
+   */
+  function open(spec, dir) {
+    return createViews({
+      client: fakeDaemon(spec),
+      env: { TIMON_MCP_FICHES_DIR: dir },
+      now: () => NOW,
+      github: async () => ({ open: [], merged: [], state: 'ok' }),
+    });
+  }
+  /**
+   * @param {{ data: { workspaces: { slug?: string, fins?: { line: string }[] }[] }, text: string }} view
+   * @param {string} slug
+   */
+  function finLines(view, slug) {
+    const workspace = view.data.workspaces.find((item) => item.slug === slug);
+    assert.equal(workspace && workspace.slug, slug, view.text);
+    return (workspace.fins || []).map((fin) => fin.line);
+  }
+  /**
+   * @param {string} text
+   * @param {string} heading
+   */
+  function section(text, heading) {
+    const lines = text.split('\n');
+    const start = lines.indexOf(heading);
+    assert.equal(start >= 0, true, text);
+    /** @type {string[]} */
+    const rest = [];
+    for (let index = start + 1; index < lines.length; index += 1) {
+      if (lines[index] !== '' && !lines[index].startsWith(' ')) break;
+      rest.push(lines[index]);
+    }
+    return rest.join('\n');
+  }
+
+  const missing = await open(alpha, join(absentRoot, 'missing')).plan({ format: 'json' });
+  assert.equal(missing.text.includes('Lot SIGALPHA'), true, missing.text);
+  assert.equal(missing.text.includes('fiche à écrire'), true, missing.text);
+  assert.equal(missing.text.includes('fiches illisibles'), false, missing.text);
+  assert.equal(JSON.stringify(missing.data).includes('fiche à écrire'), true);
+  assert.equal(JSON.stringify(missing.data).includes('fiches illisibles'), false);
+  assert.deepEqual(finLines(missing, 'alpha'), ['fiche à écrire']);
+
+  const quiet = await open(alpha, empty).plan({ format: 'json' });
+  assert.equal(quiet.text.includes('fiche à écrire'), true, quiet.text);
+  assert.equal(quiet.text.includes('fiches illisibles'), false, quiet.text);
+  assert.deepEqual(finLines(quiet, 'alpha'), ['fiche à écrire']);
+
+  for (const dir of [blocked, fileSource, loopSource, dangling]) {
+    const views = open(alpha, dir);
+    for (const name of ['realise', 'enCours', 'plan']) {
+      const view = await views[name]({ format: 'json' });
+      const blob = `${view.text}\n${JSON.stringify(view.data)}`;
+      assert.equal(view.text.includes('fiches illisibles'), true, `${name}\n${view.text}`);
+      assert.equal(view.data.unread.includes('fiches illisibles'), true, blob);
+      assert.equal(blob.includes('fiche à écrire'), false, blob);
+    }
+    const planned = await views.plan({ format: 'json' });
+    assert.equal(planned.text.includes('Lot SIGALPHA'), true, planned.text);
+    assert.deepEqual(finLines(planned, 'alpha'), ['fiches illisibles']);
+  }
+
+  const mixedViews = open({
+    tasks: {
+      PENDING: [
+        { id: 'task-alpha', title: 'Lot SIGALPHA', status: 'PENDING', project: 'alpha', priority: 1 },
+        { id: 'task-beta', title: 'Lot SIGBETA', status: 'PENDING', project: 'beta', priority: 2 },
+        { id: 'task-gamma', title: 'Lot SIGGAMMA', status: 'PENDING', project: 'gamma', priority: 3 },
+      ],
+    },
+    projects: [
+      { slug: 'alpha', name: 'Alpha', workspace: 'alpha' },
+      { slug: 'beta', name: 'Beta', workspace: 'beta' },
+      { slug: 'gamma', name: 'Gamma', workspace: 'gamma' },
+    ],
+    workspaces: [
+      { slug: 'alpha', name: 'Alpha', projects: ['alpha'] },
+      { slug: 'beta', name: 'Beta', projects: ['beta'] },
+      { slug: 'gamma', name: 'Gamma', projects: ['gamma'] },
+    ],
+  }, mixed);
+  const planned = await mixedViews.plan({ format: 'json' });
+  assert.equal(planned.text.includes('Lot SIGALPHA'), true, planned.text);
+  assert.equal(planned.text.includes('Lot SIGBETA'), true, planned.text);
+  assert.equal(planned.text.includes('Lot SIGGAMMA'), true, planned.text);
+  assert.equal(planned.text.includes('fiches illisibles'), true, planned.text);
+  assert.equal(planned.data.unread.includes('fiches illisibles'), true);
+  assert.deepEqual(finLines(planned, 'alpha'), ['fiches illisibles']);
+  assert.deepEqual(finLines(planned, 'beta'), ['fiche à écrire']);
+  assert.deepEqual(finLines(planned, 'gamma'), ['SIGGAMMA · niveau tenue']);
+  assert.equal(section(planned.text, 'Alpha').includes('fiche à écrire'), false, planned.text);
+  assert.equal(section(planned.text, 'Beta').includes('fiches illisibles'), false, planned.text);
+  assert.equal(section(planned.text, 'Gamma').includes('fiche à écrire'), false, planned.text);
+  assert.equal(section(planned.text, 'Gamma').includes('fiches illisibles'), false, planned.text);
+  const current = await mixedViews.enCours({ format: 'json' });
+  const realised = await mixedViews.realise({ format: 'json' });
+  for (const view of [current, realised]) {
+    assert.equal(view.text.includes('fiches illisibles'), true, view.text);
+    assert.equal(view.data.unread.includes('fiches illisibles'), true);
+    assert.equal(`${view.text}\n${JSON.stringify(view.data)}`.includes('fiche à écrire'), false, view.text);
+  }
 });
 
 test('en_cours json includes stray sessions already shown in the text', () => {

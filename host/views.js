@@ -3,7 +3,7 @@
  * One failed source adds a line and does not drop the view. Paths, prompts,
  * and tokens are not copied into the text.
  */
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { PROJECT_NAME, isMissionId, shownAgent } from './names.js';
@@ -93,6 +93,8 @@ async function load(client, env) {
   if (!missions.ok) unread.push('missions illisibles');
   else if (missions.partial === true) unread.push('missions partielles');
   if (!cards.ok) unread.push('cartes en attente illisibles');
+  const fiches = loadFiches(env);
+  if (!fiches.ok) unread.push('fiches illisibles');
   return {
     unread,
     tasks: tasks.rows,
@@ -101,7 +103,9 @@ async function load(client, env) {
     workspaces: workspaces.rows,
     missions: missions.rows,
     cards: cards.rows,
-    fiches: loadFiches(env),
+    fiches: fiches.rows,
+    fichesUnreadable: fiches.ok === false && fiches.failed.length === 0,
+    ficheFailures: fiches.failed,
     openPulls: [],
     mergedPulls: [],
     github: 'ok',
@@ -225,6 +229,8 @@ function viewInput(loaded, scope, window, now) {
     missions: loaded.missions,
     cards: loaded.cards,
     fiches: loaded.fiches,
+    fichesUnreadable: loaded.fichesUnreadable === true,
+    ficheFailures: Array.isArray(loaded.ficheFailures) ? loaded.ficheFailures : [],
     openPulls: loaded.openPulls,
     mergedPulls: loaded.mergedPulls,
   };
@@ -615,23 +621,26 @@ function cardSubject(card) {
 }
 
 /**
+ * An absent directory stays an empty source, so plan may still say the fiche is to write.
+ * A path that is present but unreadable, or not a directory, is a failed source.
+ * One fiche that cannot be read does not drop the others, and is not treated as absent.
  * @param {NodeJS.ProcessEnv} env
+ * @returns {{ ok: boolean, rows: { stem: string, fiche: object }[], failed: string[] }}
  */
 function loadFiches(env) {
   const configured = typeof env[FICHES_ENV] === 'string' ? env[FICHES_ENV].trim() : '';
   const dir = configured || join(homedir(), '.agents', 'var', 'timon', 'fiches');
-  let names;
-  try {
-    if (!statSync(dir).isDirectory()) return [];
-    names = readdirSync(dir);
-  } catch {
-    return [];
-  }
+  const source = readFicheDirectory(dir);
+  if (source.missing) return { ok: true, rows: [], failed: [] };
+  if (!source.ok) return { ok: false, rows: [], failed: [] };
   /** @type {{ stem: string, fiche: object }[]} */
-  const out = [];
-  for (const name of names) {
+  const rows = [];
+  /** @type {string[]} */
+  const failed = [];
+  for (const name of source.names) {
     if (!name.endsWith('.md') || name === 'GABARIT.md') continue;
     if (name.includes('..') || name.includes('/') || name.includes('\\')) continue;
+    const stem = name.slice(0, -3);
     try {
       const file = join(dir, name);
       const info = statSync(file);
@@ -640,12 +649,47 @@ function loadFiches(env) {
       if (text.length > FICHE_MAX) continue;
       const fiche = parseFiche(text);
       if (!fiche) continue;
-      out.push({ stem: name.slice(0, -3), fiche });
+      rows.push({ stem, fiche });
     } catch {
-      /* one fiche must not drop the view */
+      // One fiche must not drop the view. Its workspace is not a fiche to write.
+      failed.push(stem);
     }
   }
-  return out;
+  return { ok: failed.length === 0, rows, failed };
+}
+
+/**
+ * @param {string} dir
+ * @returns {{ ok: boolean, missing: boolean, names: string[] }}
+ */
+function readFicheDirectory(dir) {
+  let info;
+  try {
+    info = statSync(dir);
+  } catch (error) {
+    // stat follows links. ENOENT is absence only when the path itself is not there.
+    if (error && error.code === 'ENOENT' && !fichePathExists(dir)) return { ok: true, missing: true, names: [] };
+    return { ok: false, missing: false, names: [] };
+  }
+  if (!info.isDirectory()) return { ok: false, missing: false, names: [] };
+  try {
+    return { ok: true, missing: false, names: readdirSync(dir) };
+  } catch {
+    return { ok: false, missing: false, names: [] };
+  }
+}
+
+/**
+ * True when the path is present, including a link whose target cannot be read.
+ * @param {string} dir
+ */
+function fichePathExists(dir) {
+  try {
+    lstatSync(dir);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code && error.code !== 'ENOENT');
+  }
 }
 
 /**
