@@ -22,7 +22,10 @@ import {
 const FICHE_MAX = 200_000;
 const FICHES_ENV = 'TIMON_MCP_FICHES_DIR';
 const SESSION_MAX = 8;
-const TODO_MAX = 12;
+/** Detail reads of todo_write, newest first, before the walk stops. */
+export const TODO_READ_MAX = 24;
+/** One page of tool spans. A full page without `total` may hide older writes. */
+export const SPAN_PAGE_LIMIT = 100;
 const SPAN_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
 const TASK_STATUSES = ['DONE', 'IN_PROGRESS', 'PENDING', 'BLOCKED'];
 
@@ -436,7 +439,7 @@ async function readSession(client, id) {
   const out = { tour: null, steps: null, lastAction: '', lastAt: null };
   const turns = await readJson(client, 'GET', `/api/missions/${id}/spans`, { kind: 'turn', limit: '1' });
   if (turns.ok && Number.isInteger(turns.json.total)) out.tour = turns.json.total;
-  const tools = await readJson(client, 'GET', `/api/missions/${id}/spans`, { kind: 'tool', limit: '100' });
+  const tools = await readJson(client, 'GET', `/api/missions/${id}/spans`, { kind: 'tool', limit: String(SPAN_PAGE_LIMIT) });
   if (!tools.ok || !Array.isArray(tools.json.spans)) return out;
   const spans = tools.json.spans.filter((span) => span && typeof span === 'object');
   for (let index = spans.length - 1; index >= 0; index -= 1) {
@@ -447,7 +450,10 @@ async function readSession(client, id) {
       break;
     }
   }
-  // Newest first. A later page is not read, so this list is what is available.
+  // Newest first. Stop at the first replacement, or at TODO_READ_MAX.
+  // Every parsed write is replayed. The count is partial when a detail before
+  // that replacement could not be read, or when no replacement was seen and
+  // the walk hit the bound or the span page may be incomplete.
   /** @type {string[]} */
   const todoIds = [];
   for (let index = spans.length - 1; index >= 0; index -= 1) {
@@ -459,27 +465,36 @@ async function readSession(client, id) {
   /** @type {{ merge: boolean, todos: object[] }[]} */
   const newestFirst = [];
   let sawReplacement = false;
+  let unreadable = false;
+  let reads = 0;
   for (const spanId of todoIds) {
+    if (reads >= TODO_READ_MAX) break;
+    reads += 1;
     const detail = await readJson(client, 'GET', `/api/missions/${id}/spans/${spanId}`);
-    if (!detail.ok) continue;
+    if (!detail.ok) {
+      unreadable = true;
+      continue;
+    }
     const body = detail.json.span && typeof detail.json.span === 'object' ? detail.json.span : detail.json;
     const parsed = todosFromInput(body.input);
-    if (!parsed) continue;
+    if (!parsed) {
+      unreadable = true;
+      continue;
+    }
     newestFirst.push(parsed);
-    // Older writes than the latest replacement are a previous list.
     if (parsed.merge !== true) {
       sawReplacement = true;
       break;
     }
   }
-  // No replacement in the page, and the newest TODO_MAX would drop a write:
-  // the folded count can miss a step that is still live. Say so.
-  const truncated = !sawReplacement && todoIds.length > TODO_MAX;
-  const chosen = truncated ? newestFirst.slice(0, TODO_MAX) : newestFirst;
-  const events = chosen.reverse();
-  if (events.length) {
+  const pageShort = Number.isInteger(tools.json.total)
+    ? tools.json.total > tools.json.spans.length
+    : tools.json.spans.length >= SPAN_PAGE_LIMIT;
+  const partial = unreadable || (!sawReplacement && (reads >= TODO_READ_MAX || pageShort));
+  const events = newestFirst.reverse();
+  if (events.length || partial) {
     const steps = replayTodos(events);
-    if (truncated) steps.partial = true;
+    if (partial) steps.partial = true;
     out.steps = steps;
   }
   return out;

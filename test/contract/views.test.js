@@ -7,7 +7,7 @@ import { matchDaemonRoute } from '../../host/daemon.js';
 import { publishedHostTools } from '../../host/mission-tools.js';
 import { GITHUB_CACHE_MS } from '../../host/report.js';
 import { createViewGithub, parseMergedPulls, parseOpenPulls } from '../../host/view-github.js';
-import { createViews } from '../../host/views.js';
+import { SPAN_PAGE_LIMIT, TODO_READ_MAX, createViews } from '../../host/views.js';
 import { publishedPluginTools } from '../../lib/mcp/index.js';
 import {
   buildEnCours,
@@ -364,7 +364,7 @@ test('fourteen todo writes replay from the third replacement', async (t) => {
   assert.deepEqual(sessionSteps(dropped), { done: 1, total: 4, current: 'Ecrire' });
 });
 
-test('fourteen merges without a replacement mark the step count partial', async (t) => {
+test('fourteen merges on a complete page keep an exact step count', async (t) => {
   const events = [
     { merge: true, todos: [{ id: 'c', status: 'pending', content: 'Relire' }, { id: 'd', status: 'pending', content: 'Livrer' }] },
     { merge: true, todos: [{ id: 'c', status: 'pending' }] },
@@ -377,7 +377,26 @@ test('fourteen merges without a replacement mark the step count partial', async 
     todos: [{ id: 'a', status: 'completed', content: 'Lire' }, { id: 'b', status: 'in_progress', content: 'Ecrire' }],
   });
   assert.equal(events.length, 14);
+  assert.ok(events.length < TODO_READ_MAX);
   const built = await loadTodoSession(t, events);
+  assert.equal(built.text.includes('étapes 1/4'), true, built.text);
+  assert.equal(built.text.includes('étapes ≥'), false, built.text);
+  assert.equal(built.text.includes('Ecrire'), true, built.text);
+  const steps = sessionSteps(built);
+  assert.equal(steps.partial, undefined);
+  assert.equal(steps.done, 1);
+  assert.equal(steps.total, 4);
+  assert.equal(steps.current, 'Ecrire');
+  assert.equal(JSON.stringify(built.data).includes('"partial":true'), false);
+});
+
+test('a full span page of merges without a replacement marks steps partial', async (t) => {
+  const events = [
+    { merge: true, todos: [{ id: 'a', status: 'pending', content: 'Lire' }] },
+    { merge: true, todos: [{ id: 'a', status: 'completed', content: 'Lire' }] },
+    { merge: true, todos: [{ id: 'b', status: 'in_progress', content: 'Ecrire' }] },
+  ];
+  const built = await loadTodoSession(t, events, { pad: SPAN_PAGE_LIMIT - events.length });
   assert.equal(built.text.includes('étapes ≥ 1/2'), true, built.text);
   assert.equal(built.text.includes('étapes 1/2'), false, built.text);
   assert.equal(built.text.includes('Ecrire'), true, built.text);
@@ -385,8 +404,97 @@ test('fourteen merges without a replacement mark the step count partial', async 
   assert.equal(steps.partial, true);
   assert.equal(steps.done, 1);
   assert.equal(steps.total, 2);
-  assert.equal(steps.current, 'Ecrire');
   assert.equal(JSON.stringify(built.data).includes('"partial":true'), true);
+
+  const counted = await loadTodoSession(t, events, { total: events.length + 5 });
+  assert.equal(counted.text.includes('étapes ≥ 1/2'), true, counted.text);
+  assert.equal(counted.text.includes('étapes 1/2'), false, counted.text);
+  assert.equal(sessionSteps(counted).partial, true);
+  assert.equal(sessionSteps(counted).total, 2);
+});
+
+test('thirty merges without a replacement stop at the read bound', async (t) => {
+  /** @type {object[]} */
+  const events = [];
+  for (let index = 0; index < 6; index += 1) {
+    events.push({ merge: true, todos: [{ id: 'old', status: 'pending', content: 'Ancien' }] });
+  }
+  events.push({ merge: true, todos: [{ id: 'kept', status: 'pending', content: 'Garder' }] });
+  for (let index = 0; index < 22; index += 1) {
+    events.push({ merge: true, todos: [{ id: 'a', status: 'pending', content: 'Lire' }] });
+  }
+  events.push({
+    merge: true,
+    todos: [{ id: 'a', status: 'completed', content: 'Lire' }, { id: 'b', status: 'in_progress', content: 'Ecrire' }],
+  });
+  assert.equal(events.length, 30);
+  assert.ok(TODO_READ_MAX < events.length);
+  const reads = { details: 0 };
+  const built = await loadTodoSession(t, events, { reads });
+  assert.equal(reads.details, TODO_READ_MAX);
+  assert.ok(reads.details <= TODO_READ_MAX && reads.details < events.length);
+  assert.equal(built.text.includes('étapes ≥ 1/3'), true, built.text);
+  assert.equal(built.text.includes('étapes 1/3'), false, built.text);
+  assert.equal(built.text.includes('Ecrire'), true, built.text);
+  assert.equal(built.text.includes('Ancien'), false, built.text);
+  const steps = sessionSteps(built);
+  assert.equal(steps.partial, true);
+  assert.equal(steps.done, 1);
+  assert.equal(steps.total, 3);
+  assert.equal(steps.current, 'Ecrire');
+});
+
+test('an unreadable todo detail before the replacement marks steps partial', async (t) => {
+  const replaced = [
+    { id: 'a', status: 'completed', content: 'Lire' },
+    { id: 'b', status: 'in_progress', content: 'Ecrire' },
+    { id: 'c', status: 'pending', content: 'Relire' },
+    { id: 'd', status: 'pending', content: 'Livrer' },
+  ];
+  const events = [
+    { todos: replaced },
+    { merge: true, todos: [{ id: 'b', status: 'in_progress', content: 'Ecrire' }] },
+    { merge: true, todos: [{ id: 'b', status: 'in_progress', content: 'Ecrire' }] },
+  ];
+  const refused = await loadTodoSession(t, events, { unreadable: [1] });
+  assert.equal(refused.text.includes('étapes ≥ 1/4'), true, refused.text);
+  assert.equal(refused.text.includes('étapes 1/4'), false, refused.text);
+  assert.equal(sessionSteps(refused).partial, true);
+  assert.equal(sessionSteps(refused).done, 1);
+  assert.equal(sessionSteps(refused).total, 4);
+  assert.equal(sessionSteps(refused).current, 'Ecrire');
+
+  const blank = await loadTodoSession(t, events, { unparsed: [1] });
+  assert.equal(blank.text.includes('étapes ≥ 1/4'), true, blank.text);
+  assert.equal(sessionSteps(blank).partial, true);
+  assert.equal(sessionSteps(blank).total, 4);
+});
+
+test('a replacement before the bound stays exact when the span page is incomplete', async (t) => {
+  const replaced = [
+    { id: 'a', status: 'completed', content: 'Lire' },
+    { id: 'b', status: 'in_progress', content: 'Ecrire' },
+    { id: 'c', status: 'pending', content: 'Relire' },
+    { id: 'd', status: 'pending', content: 'Livrer' },
+  ];
+  const events = [
+    { merge: true, todos: [{ id: 'ghost', status: 'in_progress', content: 'Fantome' }] },
+    { todos: replaced },
+    { merge: true, todos: [{ id: 'b', status: 'in_progress', content: 'Ecrire' }] },
+  ];
+  const reads = { details: 0 };
+  const built = await loadTodoSession(t, events, { total: events.length + 40, reads });
+  assert.ok(reads.details < TODO_READ_MAX);
+  assert.equal(reads.details, 2);
+  assert.equal(built.text.includes('étapes 1/4'), true, built.text);
+  assert.equal(built.text.includes('étapes ≥'), false, built.text);
+  assert.equal(built.text.includes('Fantome'), false, built.text);
+  assert.equal(built.text.includes('Ecrire'), true, built.text);
+  const steps = sessionSteps(built);
+  assert.equal(steps.partial, undefined);
+  assert.equal(steps.done, 1);
+  assert.equal(steps.total, 4);
+  assert.equal(steps.current, 'Ecrire');
 });
 
 test('a blocked task with no project leads en_cours and sits under sans projet', () => {
@@ -1339,18 +1447,26 @@ test('a workspace filter skips other repositories and other sessions', async (t)
 /**
  * @param {import('node:test').TestContext} t
  * @param {object[]} events oldest first
+ * @param {{ pad?: number, total?: number, unreadable?: number[], unparsed?: number[], reads?: { details: number } }} [options]
  */
-async function loadTodoSession(t, events) {
+async function loadTodoSession(t, events, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   /** @type {object[]} */
   const spans = [];
   const details = new Map();
+  const refused = new Set(options.unreadable || []);
+  const blank = new Set(options.unparsed || []);
   events.forEach((input, index) => {
     const id = `todo-${index}`;
     spans.push({ id, name: 'todo_write', ended_at: NOW - (events.length - index) * 1000 });
+    if (refused.has(index) || blank.has(index)) return;
     details.set(id, input);
   });
+  const pad = options.pad || 0;
+  for (let index = 0; index < pad; index += 1) {
+    spans.unshift({ id: `pad-${index}`, name: 'Edit', ended_at: NOW - (events.length + index + 1) * 1000 });
+  }
   const views = createViews({
     client: fakeDaemon({
       tasks: {
@@ -1369,7 +1485,12 @@ async function loadTodoSession(t, events) {
       missions: [{ id: 'alpha01', status: 'running', agent_name: 'alpha.coder', task_id: 'task-lot', liveness: 'working' }],
       spans: { alpha01: spans },
       spanInput: { alpha01: details },
+      spanErrors: refused.size ? { alpha01: new Set([...refused].map((index) => `todo-${index}`)) } : {},
+      spanTotals: options.total === undefined ? {} : { alpha01: options.total },
       turns: { alpha01: 2 },
+      onDetail() {
+        if (options.reads) options.reads.details += 1;
+      },
     }),
     env: { TIMON_MCP_FICHES_DIR: dir },
     now: () => NOW,
@@ -1392,6 +1513,8 @@ function fakeDaemon(spec) {
   const tasks = spec.tasks || {};
   const spans = spec.spans || {};
   const spanInput = spec.spanInput || {};
+  const spanErrors = spec.spanErrors || {};
+  const spanTotals = spec.spanTotals || {};
   const turns = spec.turns || {};
   return {
     /**
@@ -1416,10 +1539,15 @@ function fakeDaemon(spec) {
       if (list) {
         if (spec.onSpan) spec.onSpan(path);
         if (query.kind === 'turn') return { status: 200, json: { total: turns[list[1]] ?? null, spans: [] } };
-        return { status: 200, json: { spans: spans[list[1]] || [] } };
+        const body = { spans: spans[list[1]] || [] };
+        if (Object.hasOwn(spanTotals, list[1])) body.total = spanTotals[list[1]];
+        return { status: 200, json: body };
       }
       const one = path.match(/^\/api\/missions\/([^/]+)\/spans\/([^/]+)$/);
       if (one) {
+        if (spec.onDetail) spec.onDetail(one[2]);
+        const errors = spanErrors[one[1]];
+        if (errors && errors.has(one[2])) return { status: 500, json: null };
         const input = spanInput[one[1]] && spanInput[one[1]].get(one[2]);
         return { status: 200, json: { span: { input } } };
       }
