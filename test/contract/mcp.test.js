@@ -159,6 +159,17 @@ test('fonctionnement returns the full doctrine file, or the summary when it is m
   assert.equal(missing.summary, DOCTRINE_SUMMARY);
   assert.equal(JSON.stringify(missing).includes(dir), false);
 
+  const huge = join(dir, 'huge.md');
+  writeFileSync(huge, Buffer.alloc(200_001, 0x61));
+  process.env[DOCTRINE_FILE_ENV] = huge;
+  const oversized = payload((await post(ctx, rpc('tools/call', { name: 'fonctionnement', arguments: {} }))).json);
+  assert.equal(oversized.complete, false);
+  assert.equal(oversized.doctrine, null);
+
+  process.env[DOCTRINE_FILE_ENV] = dir;
+  const directory = payload((await post(ctx, rpc('tools/call', { name: 'fonctionnement', arguments: {} }))).json);
+  assert.equal(directory.complete, false);
+
   const refused = await post(ctx, rpc('tools/call', { name: 'fonctionnement', arguments: { path: file } }));
   assert.equal(refused.json.error.code, -32602);
   assert.equal(ctx.state.calls.length, 0);

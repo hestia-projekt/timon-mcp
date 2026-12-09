@@ -10,7 +10,7 @@ import { PILOT_TOOLS } from '../../host/pilot-tools.js';
 import { REPORT_TOOLS } from '../../host/report-tools.js';
 import { publishedHostTools } from '../../host/mission-tools.js';
 import { publishedTool } from '../../lib/mcp/annotations.js';
-import { DOCTRINE_RULE } from '../../lib/mcp/doctrine.js';
+import { DOCTRINE_RULE, DOCTRINE_SUMMARY } from '../../lib/mcp/doctrine.js';
 import { publishedPluginTools } from '../../lib/mcp/index.js';
 import { TOOLS } from '../../lib/mcp/tools.js';
 
@@ -98,6 +98,12 @@ test('every tool tells a model when to use it and whether it writes', () => {
   assert.match(DOCTRINE_RULE, /one Kanban/);
   assert.match(DOCTRINE_RULE, /permanent or ephemeral/);
   assert.match(DOCTRINE_RULE, /`fonctionnement`/);
+  // The summary and the rule name the workspace orchestrator the same way.
+  for (const text of [DOCTRINE_SUMMARY, DOCTRINE_RULE]) {
+    assert.equal(text.includes('`<project>.main`'), true);
+    assert.equal(text.includes('`harness.main`'), true);
+    assert.equal(text.includes('<workspace>.main'), false);
+  }
 });
 
 test('a description names only a tool that same mode publishes', () => {
