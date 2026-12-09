@@ -5,7 +5,9 @@
  * Comments are fetched only for branches the caller names, and only from
  * `chatgpt-codex-connector[bot]`. Issue comments are oldest first, so a pull
  * with more than one page is read forward, at most ten pages, and the newest
- * block wins. The verdict cache key includes the pull head, so a pass for an
+ * block wins. A full tenth page is an incomplete read: the verdict stays
+ * unknown and the snapshot is partial, because a newer block may sit past
+ * the cap. The verdict cache key includes the pull head, so a pass for an
  * older commit is not shown after the head moves.
  * Several Timon projects may share one origin:
  * every slug is kept, and `gh` runs only for origins `fetchSlugs` names.
@@ -30,7 +32,7 @@ export function createViewGithub(now = Date.now, deps = {}) {
   const origins = new Map();
   /** @type {Map<string, { at: number, open: object[], merged: object[], error: boolean, full: boolean }>} */
   const lists = new Map();
-  /** @type {Map<string, { at: number, codex: string }>} */
+  /** @type {Map<string, { at: number, codex: string, partial: boolean }>} */
   const comments = new Map();
 
   /**
@@ -111,6 +113,7 @@ export function createViewGithub(now = Date.now, deps = {}) {
           const cached = comments.get(key);
           if (cached && now() - cached.at < GITHUB_CACHE_MS) {
             pull.codex = cached.codex;
+            if (cached.partial) outage = true;
             return;
           }
           commentsRead += 1;
@@ -119,10 +122,11 @@ export function createViewGithub(now = Date.now, deps = {}) {
             outage = true;
             return;
           }
-          const codex = read.error ? 'inconnu' : codexFromComments(read.comments, pull.headSha);
-          comments.set(key, { at: now(), codex });
+          const partial = read.partial === true;
+          const codex = read.error || partial ? 'inconnu' : codexFromComments(read.comments, pull.headSha);
+          comments.set(key, { at: now(), codex, partial });
           pull.codex = codex;
-          if (read.error) outage = true;
+          if (read.error || partial) outage = true;
         });
       }
     } finally {
@@ -282,6 +286,8 @@ async function readComments(repo, number, run, signal) {
     if (!parsed) return { comments: [], error: true };
     comments.push(...parsed.rows);
     if (!parsed.full) break;
+    // Issue comments are oldest first. A full page at the cap can hide a newer verdict.
+    if (page === COMMENT_PAGE_CAP) return { comments: [], error: false, partial: true };
   }
   return { comments, error: false };
 }

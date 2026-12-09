@@ -1320,6 +1320,63 @@ test('the newest codex comment page wins when the first page is full', async (t)
   assert.equal(commentCalls, 2);
 });
 
+test('a full tenth comment page is an unknown verdict, and a short one is kept', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-gh-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pass = `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: SHA_A, has_unresolved_findings: false, status: 'completed' } })} -->`;
+  /**
+   * @param {number} lastLength
+   */
+  function githubFor(lastLength) {
+    let commentCalls = 0;
+    const github = createViewGithub(() => NOW, {
+      run(cmd, args) {
+        if (cmd === 'git') return Promise.resolve({ code: 0, out: 'https://github.com/acme/app.git\n', timedOut: false });
+        if (args[0] === 'pr' && args.includes('merged')) return Promise.resolve({ code: 0, out: '[]', timedOut: false });
+        if (args[0] === 'pr' && args.includes('open')) {
+          return Promise.resolve({
+            code: 0,
+            out: JSON.stringify([{
+              number: 12,
+              title: 'Lot',
+              isDraft: false,
+              headRefName: 'timon/task/lot',
+              headRefOid: SHA_A,
+              statusCheckRollup: [{ conclusion: 'SUCCESS' }],
+            }]),
+            timedOut: false,
+          });
+        }
+        commentCalls += 1;
+        const endpoint = args.find((part) => String(part).includes('/comments'));
+        const page = Number(/[?&]page=(\d+)/.exec(String(endpoint || ''))?.[1] || '1');
+        const length = page === 10 ? lastLength : 100;
+        const rows = Array.from({ length }, (_, index) => ({
+          login: index === length - 1 ? 'chatgpt-codex-connector[bot]' : 'octocat',
+          body: index === length - 1 ? pass : `note ${page}-${index}`,
+        }));
+        return Promise.resolve({ code: 0, out: JSON.stringify(rows), timedOut: false });
+      },
+    });
+    return { github, calls: () => commentCalls };
+  }
+  const capped = githubFor(100);
+  const hidden = await capped.github([{ slug: 'alpha', cwd: dir }], { branches: ['timon/task/lot'] });
+  assert.equal(capped.calls(), 10);
+  assert.equal(hidden.open[0].codex, 'inconnu');
+  assert.equal(hidden.state, 'partiel');
+  const again = await capped.github([{ slug: 'alpha', cwd: dir }], { branches: ['timon/task/lot'] });
+  assert.equal(capped.calls(), 10);
+  assert.equal(again.open[0].codex, 'inconnu');
+  assert.equal(again.state, 'partiel');
+
+  const finished = githubFor(99);
+  const kept = await finished.github([{ slug: 'alpha', cwd: dir }], { branches: ['timon/task/lot'] });
+  assert.equal(finished.calls(), 10);
+  assert.equal(kept.open[0].codex, 'pass');
+  assert.equal(kept.state, 'ok');
+});
+
 test('github lists stay cached for five minutes and a budget cut is fetched again', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-gh-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -1889,6 +1946,72 @@ test('a read fiche with no ending is not unread because another file failed', ()
   assert.equal(alphaSection.includes('fiche à écrire'), true, plan.text);
 });
 
+test('a read fiche with no ending is unreadable when a failure names its workspace', () => {
+  const workspaces = [
+    { slug: 'alpha', name: 'Alpha', projects: ['alpha'] },
+    { slug: 'beta', name: 'Beta', projects: ['beta'] },
+  ];
+  const projects = [
+    { slug: 'alpha', name: 'Alpha', workspace: 'alpha' },
+    { slug: 'beta', name: 'Beta', workspace: 'beta' },
+  ];
+  const tasks = [
+    { id: 'task-alpha', title: 'Lot SIGALPHA', status: 'PENDING', project: 'alpha', priority: 1 },
+    { id: 'task-beta', title: 'Lot SIGBETA', status: 'PENDING', project: 'beta', priority: 2 },
+  ];
+  /**
+   * @param {string[]} failures
+   * @param {object} fiche
+   */
+  function plan(failures, fiche) {
+    return buildPlan({
+      now: NOW,
+      workspaceSlug: null,
+      workspaceMiss: false,
+      projet: null,
+      github: 'ok',
+      unread: [],
+      fichesUnreadable: false,
+      ficheFailures: failures,
+      workspaces,
+      projects,
+      tasks,
+      missions: [],
+      cards: [],
+      fiches: [{ stem: 'notes', fiche }],
+      openPulls: [],
+      mergedPulls: [],
+    });
+  }
+  const empty = { name: 'Alpha', permanent: [], ephemeral: [] };
+  const named = plan(['alpha'], empty);
+  assert.equal(named.text.includes('Lot SIGALPHA'), true, named.text);
+  assert.deepEqual(listedFins(named, 'alpha'), ['fiches illisibles']);
+  assert.deepEqual(listedFins(named, 'beta'), ['fiche à écrire']);
+  assert.equal(named.data.unread.includes('fiches illisibles'), true);
+  const alphaAt = named.text.indexOf('Alpha');
+  const betaAt = named.text.indexOf('Beta');
+  assert.equal(alphaAt >= 0 && betaAt > alphaAt, true, named.text);
+  const alphaSection = named.text.slice(alphaAt, betaAt);
+  assert.equal(alphaSection.includes('fiche à écrire'), false, named.text);
+  assert.equal(alphaSection.includes('fiches illisibles'), true, named.text);
+  const betaSection = named.text.slice(betaAt);
+  assert.equal(betaSection.includes('fiches illisibles'), false, named.text);
+
+  const orphan = plan(['Работа'], empty);
+  assert.deepEqual(listedFins(orphan, 'alpha'), ['fiche à écrire']);
+  assert.deepEqual(listedFins(orphan, 'beta'), ['fiches illisibles']);
+  assert.equal(orphan.data.unread.includes('fiches illisibles'), true);
+
+  const kept = plan(['alpha'], {
+    name: 'Alpha',
+    permanent: [{ name: 'SIGALPHA', niveau: 'tenue', etat: 'ok' }],
+    ephemeral: [],
+  });
+  assert.deepEqual(listedFins(kept, 'alpha'), ['SIGALPHA · niveau tenue']);
+  assert.deepEqual(listedFins(kept, 'beta'), ['fiche à écrire']);
+});
+
 test('en_cours json includes stray sessions already shown in the text', () => {
   const input = {
     now: NOW,
@@ -2203,6 +2326,117 @@ test('a fallback project the catalog omits keeps its pull status unknown', async
   const planned = await views.plan({});
   assert.equal(planned.text.includes('Lot SIGMISS'), true, planned.text);
   assert.equal(planned.text.includes('Lot SIGDELTA'), true, planned.text);
+});
+
+test('a workspace filter enriches the session of a fallback project', async (t) => {
+  /** @type {string[]} */
+  const spanPaths = [];
+  /**
+   * @param {{ spanList?: Function }} [extra]
+   */
+  function viewsFor(extra = {}) {
+    return createViews({
+      client: fakeDaemon({
+        tasks: {
+          IN_PROGRESS: [
+            {
+              id: 'task-delta',
+              title: 'Lot SIGDELTA',
+              status: 'IN_PROGRESS',
+              project: 'delta',
+              agent_name: 'delta.coder',
+              priority: 1,
+            },
+            {
+              id: 'task-beta',
+              title: 'Lot SIGBETA',
+              status: 'IN_PROGRESS',
+              project: 'beta',
+              agent_name: 'beta.coder',
+              priority: 2,
+            },
+          ],
+        },
+        projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
+        workspaces: [
+          { slug: 'alpha', name: 'Alpha', projects: ['alpha', 'delta'] },
+          { slug: 'beta', name: 'Beta', projects: ['beta'] },
+        ],
+        missions: [
+          {
+            id: 'delta01',
+            status: 'running',
+            agent_name: 'delta.coder',
+            task_id: 'task-delta',
+            liveness: 'working',
+            last_event_at: NOW - 60_000,
+          },
+          {
+            id: 'beta01',
+            status: 'running',
+            agent_name: 'beta.coder',
+            task_id: 'task-beta',
+            liveness: 'working',
+            last_event_at: NOW - 60_000,
+          },
+        ],
+        spans: {
+          delta01: [
+            { id: 'todo-1', name: 'todo_write', ended_at: NOW - 120_000 },
+            { id: 'edit-1', name: 'Edit', ended_at: NOW - 60_000 },
+          ],
+          beta01: [{ id: 'edit-beta', name: 'Edit', ended_at: NOW - 60_000 }],
+        },
+        spanInput: {
+          delta01: new Map([['todo-1', {
+            merge: false,
+            todos: [
+              { id: 'a', status: 'completed', content: 'Lire' },
+              { id: 'b', status: 'pending', content: 'Ecrire' },
+            ],
+          }]]),
+        },
+        turns: { delta01: 4, beta01: 9 },
+        onSpan(path) { spanPaths.push(path); },
+        ...extra,
+      }),
+      env: emptyFiches(t),
+      now: () => NOW,
+      github: async () => ({ open: [], merged: [], state: 'ok' }),
+    });
+  }
+  const built = await viewsFor().enCours({ workspace: 'alpha', format: 'json' });
+  assert.equal(built.text.includes('Lot SIGDELTA'), true, built.text);
+  assert.equal(built.text.includes('Lot SIGBETA'), false, built.text);
+  assert.equal(built.text.includes('tour 4'), true, built.text);
+  assert.equal(built.text.includes('étapes 1/2'), true, built.text);
+  assert.equal(built.text.includes('Ecrire'), true, built.text);
+  assert.equal(built.text.includes('Edit'), true, built.text);
+  assert.equal(built.text.includes('lecture partielle'), false, built.text);
+  assert.equal(built.data.unread.includes('sessions partielles'), false);
+  const session = built.data.workspaces[0].projects
+    .flatMap((project) => project.lots)
+    .flatMap((lot) => lot.sessions)[0];
+  assert.equal(session.tour, 4);
+  assert.deepEqual(session.steps, { done: 1, total: 2, current: 'Ecrire' });
+  assert.equal(session.lastAction, 'Edit');
+  assert.equal(session.partial, undefined);
+  assert.equal(spanPaths.some((path) => path.includes('delta01')), true);
+  assert.equal(spanPaths.some((path) => path.includes('beta01')), false);
+
+  const failed = await viewsFor({
+    spanList: (_id, query) => (query.kind === 'tool' ? { status: 503, json: null } : null),
+  }).enCours({ workspace: 'alpha', format: 'json' });
+  assert.equal(failed.text.includes('lecture partielle'), true, failed.text);
+  assert.equal(failed.text.includes('Edit'), false, failed.text);
+  assert.equal(failed.data.unread.includes('sessions partielles'), true);
+  const gap = failed.data.workspaces[0].projects
+    .flatMap((project) => project.lots)
+    .flatMap((lot) => lot.sessions)[0];
+  assert.equal(gap.partial, true);
+  assert.equal(gap.tour, 4);
+  assert.equal(gap.steps, null);
+  assert.equal(gap.lastAction, '');
 });
 
 test('a task without a stored branch still recovers the Codex verdict', async (t) => {

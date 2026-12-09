@@ -17,6 +17,7 @@ import {
   parseFiche,
   replayTodos,
   viewResult,
+  withTaskProjects,
 } from '../lib/mcp/views.js';
 
 export const FICHE_MAX = 200_000;
@@ -95,11 +96,13 @@ async function load(client, env) {
   if (!cards.ok) unread.push('cartes en attente illisibles');
   const fiches = loadFiches(env);
   if (!fiches.ok) unread.push('fiches illisibles');
+  const catalog = projects.rows.map(({ slug, name, workspace }) => ({ slug, name, workspace }));
   return {
     unread,
     tasks: tasks.rows,
     sources: projects.rows,
-    projects: projects.rows.map(({ slug, name, workspace }) => ({ slug, name, workspace })),
+    // Same buckets the views render, including a slug the catalog omitted.
+    projects: withTaskProjects({ projects: catalog, tasks: tasks.rows }),
     workspaces: workspaces.rows,
     missions: missions.rows,
     cards: cards.rows,
@@ -177,6 +180,9 @@ function sourcesInScope(loaded, scope) {
 }
 
 /**
+ * Membership uses the project list the views render. That list includes a
+ * fallback bucket when the catalog omits a slug a task still names.
+ * `loaded.sources` stays the catalog: only those rows have a checkout.
  * @param {object} task
  * @param {object} loaded
  * @param {{ slug: string | null, miss: boolean, projet: string | null }} scope
@@ -186,7 +192,7 @@ function taskVisible(task, loaded, scope) {
   if (!task.project) return !scope.slug && !scope.projet;
   if (scope.projet && task.project !== scope.projet) return false;
   if (!scope.slug) return true;
-  const project = loaded.sources.find((item) => item.slug === task.project);
+  const project = (loaded.projects || []).find((item) => item.slug === task.project);
   if (!project) return false;
   return projectInWorkspace(project, scope.slug, loaded.workspaces);
 }
@@ -479,7 +485,7 @@ function missionInScope(mission, loaded, scope) {
   if (!projectSlug) return !scope.slug && !scope.projet;
   if (scope.projet && projectSlug !== scope.projet) return false;
   if (!scope.slug) return true;
-  const project = loaded.sources.find((item) => item.slug === projectSlug);
+  const project = (loaded.projects || []).find((item) => item.slug === projectSlug);
   if (!project) return false;
   return projectInWorkspace(project, scope.slug, loaded.workspaces);
 }
