@@ -447,25 +447,41 @@ async function readSession(client, id) {
       break;
     }
   }
+  // Newest first. A later page is not read, so this list is what is available.
   /** @type {string[]} */
-  const ids = [];
-  for (let index = spans.length - 1; index >= 0 && ids.length < TODO_MAX; index -= 1) {
+  const todoIds = [];
+  for (let index = spans.length - 1; index >= 0; index -= 1) {
     const span = spans[index];
     if (span.name !== 'todo_write' || typeof span.id !== 'string' || !SPAN_ID.test(span.id) || span.id.includes('..')) continue;
-    if (ids.includes(span.id)) continue;
-    ids.push(span.id);
+    if (todoIds.includes(span.id)) continue;
+    todoIds.push(span.id);
   }
-  ids.reverse();
-  /** @type {{ merge?: boolean, todos?: object[] }[]} */
-  const events = [];
-  for (const spanId of ids) {
+  /** @type {{ merge: boolean, todos: object[] }[]} */
+  const newestFirst = [];
+  let sawReplacement = false;
+  for (const spanId of todoIds) {
     const detail = await readJson(client, 'GET', `/api/missions/${id}/spans/${spanId}`);
     if (!detail.ok) continue;
     const body = detail.json.span && typeof detail.json.span === 'object' ? detail.json.span : detail.json;
     const parsed = todosFromInput(body.input);
-    if (parsed) events.push(parsed);
+    if (!parsed) continue;
+    newestFirst.push(parsed);
+    // Older writes than the latest replacement are a previous list.
+    if (parsed.merge !== true) {
+      sawReplacement = true;
+      break;
+    }
   }
-  if (events.length) out.steps = replayTodos(events);
+  // No replacement in the page, and the newest TODO_MAX would drop a write:
+  // the folded count can miss a step that is still live. Say so.
+  const truncated = !sawReplacement && todoIds.length > TODO_MAX;
+  const chosen = truncated ? newestFirst.slice(0, TODO_MAX) : newestFirst;
+  const events = chosen.reverse();
+  if (events.length) {
+    const steps = replayTodos(events);
+    if (truncated) steps.partial = true;
+    out.steps = steps;
+  }
   return out;
 }
 
@@ -484,7 +500,8 @@ function todosFromInput(input) {
   if (!value || typeof value !== 'object') return null;
   const record = /** @type {Record<string, unknown>} */ (value);
   if (!Array.isArray(record.todos)) return null;
-  return { merge: record.merge === false ? false : true, todos: record.todos };
+  // A missing merge replaces the list, same as false. Only an explicit true merges by id.
+  return { merge: record.merge === true, todos: record.todos };
 }
 
 /**

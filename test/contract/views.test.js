@@ -310,6 +310,85 @@ test('the session loader keeps the newest step and the last action', async (t) =
   assert.equal(built.text.includes('il y a 1 h'), false);
 });
 
+test('fourteen todo writes replay from the third replacement', async (t) => {
+  const replaced = [
+    { id: 'a', status: 'completed', content: 'Lire' },
+    { id: 'b', status: 'in_progress', content: 'Ecrire' },
+    { id: 'c', status: 'pending', content: 'Relire' },
+    { id: 'd', status: 'pending', content: 'Livrer' },
+  ];
+  const mergeStep = { merge: true, todos: [{ id: 'b', status: 'in_progress' }] };
+  // The third write omits merge, so it replaces. The two before it name a step that must disappear.
+  const events = [
+    { merge: true, todos: [{ id: 'ghost', status: 'in_progress', content: 'Fantome' }] },
+    { merge: true, todos: [{ id: 'ghost', status: 'pending', content: 'Fantome' }] },
+    { todos: replaced },
+    ...Array.from({ length: 11 }, () => mergeStep),
+  ];
+  assert.equal(events.length, 14);
+  assert.deepEqual(replayTodos(events), { done: 1, total: 4, current: 'Ecrire' });
+
+  const kept = await loadTodoSession(t, events);
+  assert.equal(kept.text.includes('étapes 1/4'), true, kept.text);
+  assert.equal(kept.text.includes('Ecrire'), true, kept.text);
+  assert.equal(kept.text.includes('Fantome'), false, kept.text);
+  assert.equal(kept.text.includes('étapes ≥'), false, kept.text);
+  assert.equal(sessionSteps(kept).partial, undefined);
+
+  // The newest twelve still contain a merge that names a live step, then a
+  // replacement that omits merge. That step must not stay in the count.
+  const inside = [
+    { merge: true, todos: [{ id: 'old', status: 'pending', content: 'Vieux' }] },
+    { merge: true, todos: [{ id: 'old', status: 'pending' }] },
+    { merge: true, todos: [{ id: 'ghost', status: 'in_progress', content: 'Fantome' }] },
+    { todos: replaced },
+    ...Array.from({ length: 10 }, () => mergeStep),
+  ];
+  assert.equal(inside.length, 14);
+  const mixed = await loadTodoSession(t, inside);
+  assert.equal(mixed.text.includes('étapes 1/4'), true, mixed.text);
+  assert.equal(mixed.text.includes('Fantome'), false, mixed.text);
+  assert.equal(mixed.text.includes('étapes ≥'), false, mixed.text);
+  assert.deepEqual(sessionSteps(mixed), { done: 1, total: 4, current: 'Ecrire' });
+
+  // The replacement is older than the newest twelve. Later writes only merge one step.
+  const early = [
+    { merge: false, todos: replaced },
+    mergeStep,
+    ...Array.from({ length: 12 }, () => mergeStep),
+  ];
+  assert.equal(early.length, 14);
+  const dropped = await loadTodoSession(t, early);
+  assert.equal(dropped.text.includes('étapes 1/4'), true, dropped.text);
+  assert.equal(dropped.text.includes('étapes ≥'), false, dropped.text);
+  assert.deepEqual(sessionSteps(dropped), { done: 1, total: 4, current: 'Ecrire' });
+});
+
+test('fourteen merges without a replacement mark the step count partial', async (t) => {
+  const events = [
+    { merge: true, todos: [{ id: 'c', status: 'pending', content: 'Relire' }, { id: 'd', status: 'pending', content: 'Livrer' }] },
+    { merge: true, todos: [{ id: 'c', status: 'pending' }] },
+  ];
+  for (let index = 0; index < 11; index += 1) {
+    events.push({ merge: true, todos: [{ id: 'a', status: 'pending', content: 'Lire' }] });
+  }
+  events.push({
+    merge: true,
+    todos: [{ id: 'a', status: 'completed', content: 'Lire' }, { id: 'b', status: 'in_progress', content: 'Ecrire' }],
+  });
+  assert.equal(events.length, 14);
+  const built = await loadTodoSession(t, events);
+  assert.equal(built.text.includes('étapes ≥ 1/2'), true, built.text);
+  assert.equal(built.text.includes('étapes 1/2'), false, built.text);
+  assert.equal(built.text.includes('Ecrire'), true, built.text);
+  const steps = sessionSteps(built);
+  assert.equal(steps.partial, true);
+  assert.equal(steps.done, 1);
+  assert.equal(steps.total, 2);
+  assert.equal(steps.current, 'Ecrire');
+  assert.equal(JSON.stringify(built.data).includes('"partial":true'), true);
+});
+
 test('a blocked task with no project leads en_cours and sits under sans projet', () => {
   const input = enCoursInput();
   input.tasks.push({
@@ -1256,6 +1335,55 @@ test('a workspace filter skips other repositories and other sessions', async (t)
   assert.equal(repos.includes('acme/alpha'), true);
   assert.equal(repos.includes('acme/beta'), false);
 });
+
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {object[]} events oldest first
+ */
+async function loadTodoSession(t, events) {
+  const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  /** @type {object[]} */
+  const spans = [];
+  const details = new Map();
+  events.forEach((input, index) => {
+    const id = `todo-${index}`;
+    spans.push({ id, name: 'todo_write', ended_at: NOW - (events.length - index) * 1000 });
+    details.set(id, input);
+  });
+  const views = createViews({
+    client: fakeDaemon({
+      tasks: {
+        IN_PROGRESS: [{
+          id: 'task-lot',
+          title: 'Lot',
+          status: 'IN_PROGRESS',
+          project: 'alpha',
+          agent_name: 'alpha.coder',
+          priority: 1,
+          branch_name: 'timon/task/task-lot',
+        }],
+      },
+      projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha', cwd: dir }],
+      workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+      missions: [{ id: 'alpha01', status: 'running', agent_name: 'alpha.coder', task_id: 'task-lot', liveness: 'working' }],
+      spans: { alpha01: spans },
+      spanInput: { alpha01: details },
+      turns: { alpha01: 2 },
+    }),
+    env: { TIMON_MCP_FICHES_DIR: dir },
+    now: () => NOW,
+    github: async () => ({ open: [], merged: [], state: 'ok' }),
+  });
+  return views.enCours({ format: 'json' });
+}
+
+/**
+ * @param {{ data: { workspaces: { projects: { lots: { sessions: { steps: object }[] }[] }[] }[] } }} built
+ */
+function sessionSteps(built) {
+  return built.data.workspaces[0].projects[0].lots[0].sessions[0].steps;
+}
 
 /**
  * @param {object} spec
