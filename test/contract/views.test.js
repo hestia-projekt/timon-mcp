@@ -15,6 +15,7 @@ import {
   buildRealise,
   classifyChecks,
   codexFromComments,
+  finOutcome,
   parseCodexState,
   parseDepuis,
   parseFiche,
@@ -360,6 +361,120 @@ test('a workspace name with a path and a bearer value is scrubbed in text and js
     assert.equal(view.data.workspaces[0].name, 'Atelier');
     assert.equal(view.data.workspaces[0].slug, 'workspace');
   }
+});
+
+test('absolute paths outside the listed roots stay out of every free field', () => {
+  const mark = (label) => `${label} /srv/x /mnt/y`;
+  const realise = realiseInput();
+  realise.workspaces[0].name = mark('Atelier');
+  realise.tasks[0].title = mark('Doctrine');
+  realise.tasks[0].agent = mark('coder');
+  realise.unread = [mark('nonlu')];
+  realise.mergedPulls[1].title = mark('Ancienne');
+  const fin = realise.fiches[0].fiche.ephemeral[0];
+  fin.name = mark('Ontologie');
+  fin.finiQuand = 'v1 validée';
+  fin.constat = '';
+  fin.avancement = mark('atteint le 09/12');
+  const current = enCoursInput();
+  current.workspaces[0].name = mark('Atelier');
+  current.tasks[0].title = mark('Decision');
+  current.tasks[0].blocked_reason = mark('raison');
+  current.tasks[1].title = mark('Lot');
+  current.tasks[1].agent = mark('coder');
+  current.missions[0].steps.current = mark('etape');
+  current.missions[0].lastAction = mark('derniere');
+  current.cards[0].subject = mark('sujet');
+  current.cards[0].agent = mark('pilote');
+  current.unread = [mark('nonlu')];
+  const plan = planInput();
+  plan.workspaces[0].name = mark('Atelier');
+  plan.tasks[0].title = mark('Decision');
+  plan.tasks[0].blocked_reason = mark('raison');
+  plan.tasks.find((task) => task.id === 'task-ci').title = mark('Relancer');
+  plan.cards[0].subject = mark('sujet');
+  plan.cards[0].agent = mark('pilote');
+  plan.unread = [mark('nonlu')];
+  plan.fiches[0].fiche.waiting = [mark('attente')];
+  plan.fiches[0].fiche.ephemeral[1].name = mark('Audit');
+  plan.fiches[0].fiche.ephemeral[1].finiQuand = mark('pilote');
+  plan.fiches[0].fiche.scale[1].name = mark('Audit');
+  plan.fiches[0].fiche.scale[1].resources = mark('tenant');
+  plan.fiches[0].fiche.permanent[0].name = mark('Entretien');
+  plan.fiches[0].fiche.permanent[0].niveau = mark('niveau');
+  const steps = replayTodos([{ merge: false, todos: [{ id: '1', status: 'in_progress', content: mark('Lire') }] }]);
+  assert.equal(steps.current.includes('/srv/'), false);
+  assert.equal(steps.current.includes('/mnt/'), false);
+  assert.equal(steps.current.includes('Lire'), true);
+  const parsed = parseFiche([
+    '# Fiche du workspace Alpha',
+    '## Ce qui attend Guillaume',
+    `- ${mark('note')}`,
+  ].join('\n'));
+  assert.equal(parsed.waiting.join(' ').includes('/srv/'), false);
+  assert.equal(parsed.waiting.join(' ').includes('/mnt/'), false);
+  const views = [buildRealise(realise), buildEnCours(current), buildPlan(plan)];
+  for (const view of views) {
+    const blob = `${view.text}\n${JSON.stringify(view.data)}`;
+    assert.equal(blob.includes('/srv/'), false, view.text);
+    assert.equal(blob.includes('/mnt/'), false, view.text);
+    assert.equal(blob.includes('Atelier'), true, view.text);
+    assert.equal(blob.includes('nonlu'), true, view.text);
+  }
+  const realised = `${views[0].text}\n${JSON.stringify(views[0].data)}`;
+  for (const token of ['Doctrine', 'coder', 'Ancienne', 'Ontologie', 'atteint le 09/12']) {
+    assert.equal(realised.includes(token), true, token);
+  }
+  const running = `${views[1].text}\n${JSON.stringify(views[1].data)}`;
+  for (const token of ['Decision', 'raison', 'Lot', 'coder', 'etape', 'derniere', 'sujet', 'pilote']) {
+    assert.equal(running.includes(token), true, token);
+  }
+  const planned = `${views[2].text}\n${JSON.stringify(views[2].data)}`;
+  for (const token of ['Decision', 'raison', 'Relancer', 'sujet', 'pilote', 'attente', 'Audit', 'tenant', 'Entretien', 'niveau']) {
+    assert.equal(planned.includes(token), true, token);
+  }
+});
+
+test('a negated finish stays open for plan and out of realise', () => {
+  for (const phrase of ['pas atteint', 'non atteint', 'pas encore atteint', 'Pas Encore Atteint', "n'est pas atteint", 'pas clos', 'non clôturé', 'pas abandonné']) {
+    assert.equal(finOutcome(phrase), 'ouvert', phrase);
+  }
+  assert.equal(finOutcome('atteint'), 'atteint');
+  assert.equal(finOutcome('atteint le 09/12'), 'atteint');
+  assert.equal(finOutcome('clos'), 'atteint');
+  assert.equal(finOutcome('abandonné'), 'abandonné');
+  for (const phrase of ['pas atteint', 'pas encore atteint']) {
+    const input = planInput();
+    input.window = parseDepuis(undefined, NOW);
+    input.fiches[0].fiche.ephemeral[0].avancement = phrase;
+    assert.equal(buildPlan(input).text.includes('Ontologie du cocon'), true, phrase);
+    assert.equal(buildRealise(input).text.includes('Ontologie du cocon atteinte'), false, phrase);
+  }
+});
+
+test('a workspace filter keeps tasks, sessions, pulls, fiches, and waits inside it', () => {
+  const input = { ...scopeInput(), workspaceSlug: 'wsa' };
+  assertScope(buildRealise(input), ['WsAlpha', 'Lot SIGALPHA livre', 'Fin SIGALPHA close', 'PR #11'], ['SIGBETA', 'WsBeta', 'SIGLOOSE', 'PR #22']);
+  assertScope(buildEnCours(input), ['WsAlpha', 'Lot SIGALPHA cours', 'etape SIGALPHA', 'raison SIGALPHA', 'question SIGALPHA', 'PR #31'], ['SIGBETA', 'WsBeta', 'SIGLOOSE', 'PR #32']);
+  assertScope(buildPlan(input), ['WsAlpha', 'Lot SIGALPHA plan', 'attente SIGALPHA', 'Fin SIGALPHA ouverte', 'niveau SIGALPHA'], ['SIGBETA', 'WsBeta', 'SIGLOOSE']);
+});
+
+test('a project filter keeps tasks, sessions, pulls, fiches, and waits in that project workspace', () => {
+  const input = { ...scopeInput(), projet: 'alpha' };
+  assertScope(buildRealise(input), ['WsAlpha', 'Lot SIGALPHA livre', 'Fin SIGALPHA close', 'PR #11'], ['SIGBETA', 'WsBeta', 'SIGLOOSE', 'PR #22']);
+  assertScope(buildEnCours(input), ['WsAlpha', 'Lot SIGALPHA cours', 'etape SIGALPHA', 'raison SIGALPHA', 'question SIGALPHA', 'PR #31'], ['SIGBETA', 'WsBeta', 'SIGLOOSE', 'PR #32']);
+  assertScope(buildPlan(input), ['WsAlpha', 'Lot SIGALPHA plan', 'attente SIGALPHA', 'Fin SIGALPHA ouverte', 'niveau SIGALPHA'], ['SIGBETA', 'WsBeta', 'SIGLOOSE']);
+  const outside = { ...scopeInput(), workspaceSlug: 'wsa', projet: 'beta' };
+  assertEmptyScope(outside);
+});
+
+test('an unknown workspace adds nothing from tasks, sessions, pulls, fiches, or waits', () => {
+  assertEmptyScope({ ...scopeInput(), workspaceMiss: true, workspaceSlug: null });
+  assertEmptyScope({ ...scopeInput(), workspaceMiss: true, workspaceSlug: null, projet: 'alpha' });
+});
+
+test('an unknown project adds nothing from tasks, sessions, pulls, fiches, or waits', () => {
+  assertEmptyScope({ ...scopeInput(), projet: 'no-such' });
 });
 
 test('a pull on a shared origin follows its task, and an unmatched pull is listed once', () => {
@@ -777,6 +892,107 @@ async function call(stack, name, args) {
   });
   const text = await response.text();
   return { httpStatus: response.status, text, body: JSON.parse(text) };
+}
+
+function viewBlob(view) {
+  return `${view.text}\n${JSON.stringify(view.data)}`;
+}
+
+function assertScope(view, present, absent) {
+  const blob = viewBlob(view);
+  for (const token of present) assert.equal(blob.includes(token), true, `missing ${token}\n${view.text}`);
+  for (const token of absent) assert.equal(blob.includes(token), false, `leaked ${token}\n${view.text}`);
+}
+
+function assertEmptyScope(input) {
+  const realise = buildRealise(input);
+  const current = buildEnCours(input);
+  const plan = buildPlan(input);
+  for (const view of [realise, current, plan]) {
+    const blob = viewBlob(view);
+    for (const token of ['SIGALPHA', 'SIGBETA', 'SIGLOOSE', 'WsAlpha', 'WsBeta']) {
+      assert.equal(blob.includes(token), false, `${token}\n${view.text}`);
+    }
+  }
+  assert.equal(realise.text.includes('rien sur les 7 derniers jours'), true, realise.text);
+  assert.equal(current.text.includes('rien en cours'), true, current.text);
+  assert.equal(plan.text.includes('rien à planifier'), true, plan.text);
+}
+
+function scopeInput() {
+  return {
+    now: NOW,
+    window: parseDepuis(undefined, NOW),
+    workspaceSlug: null,
+    workspaceMiss: false,
+    projet: null,
+    github: 'ok',
+    unread: [],
+    workspaces: [
+      { slug: 'wsa', name: 'WsAlpha', projects: ['alpha'] },
+      { slug: 'wsb', name: 'WsBeta', projects: ['beta'] },
+    ],
+    projects: [
+      { slug: 'alpha', name: 'Alpha', workspace: 'wsa' },
+      { slug: 'beta', name: 'Beta', workspace: 'wsb' },
+    ],
+    tasks: [
+      { id: 'a-done', title: 'Lot SIGALPHA livre', status: 'DONE', project: 'alpha', updated_at: NOW - 1000, merged_sha: 'a'.repeat(40), branch: 'timon/task/a-done' },
+      { id: 'a-go', title: 'Lot SIGALPHA cours', status: 'IN_PROGRESS', agent: 'alpha.coder', project: 'alpha', priority: 2, branch: 'timon/task/a-go' },
+      { id: 'a-plan', title: 'Lot SIGALPHA plan', status: 'PENDING', project: 'alpha', priority: 1 },
+      { id: 'a-block', title: 'Lot SIGALPHA bloque', status: 'BLOCKED', project: 'alpha', priority: 1, blocked_reason: 'raison SIGALPHA' },
+      { id: 'b-done', title: 'Lot SIGBETA livre', status: 'DONE', project: 'beta', updated_at: NOW - 1000, merged_sha: 'b'.repeat(40), branch: 'timon/task/b-done' },
+      { id: 'b-go', title: 'Lot SIGBETA cours', status: 'IN_PROGRESS', agent: 'beta.coder', project: 'beta', priority: 2, branch: 'timon/task/b-go' },
+      { id: 'b-plan', title: 'Lot SIGBETA plan', status: 'PENDING', project: 'beta', priority: 1 },
+      { id: 'b-block', title: 'Lot SIGBETA bloque', status: 'BLOCKED', project: 'beta', priority: 1, blocked_reason: 'raison SIGBETA' },
+      { id: 'loose-done', title: 'Lot SIGLOOSE livre', status: 'DONE', project: '', updated_at: NOW - 1000, merged_sha: 'c'.repeat(40) },
+      { id: 'loose-block', title: 'Lot SIGLOOSE bloque', status: 'BLOCKED', project: '', priority: 0, blocked_reason: 'raison SIGLOOSE' },
+    ],
+    missions: [
+      { id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', task_id: 'a-go', project: 'alpha', agent: 'alpha.coder', tour: 1, steps: { done: 1, total: 2, current: 'etape SIGALPHA' }, lastAction: 'edit SIGALPHA', lastAt: NOW - 60_000 },
+      { id: 'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee', task_id: 'b-go', project: 'beta', agent: 'beta.coder', tour: 1, steps: { done: 1, total: 2, current: 'etape SIGBETA' }, lastAction: 'edit SIGBETA', lastAt: NOW - 60_000 },
+    ],
+    cards: [
+      { kind: 'question', agent: 'alpha.main', project: 'alpha', subject: 'question SIGALPHA' },
+      { kind: 'question', agent: 'beta.main', project: 'beta', subject: 'question SIGBETA' },
+    ],
+    fiches: [
+      {
+        stem: 'wsa',
+        fiche: {
+          name: 'WsAlpha',
+          permanent: [{ name: 'Perm SIGALPHA', niveau: 'niveau SIGALPHA', etat: '' }],
+          ephemeral: [
+            { name: 'Fin SIGALPHA close', finiQuand: 'but SIGALPHA', avancement: 'atteint', constat: 'constat SIGALPHA' },
+            { name: 'Fin SIGALPHA ouverte', finiQuand: 'suite SIGALPHA', avancement: 'ouvert', constat: '' },
+          ],
+          scale: [],
+          waiting: ['attente SIGALPHA'],
+        },
+      },
+      {
+        stem: 'wsb',
+        fiche: {
+          name: 'WsBeta',
+          permanent: [{ name: 'Perm SIGBETA', niveau: 'niveau SIGBETA', etat: '' }],
+          ephemeral: [
+            { name: 'Fin SIGBETA close', finiQuand: 'but SIGBETA', avancement: 'atteint', constat: 'constat SIGBETA' },
+            { name: 'Fin SIGBETA ouverte', finiQuand: 'suite SIGBETA', avancement: 'ouvert', constat: '' },
+          ],
+          scale: [],
+          waiting: ['attente SIGBETA'],
+        },
+      },
+    ],
+    openPulls: [
+      { slug: 'alpha', number: 31, title: 'PR SIGALPHA', draft: false, headRefName: 'timon/task/a-go', headSha: 'a'.repeat(40), ci: 'verte', codex: 'pass' },
+      { slug: 'beta', number: 32, title: 'PR SIGBETA', draft: false, headRefName: 'timon/task/b-go', headSha: 'b'.repeat(40), ci: 'verte', codex: 'pass' },
+    ],
+    mergedPulls: [
+      { slug: 'alpha', number: 11, title: 'merge SIGALPHA', mergedAt: '2026-12-09T10:00:00Z', sha: 'a'.repeat(40), headRefName: 'timon/task/a-done' },
+      { slug: 'beta', number: 22, title: 'merge SIGBETA', mergedAt: '2026-12-09T10:00:00Z', sha: 'b'.repeat(40), headRefName: 'timon/task/b-done' },
+    ],
+  };
 }
 
 function realiseInput() {
