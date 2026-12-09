@@ -31,7 +31,11 @@ const FORBIDDEN = [
   ['POST', '/api/missions/abc/backend'],
   ['POST', '/api/missions/abc/messages'],
   ['GET', '/api/missions/abc/stream'],
-  ['GET', '/api/missions/abc/spans'],
+  ['POST', '/api/missions/abc/spans'],
+  ['DELETE', '/api/missions/abc/spans'],
+  ['POST', '/api/missions/abc/spans/span1'],
+  ['GET', '/api/missions/abc/spans/span1/extra'],
+  ['GET', '/api/missions/abc/spans/..'],
   ['GET', '/api/missions/abc/messages'],
   ['GET', '/api/missions/abc/messages/0'],
   ['GET', '/api/missions/abc/messages/01'],
@@ -136,7 +140,7 @@ test('the daemon client refuses every route outside the closed list', async (t) 
     rmSync(dir, { recursive: true, force: true });
   });
 
-  assert.equal(DAEMON_ROUTES.length, 50);
+  assert.equal(DAEMON_ROUTES.length, 52);
   for (const [method, path] of FORBIDDEN) {
     await assert.rejects(() => client.request(method, path), (err) => {
       assert.equal(err.code, 'route_denied');

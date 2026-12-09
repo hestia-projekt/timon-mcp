@@ -162,6 +162,24 @@ export const DAEMON_ROUTES = Object.freeze([
     // No `fixedQuery`: `missionGetQuery` forces `view=status`, or `tail`.
   }),
   Object.freeze({
+    // Session steps for the three views. `kind` is `tool` or `turn`.
+    // `before` is not sent: a span cursor can contain a dot, which this
+    // client refuses. The first page of 100 tool spans is the one read.
+    name: 'missions.spans',
+    method: 'GET',
+    path: '/api/missions/:id/spans',
+    query: Object.freeze(['kind', 'limit']),
+    queryShape: Object.freeze({
+      kind: /^(?:tool|turn)$/,
+      limit: LIST_LIMIT,
+    }),
+  }),
+  Object.freeze({
+    name: 'missions.span',
+    method: 'GET',
+    path: '/api/missions/:id/spans/:spanId',
+  }),
+  Object.freeze({
     name: 'missions.message',
     method: 'GET',
     path: '/api/missions/:id/messages/:eventId',
@@ -491,6 +509,7 @@ export const DAEMON_ROUTES = Object.freeze([
 function compileRoute(path) {
   const body = path.split('/').map((segment) => {
     if (segment === ':id') return ID_SEGMENT;
+    if (segment === ':spanId') return '[A-Za-z0-9_.:-]{1,200}';
     if (segment === ':eventId') return EVENT_SEGMENT;
     if (segment === ':name') return AGENT_SEGMENT;
     if (segment === ':auto') return AUTO_SEGMENT;

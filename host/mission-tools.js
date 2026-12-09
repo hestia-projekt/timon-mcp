@@ -40,6 +40,7 @@ import { KANBAN_TOOLS } from './kanban-tools.js';
 import { DECISION_TOOLS } from './decision-tools.js';
 import { PENDING_TOOLS } from './pending-tools.js';
 import { REPORT_TOOLS } from './report-tools.js';
+import { VIEW_TOOLS } from './view-tools.js';
 import { AGENT_NAME_MAX, AGENT_PATH, AGENT_READ_MAX, MISSION_ID, NAMED_AGENT, PROJECT_NAME } from './names.js';
 
 const STATUS_ENUM = ['running', 'completed', 'failed', 'terminated'];
@@ -249,6 +250,7 @@ const HOST_TOOLS = MISSION_TOOLS.concat(
   DECISION_TOOLS,
   REPORT_TOOLS,
   PILOT_TOOLS,
+  VIEW_TOOLS,
 );
 installLaunchAlerts(HOST_TOOLS);
 const HOST_BY_NAME = new Map(HOST_TOOLS.map((tool) => [tool.name, tool]));
@@ -319,7 +321,7 @@ async function handle(req, res, next, ctx) {
     res.status(200).json(rpcResult(target.message.id, result));
   } catch (err) {
     if (res.headersSent) return;
-    if (err && err.name === 'WatchInputError') {
+    if (err && (err.name === 'WatchInputError' || err.name === 'ViewInputError')) {
       res.status(200).json(rpcError(target.message.id, INVALID_PARAMS, err.message));
       return;
     }
