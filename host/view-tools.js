@@ -7,7 +7,8 @@
  * not call GitHub. These three tools are therefore absent there.
  */
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true };
-const workspace = { type: 'string', minLength: 1, maxLength: 80, pattern: '^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$' };
+// Same names `safeWorkspace` keeps: Unicode stays, a path does not.
+const workspace = { type: 'string', minLength: 1, maxLength: 80, pattern: '^(?!/)(?!.*\\.\\.)[^\\u0000-\\u001f\\u007f\\\\]{1,80}$' };
 const projet = { type: 'string', minLength: 1, maxLength: 40, pattern: '^[a-z0-9][a-z0-9-]{0,39}$' };
 const depuis = { type: 'string', minLength: 2, maxLength: 10, pattern: '^(?:[1-9][0-9]{0,3}[mhd]|[0-9]{4}-[0-9]{2}-[0-9]{2})$' };
 const format = { type: 'string', enum: ['text', 'json'] };

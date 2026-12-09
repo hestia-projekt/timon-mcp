@@ -122,7 +122,7 @@ async function attachGithub(github, loaded, scope) {
     if (loaded.unread.includes('projets illisibles')) loaded.github = 'inconnu';
     return;
   }
-  const branches = loaded.tasks.filter((task) => task.branch && taskVisible(task, loaded, scope)).map((task) => task.branch);
+  const branches = commentBranches(loaded.tasks.filter((task) => taskVisible(task, loaded, scope)));
   try {
     const snap = await github(
       loaded.sources.map((project) => ({ slug: project.slug, cwd: project.cwd })),
@@ -134,6 +134,29 @@ async function attachGithub(github, loaded, scope) {
   } catch {
     loaded.github = 'indisponible';
   }
+}
+
+/**
+ * Heads whose Codex comments are worth reading.
+ * `matchPull` accepts the stored branch and `timon/task/<id>`.
+ * @param {object[]} tasks
+ */
+function commentBranches(tasks) {
+  /** @type {string[]} */
+  const branches = [];
+  const seen = new Set();
+  for (const task of tasks) {
+    /** @type {string[]} */
+    const names = [];
+    if (typeof task.branch === 'string' && task.branch !== '') names.push(task.branch);
+    if (typeof task.id === 'string' && task.id !== '') names.push(`timon/task/${task.id}`);
+    for (const name of names) {
+      if (seen.has(name)) continue;
+      seen.add(name);
+      branches.push(name);
+    }
+  }
+  return branches;
 }
 
 /**
@@ -415,6 +438,7 @@ async function enrichSessions(client, loaded, scope) {
   const note = `détail non lu, limite ${SESSION_MAX}`;
   /** @type {Set<object>} */
   const enriched = new Set();
+  let spanGap = false;
   for (const mission of wanted.slice(0, SESSION_MAX)) {
     enriched.add(mission);
     const extra = await readSession(client, mission.id);
@@ -422,14 +446,19 @@ async function enrichSessions(client, loaded, scope) {
     if (extra.steps) mission.steps = extra.steps;
     if (extra.lastAction) mission.lastAction = extra.lastAction;
     if (typeof extra.lastAt === 'number') mission.lastAt = extra.lastAt;
+    if (extra.partial === true) {
+      mission.partial = true;
+      spanGap = true;
+    }
   }
   const skipped = visible.filter((mission) => !enriched.has(mission));
-  if (skipped.length === 0) return;
   for (const mission of skipped) {
     mission.detailLimited = true;
     mission.detailNote = note;
   }
-  loaded.unread.push('sessions partielles');
+  if ((spanGap || skipped.length > 0) && !loaded.unread.includes('sessions partielles')) {
+    loaded.unread.push('sessions partielles');
+  }
 }
 
 /**
@@ -455,12 +484,15 @@ function missionInScope(mission, loaded, scope) {
  * @param {string} id
  */
 async function readSession(client, id) {
-  /** @type {{ tour: number | null, steps: object | null, lastAction: string, lastAt: number | null }} */
-  const out = { tour: null, steps: null, lastAction: '', lastAt: null };
+  /** @type {{ tour: number | null, steps: object | null, lastAction: string, lastAt: number | null, partial: boolean }} */
+  const out = { tour: null, steps: null, lastAction: '', lastAt: null, partial: false };
   const turns = await readJson(client, 'GET', `/api/missions/${id}/spans`, { kind: 'turn', limit: '1' });
   if (turns.ok && Number.isInteger(turns.json.total)) out.tour = turns.json.total;
   const tools = await readJson(client, 'GET', `/api/missions/${id}/spans`, { kind: 'tool', limit: String(SPAN_PAGE_LIMIT) });
-  if (!tools.ok || !Array.isArray(tools.json.spans)) return out;
+  if (!tools.ok || !Array.isArray(tools.json.spans)) {
+    out.partial = true;
+    return out;
+  }
   const spans = tools.json.spans.filter((span) => span && typeof span === 'object');
   for (let index = spans.length - 1; index >= 0; index -= 1) {
     const span = spans[index];

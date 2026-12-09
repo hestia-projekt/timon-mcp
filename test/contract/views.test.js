@@ -7,8 +7,10 @@ import { matchDaemonRoute } from '../../host/daemon.js';
 import { publishedHostTools } from '../../host/mission-tools.js';
 import { GITHUB_CACHE_MS } from '../../host/report.js';
 import { createViewGithub, parseMergedPulls, parseOpenPulls } from '../../host/view-github.js';
+import { VIEW_TOOLS } from '../../host/view-tools.js';
 import { SESSION_MAX, SPAN_PAGE_LIMIT, TODO_READ_MAX, createViews } from '../../host/views.js';
 import { publishedPluginTools } from '../../lib/mcp/index.js';
+import { validateInput } from '../../lib/mcp/tools.js';
 import {
   buildEnCours,
   buildPlan,
@@ -1704,6 +1706,267 @@ test('a successful project list that omits a slug keeps that slug in the three v
   assert.equal(named.text.includes('Lot SIGEPSILONPLAN'), false, named.text);
 });
 
+test('a unicode workspace name passes the schema and selects that workspace', async (t) => {
+  for (const name of ['realise', 'en_cours', 'plan']) {
+    const tool = VIEW_TOOLS.find((item) => item.name === name);
+    const schema = tool.inputSchema;
+    const accepted = validateInput(schema, { workspace: 'Équipe' });
+    assert.equal(accepted.ok, true, `${name} ${accepted.ok ? '' : accepted.message}`);
+    assert.equal(validateInput(schema, { workspace: 'ÉQUIPE' }).ok, true, name);
+    assert.equal(validateInput(schema, { workspace: 'Alpha' }).ok, true, name);
+    assert.equal(validateInput(schema, { workspace: 'Équipe design' }).ok, true, name);
+    for (const bad of ['/secret', 'a\\b', 'foo..bar', 'Équipe\nsecret', `${'É'.repeat(81)}`]) {
+      assert.equal(validateInput(schema, { workspace: bad }).ok, false, `${name} ${bad}`);
+    }
+  }
+  const views = createViews({
+    client: fakeDaemon({
+      tasks: {
+        IN_PROGRESS: [
+          { id: 'task-eq', title: 'Lot SIGEQUIPE', status: 'IN_PROGRESS', project: 'alpha', agent_name: 'alpha.coder', priority: 1 },
+          { id: 'task-autre', title: 'Lot SIGAUTRE', status: 'IN_PROGRESS', project: 'beta', agent_name: 'beta.coder', priority: 1 },
+        ],
+        DONE: [
+          { id: 'done-eq', title: 'Lot SIGEQUIPEDONE', status: 'DONE', project: 'alpha', agent_name: 'alpha.coder', updated_at: NOW - 1000 },
+        ],
+        PENDING: [
+          { id: 'plan-eq', title: 'Lot SIGEQUIPEPLAN', status: 'PENDING', project: 'alpha', agent_name: 'alpha.coder', priority: 1 },
+        ],
+      },
+      projects: [
+        { slug: 'alpha', name: 'Alpha', workspace: 'Équipe' },
+        { slug: 'beta', name: 'Beta', workspace: 'Autre' },
+      ],
+      workspaces: [
+        { slug: 'equipe', name: 'Équipe', projects: ['alpha'] },
+        { slug: 'autre', name: 'Autre', projects: ['beta'] },
+      ],
+    }),
+    env: emptyFiches(t),
+    now: () => NOW,
+    github: async () => ({ open: [], merged: [], state: 'ok' }),
+  });
+  for (const args of [{ workspace: 'Équipe' }, { workspace: 'ÉQUIPE' }, { workspace: 'equipe' }]) {
+    const current = await views.enCours(args);
+    assert.equal(current.text.includes('Lot SIGEQUIPE'), true, current.text);
+    assert.equal(current.text.includes('Lot SIGAUTRE'), false, current.text);
+    assert.equal(current.text.includes('Équipe'), true, current.text);
+  }
+  const realised = await views.realise({ workspace: 'Équipe' });
+  assert.equal(realised.text.includes('Lot SIGEQUIPEDONE'), true, realised.text);
+  assert.equal(realised.text.includes('Lot SIGAUTRE'), false, realised.text);
+  const planned = await views.plan({ workspace: 'Équipe' });
+  assert.equal(planned.text.includes('Lot SIGEQUIPEPLAN'), true, planned.text);
+  assert.equal(planned.text.includes('Lot SIGAUTRE'), false, planned.text);
+});
+
+test('a fallback project the catalog omits keeps its pull status unknown', async (t) => {
+  /** @type {string[][]} */
+  const fetches = [];
+  const views = createViews({
+    client: fakeDaemon({
+      tasks: {
+        IN_PROGRESS: [
+          { id: 'task-alpha', title: 'Lot SIGCAT', status: 'IN_PROGRESS', project: 'alpha', agent_name: 'alpha.coder', priority: 1 },
+          { id: 'task-delta', title: 'Lot SIGDELTA', status: 'IN_PROGRESS', project: 'delta', agent_name: 'delta.coder', priority: 2 },
+          { id: 'task-gamma', title: 'Lot SIGMISS', status: 'IN_PROGRESS', project: 'gamma', agent_name: 'gamma.coder', priority: 3 },
+        ],
+      },
+      projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
+      workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha', 'delta'] }],
+    }),
+    env: emptyFiches(t),
+    now: () => NOW,
+    github: async (_sources, options) => {
+      fetches.push([...(options.fetchSlugs || [])]);
+      return { open: [], merged: [], state: 'ok' };
+    },
+  });
+  const current = await views.enCours({ format: 'json' });
+  const cat = current.text.split('\n').find((row) => row.includes('Lot SIGCAT'));
+  const delta = current.text.split('\n').find((row) => row.includes('Lot SIGDELTA'));
+  const miss = current.text.split('\n').find((row) => row.includes('Lot SIGMISS'));
+  assert.equal(cat.includes('PR absente'), true, cat);
+  assert.equal(delta.includes('PR inconnue'), true, delta);
+  assert.equal(delta.includes('PR absente'), false, delta);
+  assert.equal(miss.includes('PR inconnue'), true, miss);
+  assert.equal(miss.includes('PR absente'), false, miss);
+  const loose = current.text.split('(sans projet)');
+  assert.equal(loose[0].includes('Lot SIGDELTA'), true, current.text);
+  assert.equal(loose[1].includes('Lot SIGMISS'), true, current.text);
+  assert.equal(fetches.every((slugs) => slugs.length === 1 && slugs[0] === 'alpha'), true, JSON.stringify(fetches));
+  assert.equal(current.data.github, 'ok');
+  const planned = await views.plan({});
+  assert.equal(planned.text.includes('Lot SIGMISS'), true, planned.text);
+  assert.equal(planned.text.includes('Lot SIGDELTA'), true, planned.text);
+});
+
+test('a task without a stored branch still recovers the Codex verdict', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-gh-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let commentCalls = 0;
+  const github = createViewGithub(() => NOW, {
+    run(cmd, args) {
+      if (cmd === 'git') return Promise.resolve({ code: 0, out: 'https://github.com/acme/app.git\n', timedOut: false });
+      if (args[0] === 'pr' && args.includes('merged')) return Promise.resolve({ code: 0, out: '[]', timedOut: false });
+      if (args[0] === 'pr' && args.includes('open')) {
+        return Promise.resolve({
+          code: 0,
+          out: JSON.stringify([{
+            number: 12,
+            title: 'Lot inféré',
+            isDraft: false,
+            headRefName: 'timon/task/task-inferred',
+            headRefOid: SHA_A,
+            statusCheckRollup: [{ conclusion: 'SUCCESS' }],
+          }]),
+          timedOut: false,
+        });
+      }
+      commentCalls += 1;
+      return Promise.resolve({
+        code: 0,
+        out: JSON.stringify([{
+          login: 'chatgpt-codex-connector[bot]',
+          body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: SHA_A, has_unresolved_findings: false, status: 'completed' } })} -->`,
+        }]),
+        timedOut: false,
+      });
+    },
+  });
+  const views = createViews({
+    client: fakeDaemon({
+      tasks: {
+        IN_PROGRESS: [{
+          id: 'task-inferred',
+          title: 'Lot SIGINFER',
+          status: 'IN_PROGRESS',
+          project: 'alpha',
+          agent_name: 'alpha.coder',
+          priority: 1,
+        }],
+      },
+      projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha', cwd: dir }],
+      workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+    }),
+    env: emptyFiches(t),
+    now: () => NOW,
+    github,
+  });
+  const current = await views.enCours({});
+  assert.equal(commentCalls, 1);
+  assert.equal(current.text.includes('◐ Lot SIGINFER · alpha.coder · PR #12 prête · CI verte · Codex pass'), true, current.text);
+  assert.equal(current.text.includes('Codex absent'), false, current.text);
+});
+
+test('a failed session span read marks the session and the view partial', async (t) => {
+  /**
+   * @param {{ spanList?: Function }} [extra]
+   */
+  function viewsFor(extra = {}) {
+    return createViews({
+      client: fakeDaemon({
+        tasks: {
+          IN_PROGRESS: [{
+            id: 'task-lot',
+            title: 'Lot SIGSPAN',
+            status: 'IN_PROGRESS',
+            project: 'alpha',
+            agent_name: 'alpha.coder',
+            priority: 1,
+          }],
+        },
+        projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
+        workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+        missions: [{
+          id: 'alpha01',
+          status: 'running',
+          agent_name: 'alpha.coder',
+          task_id: 'task-lot',
+          liveness: 'working',
+          last_event_at: NOW - 60_000,
+        }],
+        spans: { alpha01: [{ id: 'edit-1', name: 'Edit', ended_at: NOW - 60_000 }] },
+        turns: { alpha01: 3 },
+        ...extra,
+      }),
+      env: emptyFiches(t),
+      now: () => NOW,
+      github: async () => ({ open: [], merged: [], state: 'ok' }),
+    });
+  }
+  for (const spanList of [
+    (_id, query) => (query.kind === 'tool' ? { status: 503, json: null } : null),
+    () => { throw new Error('network'); },
+  ]) {
+    const built = await viewsFor({ spanList }).enCours({ format: 'json' });
+    assert.equal(built.text.includes('lecture partielle'), true, built.text);
+    assert.equal(built.text.includes('Edit'), false, built.text);
+    assert.equal(built.data.unread.includes('sessions partielles'), true, built.text);
+    const session = built.data.workspaces[0].projects[0].lots[0].sessions[0];
+    assert.equal(session.partial, true);
+    assert.equal(session.steps, null);
+    assert.equal(JSON.stringify(built.data).includes('"partial":true'), true);
+  }
+  const kept = await viewsFor().enCours({ format: 'json' });
+  assert.equal(kept.text.includes('Edit'), true, kept.text);
+  assert.equal(kept.text.includes('lecture partielle'), false, kept.text);
+  assert.equal(kept.data.unread.includes('sessions partielles'), false);
+  assert.equal(kept.data.workspaces[0].projects[0].lots[0].sessions[0].partial, undefined);
+});
+
+test('prefixed credentials stay out of free-form text and json', () => {
+  const needleFor = (name, index) => `q${index}q${name}`.replace(/[^a-z0-9]/gi, 'q').padEnd(28, 'q');
+  /** @type {{ name: string, secret: string, needle: string }[]} */
+  const cases = [];
+  let index = 0;
+  const add = (name, secret, needle) => {
+    cases.push({ name, secret, needle });
+  };
+  for (const prefix of ['ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_']) {
+    const needle = needleFor(prefix, index);
+    index += 1;
+    add(prefix, `${prefix}${needle}_${needle}`, needle);
+  }
+  for (const prefix of ['sk-', 'sk-ant-', 'sk-proj-', 'xai-', 'glpat-']) {
+    const needle = needleFor(prefix, index);
+    index += 1;
+    add(prefix, `${prefix}${needle}`, needle);
+  }
+  for (const prefix of ['xoxa-', 'xoxb-', 'xoxp-', 'xoxr-']) {
+    const needle = needleFor(prefix, index);
+    index += 1;
+    add(prefix, `${prefix}${needle}-${needle}`, needle);
+  }
+  add('AKIA', `AKIA${'Z9'.repeat(8)}`, 'Z9'.repeat(8));
+  add('ASIA', `ASIA${'Y8'.repeat(8)}`, 'Y8'.repeat(8));
+  const jwtNeedle = needleFor('jwt', index);
+  add('jwt', `eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1c2VyIn0.${jwtNeedle}`, jwtNeedle);
+  for (const row of cases) {
+    const currentInput = enCoursInput();
+    const lot = currentInput.tasks.find((task) => task.id === 'task-lot3');
+    lot.title = `Titre ${row.secret} visible`;
+    const blocked = currentInput.tasks.find((task) => task.status === 'BLOCKED');
+    blocked.blocked_reason = `motif ${row.secret} garde`;
+    currentInput.missions[0].steps.current = `etape ${row.secret} suite`;
+    currentInput.missions[0].lastAction = `note ${row.secret}`;
+    const planSource = planInput();
+    planSource.fiches[0].fiche.waiting = [`attente ${row.secret} reste`];
+    planSource.fiches[0].fiche.ephemeral[0].finiQuand = `but ${row.secret} tenu`;
+    const surfaces = [buildEnCours(currentInput), buildPlan(planSource)];
+    for (const view of surfaces) {
+      const blob = `${view.text}\n${JSON.stringify(viewResult(view, 'json').data)}`;
+      assert.equal(blob.includes(row.secret), false, row.name);
+      assert.equal(blob.includes(row.needle), false, `${row.name} needle`);
+    }
+    assert.equal(surfaces[0].text.includes('visible'), true, row.name);
+    assert.equal(surfaces[0].text.includes('garde'), true, row.name);
+    assert.equal(surfaces[0].text.includes('suite'), true, row.name);
+    assert.equal(surfaces[1].text.includes('reste'), true, row.name);
+    assert.equal(JSON.stringify(viewResult(surfaces[0], 'json').data).includes('visible'), true, row.name);
+  }
+});
+
 test('sessions beyond the enrichment cap are marked partial', async (t) => {
   /**
    * @param {number} count
@@ -1947,6 +2210,10 @@ function fakeDaemon(spec) {
       const list = path.match(/^\/api\/missions\/([^/]+)\/spans$/);
       if (list) {
         if (spec.onSpan) spec.onSpan(path);
+        if (typeof spec.spanList === 'function') {
+          const custom = spec.spanList(list[1], query);
+          if (custom) return custom;
+        }
         if (query.kind === 'turn') return { status: 200, json: { total: turns[list[1]] ?? null, spans: [] } };
         const body = { spans: spans[list[1]] || [] };
         if (Object.hasOwn(spanTotals, list[1])) body.total = spanTotals[list[1]];
