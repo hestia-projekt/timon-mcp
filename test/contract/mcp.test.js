@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { apply } from '../../lib/index.js';
 import { APPROVAL_MESSAGE, BEARER_SECRET } from '../../lib/constants.js';
+import { DOCTRINE_FILE_ENV, DOCTRINE_SUMMARY } from '../../lib/mcp/doctrine.js';
+import { INSTRUCTIONS } from '../../lib/mcp/index.js';
 import { assertHermesHandshake } from '../helpers/hermes-handshake.js';
 import {
   createFakeCtx,
@@ -24,6 +29,7 @@ test('initialize negotiates a supported version and answers an unknown one with 
   assert.match(current.response.headers.get('content-type') || '', /application\/json/);
   assert.equal(current.json.result.protocolVersion, '2025-06-18');
   assert.equal(current.json.result.serverInfo.name, PLUGIN);
+  assert.equal(current.json.result.instructions, INSTRUCTIONS);
   assert.equal(current.response.headers.get('mcp-session-id'), null);
 
   const previous = await post(ctx, rpc('initialize', client('2025-03-26')));
@@ -102,7 +108,7 @@ test('tools/list returns exactly the plugin tools, each with a strict schema', a
   const listed = await post(ctx, rpc('tools/list'));
   const names = listed.json.result.tools.map((tool) => tool.name);
   assert.deepEqual(names, [
-    'ask_main', 'get_reply', 'wait', 'list_missions', 'list_tasks', 'create_task',
+    'ask_main', 'get_reply', 'wait', 'list_missions', 'list_tasks', 'create_task', 'fonctionnement',
     'get_updates', 'list_watches', 'unwatch', 'watch', 'set_alert', 'clear_alert', 'list_alerts', 'watch_until',
   ]);
   for (const tool of listed.json.result.tools) {
@@ -112,6 +118,60 @@ test('tools/list returns exactly the plugin tools, each with a strict schema', a
     assert.equal(typeof tool.annotations.destructiveHint, 'boolean');
     assert.equal(typeof tool.annotations.idempotentHint, 'boolean');
   }
+  assert.equal(ctx.state.calls.length, 0);
+});
+
+test('initialize carries the Timon doctrine summary that delegation needs', async (t) => {
+  const ctx = await open(t);
+  const { instructions } = (await post(ctx, rpc('initialize', client('2025-06-18')))).json.result;
+  assert.equal(instructions.includes(DOCTRINE_SUMMARY), true);
+  for (const phrase of [
+    'workspace → projet → lot → session', '`_main`', '`.main`', '`.coder`', 'un seul Kanban',
+    'permanent', 'éphémère', 'Réalisé', 'Action en cours', 'Plan', '`fonctionnement`',
+  ]) {
+    assert.equal(instructions.includes(phrase), true, phrase);
+  }
+  assert.equal(ctx.state.calls.length, 0);
+});
+
+test('fonctionnement returns the full doctrine file, or the summary when it is missing', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-doctrine-'));
+  const previous = process.env[DOCTRINE_FILE_ENV];
+  t.after(() => {
+    if (previous === undefined) delete process.env[DOCTRINE_FILE_ENV];
+    else process.env[DOCTRINE_FILE_ENV] = previous;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const file = join(dir, 'doctrine.md');
+  const text = `# Doctrine ${randomBytes(6).toString('hex')}\n\nUn Kanban par workspace.\n`;
+  writeFileSync(file, text);
+  process.env[DOCTRINE_FILE_ENV] = file;
+  const ctx = await open(t);
+  const full = await post(ctx, rpc('tools/call', { name: 'fonctionnement', arguments: {} }));
+  assert.equal(full.json.result.isError, false);
+  assert.deepEqual(full.json.result.structuredContent, { complete: true, summary: DOCTRINE_SUMMARY, doctrine: text });
+  assert.equal(JSON.stringify(full.json).includes(dir), false);
+
+  process.env[DOCTRINE_FILE_ENV] = join(dir, 'absent.md');
+  const missing = payload((await post(ctx, rpc('tools/call', { name: 'fonctionnement', arguments: {} }))).json);
+  assert.equal(missing.complete, false);
+  assert.equal(missing.doctrine, null);
+  assert.equal(missing.summary, DOCTRINE_SUMMARY);
+  assert.equal(JSON.stringify(missing).includes(dir), false);
+
+  const huge = join(dir, 'huge.md');
+  writeFileSync(huge, Buffer.alloc(200_001, 0x61));
+  process.env[DOCTRINE_FILE_ENV] = huge;
+  const oversized = payload((await post(ctx, rpc('tools/call', { name: 'fonctionnement', arguments: {} }))).json);
+  assert.equal(oversized.complete, false);
+  assert.equal(oversized.doctrine, null);
+
+  process.env[DOCTRINE_FILE_ENV] = dir;
+  const directory = payload((await post(ctx, rpc('tools/call', { name: 'fonctionnement', arguments: {} }))).json);
+  assert.equal(directory.complete, false);
+
+  const refused = await post(ctx, rpc('tools/call', { name: 'fonctionnement', arguments: { path: file } }));
+  assert.equal(refused.json.error.code, -32602);
   assert.equal(ctx.state.calls.length, 0);
 });
 

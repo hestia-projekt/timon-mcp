@@ -4,6 +4,7 @@
  * to the pilot, and only about the missions it started.
  */
 import { MESSAGE_MAX_CHARS } from '../lib/constants.js';
+import { DOCTRINE_RULE } from '../lib/mcp/doctrine.js';
 import { AGENT_NAME_MAX, AGENT_PATH, AGENT_READ_MAX, MISSION_ID, NAMED_AGENT, PROJECT_NAME } from './names.js';
 import { SEARCH_Q, TIME_BOUND } from './pilot-guard.js';
 
@@ -54,7 +55,7 @@ export const MISSION_EXTRA_TOOLS = [
     name: 'fork_mission',
     annotations: WRITE,
     ...schema(
-      'Forks a mission onto an agent that already exists: `_main`, or `<project>.<role>`. Optional message is the continuation. Backend, model, and reasoning effort are not parameters. The summary is cut at 20,000 characters. Counts against the host spawn window.',
+      `Forks a mission onto an agent that already exists: \`_main\`, or \`<project>.<role>\`. Optional message is the continuation. Backend, model, and reasoning effort are not parameters. The summary is cut at 20,000 characters. Counts against the host spawn window. ${DOCTRINE_RULE}`,
       {
         mission_id: missionId,
         agent: namedAgent,

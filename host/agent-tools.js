@@ -9,6 +9,7 @@
  * and counts against the spawn window. Kind `msg` does not.
  */
 import { MESSAGE_MAX_CHARS } from '../lib/constants.js';
+import { DOCTRINE_RULE } from '../lib/mcp/doctrine.js';
 import { READ_ONLY_ANNOTATIONS, writeAnnotations } from '../lib/mcp/tools.js';
 import { AGENT_NAME_MAX, AGENT_PATH, AGENT_READ_MAX, MESSAGE_KIND_NAMES, NAMED_AGENT, PROJECT_NAME } from './names.js';
 
@@ -87,7 +88,7 @@ export const ROSTER_TOOLS = [
     name: 'send_agent',
     annotations: writeAnnotations(),
     ...schema(
-      'Sends a message to an agent inbox. This is not a mission: use `ask_main` or `launch_mission` to start one, and `send_mission` to continue one. The agent must already exist (`_main` or `<project>.<role>`). The host sets from_mission and from_agent; those fields are not parameters. kind is msg (default, does not wake, does not count against the host spawn window) or request (wakes the recipient and counts against the window). The message is at most 20,000 characters and must not be a work return. No agent, file, skill, MCP server, or project is written.',
+      `Sends a message to an agent inbox. This is not a mission: use \`ask_main\` or \`launch_mission\` to start one, and \`send_mission\` to continue one. The agent must already exist (\`_main\` or \`<project>.<role>\`). The host sets from_mission and from_agent; those fields are not parameters. kind is msg (default, does not wake, does not count against the host spawn window) or request (wakes the recipient and counts against the window). The message is at most 20,000 characters and must not be a work return. No agent, file, skill, MCP server, or project is written. ${DOCTRINE_RULE}`,
       {
         agent: namedAgent,
         message: { type: 'string', minLength: 1, maxLength: MESSAGE_MAX_CHARS },

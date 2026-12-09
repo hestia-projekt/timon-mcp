@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { LATEST_PROTOCOL_VERSION } from '../../lib/constants.js';
 import { createChannel } from '../../host/claude-channel.js';
+import { DOCTRINE_SUMMARY } from '../../lib/mcp/doctrine.js';
 
 test('the Claude Code channel advertises the capability and speaks one notification per event', async () => {
   const channel = createChannel({
@@ -20,6 +21,7 @@ test('the Claude Code channel advertises the capability and speaks one notificat
   assert.equal(init.protocolVersion, LATEST_PROTOCOL_VERSION);
   assert.deepEqual(init.capabilities.experimental['claude/channel'], {});
   assert.deepEqual(init.capabilities.tools, { listChanged: false });
+  assert.equal(init.instructions.includes(DOCTRINE_SUMMARY), true);
   assert.deepEqual(channel.handle({ method: 'tools/list' }), { tools: [] });
 
   const notes = await channel.poll();

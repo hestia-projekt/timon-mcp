@@ -21,6 +21,7 @@ import {
 } from '../lib/mcp/jsonrpc.js';
 import { acceptsJson, foreignOrigin, header } from '../lib/mcp/origin.js';
 import { publishedTool } from '../lib/mcp/annotations.js';
+import { DOCTRINE_RULE } from '../lib/mcp/doctrine.js';
 import { noteInternalFailure } from '../lib/mcp/note.js';
 import {
   READ_ONLY_ANNOTATIONS,
@@ -212,7 +213,7 @@ export const MISSION_TOOLS = [
     name: 'launch_mission',
     annotations: writeAnnotations(),
     ...schema(
-      'Starts a mission on an agent that already exists: `_main`, or `<project>.<role>`, including a role other than main. Use `ask_main` when the target is the pilot and you want the reply through `get_reply` and `wait`. The host does not create the agent. Backend, model, skills, MCP servers, and permission are not parameters. The call counts against the host spawn window.',
+      `Starts a mission on an agent that already exists: \`_main\`, or \`<project>.<role>\`, including a role other than main. Use \`ask_main\` when the target is the pilot and you want the reply through \`get_reply\` and \`wait\`. The host does not create the agent. Backend, model, skills, MCP servers, and permission are not parameters. The call counts against the host spawn window. ${DOCTRINE_RULE}`,
       { agent: namedAgent, message },
       ['agent', 'message'],
     ),

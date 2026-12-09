@@ -9,6 +9,7 @@
  * `blocked_reason` is the reason stored for `BLOCKED`. Delete is `delete_task`.
  */
 import { MESSAGE_MAX_CHARS } from '../lib/constants.js';
+import { DOCTRINE_RULE } from '../lib/mcp/doctrine.js';
 import { READ_ONLY_ANNOTATIONS, writeAnnotations } from '../lib/mcp/tools.js';
 import { AGENT_NAME_MAX, AGENT_PATH, AGENT_READ_MAX, MISSION_ID, NAMED_AGENT, PROJECT_NAME, TASK_STATUS_NAMES, TASK_TYPE_NAMES } from './names.js';
 
@@ -84,7 +85,7 @@ export const KANBAN_TOOLS = [
     name: 'add_task',
     annotations: writeAnnotations(),
     ...schema(
-      'Creates a task of any type (code, review, merge, research, doc, or chore) on a project that already exists, assigned to an agent that already exists (`_main` or `<project>.<role>`). Use `create_task` when you only want a chore for `<project>.main`. The host does not create the project or the agent. Optional base is a git ref. Optional deps is a list of task ids. Priority is an integer from -1000 to 1000. Backend, model, permission, skills, MCP servers, tools, and fallback are not parameters. The call counts against the host spawn window.',
+      `Creates a task of any type (code, review, merge, research, doc, or chore) on a project that already exists, assigned to an agent that already exists (\`_main\` or \`<project>.<role>\`). Use \`create_task\` when you only want a chore for \`<project>.main\`. The host does not create the project or the agent. Optional base is a git ref. Optional deps is a list of task ids. Priority is an integer from -1000 to 1000. Backend, model, permission, skills, MCP servers, tools, and fallback are not parameters. The call counts against the host spawn window. ${DOCTRINE_RULE}`,
       {
         project: projectName,
         title: { type: 'string', minLength: 1, maxLength: 500 },

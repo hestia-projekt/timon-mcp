@@ -8,6 +8,7 @@
  * and an interactive confirmation. They require a claude.ai or Console login.
  */
 import { LATEST_PROTOCOL_VERSION, PLUGIN_ID } from '../lib/constants.js';
+import { DOCTRINE_SUMMARY } from '../lib/mcp/doctrine.js';
 
 const META_KEY = /^[A-Za-z0-9_]+$/;
 
@@ -35,7 +36,7 @@ export function createChannel(options = {}) {
             tools: { listChanged: false },
           },
           serverInfo: { name: `${PLUGIN_ID}-channel`, version: '0.1.0' },
-          instructions: 'This channel reports follow-up events. It does not launch work.',
+          instructions: `This channel reports follow-up events. It does not launch work.\n\n${DOCTRINE_SUMMARY}`,
         };
       }
       if (method === 'tools/list') return { tools: [] };
