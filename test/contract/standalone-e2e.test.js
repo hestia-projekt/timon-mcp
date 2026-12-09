@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { assertHermesHandshake } from '../helpers/hermes-handshake.js';
 import { openStack } from '../helpers/standalone.js';
+import { DOCTRINE_SUMMARY } from '../../lib/mcp/doctrine.js';
+import { INSTRUCTIONS } from '../../lib/mcp/index.js';
 
 test('initialize, tools/list and ask_main stay on the closed daemon routes', async (t) => {
   const stack = await openStack(t);
@@ -13,13 +15,14 @@ test('initialize, tools/list and ask_main stay on the closed daemon routes', asy
   assert.equal(session.httpStatus, 200);
   assert.equal(session.body.result.protocolVersion, '2025-06-18');
   assert.equal(session.body.result.serverInfo.name, 'timon-mcp');
+  assert.equal(session.body.result.instructions, INSTRUCTIONS);
   assert.equal(stack.daemon.requests.length, 0);
 
   const listed = await rpc(stack, 'tools/list', {}, 2);
   assert.equal(listed.httpStatus, 200);
   const names = listed.body.result.tools.map((tool) => tool.name);
   assert.deepEqual(names, [
-    'ask_main', 'get_reply', 'wait', 'list_missions', 'list_tasks', 'create_task',
+    'ask_main', 'get_reply', 'wait', 'list_missions', 'list_tasks', 'create_task', 'fonctionnement',
     'get_updates', 'list_watches', 'unwatch', 'watch', 'set_alert', 'clear_alert', 'list_alerts', 'watch_until',
     'list_all_missions', 'get_mission_state', 'get_mission_message', 'send_mission',
     'steer_mission', 'interrupt_mission', 'stop_mission', 'stop_scope', 'launch_mission',
@@ -70,6 +73,12 @@ test('initialize, tools/list and ask_main stay on the closed daemon routes', asy
   ]);
   assert.equal(JSON.stringify(stack.logs).includes(stack.token), false);
   assert.equal(JSON.stringify(stack.journal).includes(stack.token), false);
+
+  const doctrine = await rpc(stack, 'tools/call', { name: 'fonctionnement', arguments: {} }, 4);
+  assert.equal(doctrine.httpStatus, 200);
+  assert.equal(doctrine.body.result.isError, false);
+  assert.equal(doctrine.body.result.structuredContent.summary, DOCTRINE_SUMMARY);
+  assert.equal(stack.daemon.requests.length, 2);
 });
 
 test('the standalone host negotiates Hermes initialize from the body', async (t) => {

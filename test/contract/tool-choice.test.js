@@ -10,6 +10,7 @@ import { PILOT_TOOLS } from '../../host/pilot-tools.js';
 import { REPORT_TOOLS } from '../../host/report-tools.js';
 import { publishedHostTools } from '../../host/mission-tools.js';
 import { publishedTool } from '../../lib/mcp/annotations.js';
+import { DOCTRINE_RULE } from '../../lib/mcp/doctrine.js';
 import { publishedPluginTools } from '../../lib/mcp/index.js';
 import { TOOLS } from '../../lib/mcp/tools.js';
 
@@ -26,7 +27,7 @@ const ALL = [
 ];
 
 const READ_ONLY = new Set([
-  'get_reply', 'wait', 'list_missions', 'list_tasks',
+  'get_reply', 'wait', 'list_missions', 'list_tasks', 'fonctionnement',
   'list_watches', 'list_alerts',
   'list_all_missions', 'get_mission_state', 'get_mission_message',
   'list_all_tasks', 'get_task',
@@ -50,7 +51,7 @@ const DESTRUCTIVE = new Set([
 test('every tool tells a model when to use it and whether it writes', () => {
   const names = ALL.map((tool) => tool.name);
   assert.equal(new Set(names).size, names.length);
-  assert.equal(names.length, 69);
+  assert.equal(names.length, 70);
   for (const tool of ALL) {
     assert.equal(typeof tool.description, 'string');
     assert.equal(tool.description.length > 40, true, tool.name);
@@ -85,6 +86,18 @@ test('every tool tells a model when to use it and whether it writes', () => {
   assert.match(text.run_workflow, /run_pipeline/);
   assert.equal(text.stop_mission.includes('stop_scope'), true);
   assert.equal(text.move_task.includes('update_task'), true);
+  const plugin = Object.fromEntries(publishedPluginTools().map((tool) => [tool.name, tool.description]));
+  for (const name of ['ask_main', 'create_task']) {
+    assert.equal(plugin[name].includes(DOCTRINE_RULE), true, `plugin ${name}`);
+  }
+  for (const name of ['ask_main', 'create_task', 'launch_mission', 'add_task', 'send_agent', 'fork_mission']) {
+    assert.equal(text[name].includes(DOCTRINE_RULE), true, `host ${name}`);
+  }
+  assert.match(DOCTRINE_RULE, /`_main`/);
+  assert.match(DOCTRINE_RULE, /`<project>\.main`/);
+  assert.match(DOCTRINE_RULE, /one Kanban/);
+  assert.match(DOCTRINE_RULE, /permanent or ephemeral/);
+  assert.match(DOCTRINE_RULE, /`fonctionnement`/);
 });
 
 test('a description names only a tool that same mode publishes', () => {
@@ -93,8 +106,8 @@ test('a description names only a tool that same mode publishes', () => {
     ['host', publishedHostTools()],
   ];
   const known = new Set(modes.flatMap(([, tools]) => tools.map((tool) => tool.name)));
-  assert.equal(modes[0][1].length, 14);
-  assert.equal(modes[1][1].length, 69);
+  assert.equal(modes[0][1].length, 15);
+  assert.equal(modes[1][1].length, 70);
   for (const [mode, tools] of modes) {
     const published = new Set(tools.map((tool) => tool.name));
     for (const tool of tools) {

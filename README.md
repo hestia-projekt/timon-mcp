@@ -187,7 +187,7 @@ Each tool carries `annotations`. A read sets `readOnlyHint: true`. ChatGPT treat
 
 Clients use one public URL, the `resource` setting. Fictitious host: `https://mcp.example/mcp`. The plugin does not hard-code a host. The daemon plugin and the standalone host both answer OAuth from that setting.
 
-The reverse proxy must send `/mcp`, `/.well-known/oauth-*`, and `/oauth/*` to the standalone host. Until it does, `/mcp` is the daemon plugin and lists 14 tools. `/pilote/mcp` already reaches the standalone host, which lists all 69 tools, but its `401` points at the same `resource_metadata` document, whose `resource` is `/mcp`. Claude requires that field to equal the URL the user enters. An OAuth client pointed at `/pilote/mcp` therefore does not stay on the full list.
+The reverse proxy must send `/mcp`, `/.well-known/oauth-*`, and `/oauth/*` to the standalone host. Until it does, `/mcp` is the daemon plugin and lists 15 tools. `/pilote/mcp` already reaches the standalone host, which lists all 70 tools, but its `401` points at the same `resource_metadata` document, whose `resource` is `/mcp`. Claude requires that field to equal the URL the user enters. An OAuth client pointed at `/pilote/mcp` therefore does not stay on the full list.
 
 The sheet URL for every client below is that public URL. Claude, ChatGPT, and Grok connect to it only: the standalone host, the full list, and OAuth. The plugin loaded in the daemon is not a client target. This repository does not edit the proxy.
 
@@ -208,7 +208,7 @@ Steps, in claude.ai. This repository cannot click them:
 
 1. Open Settings, then Connectors (on a Team or Enterprise plan: Organization settings, Connectors).
 2. Add a custom connector. If Claude asks for a type, choose Web.
-3. Paste `https://mcp.example/mcp`. Do this after the proxy sends `/mcp` and the OAuth routes to the standalone host. Before that, the same URL lists 14 tools.
+3. Paste `https://mcp.example/mcp`. Do this after the proxy sends `/mcp` and the OAuth routes to the standalone host. Before that, the same URL lists 15 tools.
 4. Sign-in method: OAuth. OAuth client: automatic registration (dynamic client registration). Leave the client secret empty.
 5. Claude opens the authentication proxy, then the consent page. Approve. The address must be on `email_allowlist`.
 6. Back in the connector, confirm the tool list. A read has `readOnlyHint: true`. A write does not.
@@ -276,7 +276,7 @@ A header that is not a `${VAR}` reference is stored in clear in `~/.grok/config.
 
 ## Tools
 
-The list is closed. Another name returns an `isError` result, `unknown tool`, with no facade call. Every schema has `additionalProperties: false`. Inside the daemon the six tool descriptions name only those six tools. On the standalone host the same tools also name the host tool to use instead, so a model can tell `ask_main` from `launch_mission`, `list_missions` from `list_all_missions`, `create_task` from `add_task`, and `answer_question` from `resolve_approval`. `annotations.readOnlyHint` is true on a read and false on a write. `openWorldHint` is true on every tool.
+The list is closed. Another name returns an `isError` result, `unknown tool`, with no facade call. Every schema has `additionalProperties: false`. Inside the daemon the tool descriptions name only the tools the daemon publishes. On the standalone host the same tools also name the host tool to use instead, so a model can tell `ask_main` from `launch_mission`, `list_missions` from `list_all_missions`, `create_task` from `add_task`, and `answer_question` from `resolve_approval`. `annotations.readOnlyHint` is true on a read and false on a write. `openWorldHint` is true on every tool.
 
 | Tool | Role |
 | --- | --- |
@@ -286,6 +286,7 @@ The list is closed. Another name returns an `isError` result, `unknown tool`, wi
 | `list_missions` | Missions of the plugin: `id`, `agent_name`, `status`, `title`, `started_at`, `ended_at`. The prompt is not returned. |
 | `list_tasks` | Tasks visible to the plugin, through `ctx.kanban`. The description is not returned. |
 | `create_task` | A `chore` task of the project, assigned to `<project>.main`. No backend, model, pipeline, or permission. Optional `alert` (see Follow-up). |
+| `fonctionnement` | How Timon works, before delegating or reporting. No argument, read only, no facade call. Reply `{ complete, summary, doctrine }`: `summary` is the doctrine summary sent in `initialize`; `doctrine` is the full text of the operator's doctrine file, or null with `complete: false` and a `note` when this process cannot read it. The file is `TIMON_MCP_DOCTRINE_FILE`, else `.agents/doctrine/timon-workspaces-projets.md` under the home directory of the process, at most 200,000 bytes. Its path is never returned. |
 | `get_updates` | This caller's unread follow-up events. Marks them delivered. `since_cursor` skips events at or below that cursor, marks them delivered, and stores that cursor. |
 | `list_watches` | Work this caller is following. `alert` is null when the follow-up is passive. |
 | `watch` | Follow a `task_id` or a `mission_id` this caller did not launch. Optional `alert`. |
@@ -296,6 +297,8 @@ The list is closed. Another name returns an `isError` result, `unknown tool`, wi
 | `watch_until` | Wait until an unread event arrives, or until `timeout_s` (25 by default, 50 at most). |
 
 `spawn` sends no override (`model`, `backend`, `extraSkills`, `extraMcp`, `allow`).
+
+Every `initialize` carries the same `instructions`: the line on mandates, then the doctrine summary (workspace → projet → lot → session, one Kanban per workspace, permanent or ephemeral projects, delegation through `_main` or `<project>.main` and never through a coder, reviewer, merger, or ops role, the three report views Réalisé, Action en cours, Plan). The daemon plugin, the standalone host on every route it serves, and the Claude Code channel send it, so a client receives the rules without reading anything else. The delegation tools (`ask_main` and `create_task` in both modes; `launch_mission`, `add_task`, `send_agent`, and `fork_mission` on the standalone host) end their description with that rule in one sentence and point at `fonctionnement`.
 
 `get_reply` and `wait` return the assistant text of the last turn, cut at 20,000 characters. Thinking blocks and the prompt are not copied. The text is taken from `last_message` or `messages` when the mission already carries them, from chat `events` on that row when a caller included them, from the buffer `apply()` fills, or from one chat tail when the host provides `assistantText`. Inside the daemon, `ctx.missions.get` is the mission row and has no chat and no turn flags. `apply()` subscribes outside any request to `event` (a transcript row: `type` and `payload`), to `turn_complete`, and to `mission_complete`. That needs `events:subscribe`, `missions:read` (already declared), and `missions:transcript`. The buffer keeps only missions this process launched or relaunched, and only the bounded assistant text, at most 20,000 characters. It lives in memory for that process: it is not written to disk. The prompt is not stored. `mission_complete` removes that mission when the process ends or is killed, and a later transcript event does not refill it. A successful `ask_main` send puts that mission back with an empty turn. A refused send leaves the buffer unchanged. A null owner is not delivered: the daemon drops those events before the handler. Nothing from the buffer is logged. `search`, `summarize`, and `traces` are not called.
 
