@@ -117,7 +117,11 @@ async function load(client, env) {
  */
 async function attachGithub(github, loaded, scope) {
   const fetchSlugs = sourcesInScope(loaded, scope).map((project) => project.slug);
-  if (scope.miss || fetchSlugs.length === 0) return;
+  if (scope.miss || fetchSlugs.length === 0) {
+    // No origin was resolved. Leaving github at ok would print "PR absente".
+    if (loaded.unread.includes('projets illisibles')) loaded.github = 'inconnu';
+    return;
+  }
   const branches = loaded.tasks.filter((task) => task.branch && taskVisible(task, loaded, scope)).map((task) => task.branch);
   try {
     const snap = await github(

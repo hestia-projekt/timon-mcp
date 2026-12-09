@@ -1571,6 +1571,139 @@ test('tasks stay in the three views when the project list cannot be read', async
   assert.equal(named.text.includes('Lot SIGWAIT'), true, named.text);
 });
 
+test('an unreadable project list leaves the pull status unknown', async (t) => {
+  let githubCalls = 0;
+  const views = createViews({
+    client: fakeDaemon({
+      projectsStatus: 500,
+      tasks: {
+        DONE: [{
+          id: 'task-done',
+          title: 'Lot SIGDONE',
+          status: 'DONE',
+          project: 'alpha',
+          agent_name: 'alpha.coder',
+          updated_at: NOW - 1000,
+          branch_name: 'timon/task/task-done',
+        }],
+        IN_PROGRESS: [{
+          id: 'task-run',
+          title: 'Lot SIGACTIVE',
+          status: 'IN_PROGRESS',
+          project: 'alpha',
+          agent_name: 'alpha.coder',
+          priority: 1,
+          branch_name: 'timon/task/task-run',
+        }],
+      },
+      workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+    }),
+    env: emptyFiches(t),
+    now: () => NOW,
+    github: async () => {
+      githubCalls += 1;
+      return { open: [], merged: [], state: 'ok' };
+    },
+  });
+  const current = await views.enCours({ format: 'json' });
+  const realised = await views.realise({ format: 'json' });
+  assert.equal(githubCalls, 0);
+  for (const view of [current, realised]) {
+    const blob = `${view.text}\n${JSON.stringify(view.data)}`;
+    assert.equal(blob.includes('PR absente'), false, view.text);
+    assert.equal(blob.includes('projets illisibles'), true, view.text);
+    assert.equal(view.data.github, 'inconnu');
+  }
+  assert.equal(current.text.includes('Lot SIGACTIVE'), true, current.text);
+  const line = current.text.split('\n').find((row) => row.includes('Lot SIGACTIVE'));
+  assert.equal(line.includes('PR inconnue'), true, line);
+  assert.equal(realised.text.includes('Lot SIGDONE'), true, realised.text);
+});
+
+test('a successful project list that omits a slug keeps that slug in the three views', async (t) => {
+  /** @type {string[][]} */
+  const fetches = [];
+  const views = createViews({
+    client: fakeDaemon({
+      tasks: {
+        DONE: [
+          { id: 'kept-done', title: 'Lot SIGKEPTDONE', status: 'DONE', project: 'alpha', agent_name: 'alpha.coder', updated_at: NOW - 1000 },
+          { id: 'gamma-done', title: 'Lot SIGGAMMADONE', status: 'DONE', project: 'gamma', agent_name: 'gamma.coder', updated_at: NOW - 1000 },
+        ],
+        IN_PROGRESS: [
+          { id: 'task-alpha', title: 'Lot SIGKEPT', status: 'IN_PROGRESS', project: 'alpha', agent_name: 'alpha.coder', priority: 1, branch_name: 'timon/task/task-alpha' },
+          { id: 'delta-run', title: 'Lot SIGDELTARUN', status: 'IN_PROGRESS', project: 'delta', agent_name: 'delta.coder', priority: 2 },
+          { id: 'gamma-run', title: 'Lot SIGGAMMARUN', status: 'IN_PROGRESS', project: 'gamma', agent_name: 'gamma.coder', priority: 3 },
+        ],
+        PENDING: [
+          { id: 'kept-plan', title: 'Lot SIGKEPTPLAN', status: 'PENDING', project: 'alpha', agent_name: 'alpha.coder', priority: 1 },
+          { id: 'epsilon-plan', title: 'Lot SIGEPSILONPLAN', status: 'PENDING', project: 'epsilon', agent_name: 'epsilon.coder', priority: 2 },
+          { id: 'gamma-plan', title: 'Lot SIGGAMMAPLAN', status: 'PENDING', project: 'gamma', agent_name: 'gamma.coder', priority: 3 },
+        ],
+      },
+      projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
+      workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha', 'delta'] }],
+    }),
+    env: emptyFiches(t),
+    now: () => NOW,
+    github: async (_sources, options) => {
+      fetches.push(options && options.fetchSlugs);
+      return {
+        open: [{
+          slug: 'alpha',
+          slugs: ['alpha'],
+          number: 12,
+          title: 'Lot SIGKEPT',
+          draft: false,
+          headRefName: 'timon/task/task-alpha',
+          headSha: SHA_A,
+          ci: 'verte',
+          codex: 'pass',
+        }],
+        merged: [],
+        state: 'ok',
+      };
+    },
+  });
+  const realised = await views.realise({ format: 'json' });
+  const current = await views.enCours({ format: 'json' });
+  const planned = await views.plan({ format: 'json' });
+  for (const view of [realised, current, planned]) {
+    assert.equal(view.text.includes('projets illisibles'), false, view.text);
+  }
+  assert.equal(realised.text.includes('Lot SIGKEPTDONE'), true, realised.text);
+  assert.equal(realised.text.includes('Lot SIGGAMMADONE'), true, realised.text);
+  assert.equal(JSON.stringify(realised.data).includes('Lot SIGGAMMADONE'), true);
+  assert.equal(current.text.includes('Lot SIGKEPT · alpha.coder · PR #12 prête · CI verte · Codex pass'), true, current.text);
+  assert.equal(current.text.includes('Lot SIGDELTARUN'), true, current.text);
+  assert.equal(current.text.includes('Lot SIGGAMMARUN'), true, current.text);
+  assert.equal(JSON.stringify(current.data).includes('Lot SIGGAMMARUN'), true);
+  assert.equal(planned.text.includes('Lot SIGKEPTPLAN'), true, planned.text);
+  assert.equal(planned.text.includes('Lot SIGGAMMAPLAN'), true, planned.text);
+  assert.equal(planned.text.includes('Lot SIGGAMMARUN'), true, planned.text);
+  assert.equal(JSON.stringify(planned.data).includes('Lot SIGEPSILONPLAN'), true);
+  const epsilonAt = planned.text.indexOf('epsilon · sans workspace');
+  const gammaAt = planned.text.indexOf('gamma · sans workspace');
+  assert.equal(epsilonAt >= 0 && gammaAt > epsilonAt, true, planned.text);
+  const loose = current.text.split('(sans projet)');
+  assert.equal(loose.length, 2, current.text);
+  assert.equal(loose[0].includes('Lot SIGDELTARUN'), true, current.text);
+  assert.equal(loose[1].includes('Lot SIGDELTARUN'), false, current.text);
+  assert.equal(loose[1].includes('gamma · sans workspace'), true, current.text);
+  assert.equal(fetches.every((slugs) => Array.isArray(slugs) && slugs.length === 1 && slugs[0] === 'alpha'), true, JSON.stringify(fetches));
+  const filtered = await views.enCours({ workspace: 'alpha', format: 'json' });
+  assert.equal(filtered.text.includes('Lot SIGKEPT'), true, filtered.text);
+  assert.equal(filtered.text.includes('Lot SIGDELTARUN'), true, filtered.text);
+  assert.equal(filtered.text.includes('Lot SIGGAMMARUN'), false, filtered.text);
+  assert.equal(filtered.text.includes('Lot SIGEPSILONPLAN'), false, filtered.text);
+  const named = await views.plan({ projet: 'gamma', format: 'json' });
+  assert.equal(named.text.includes('Lot SIGGAMMAPLAN'), true, named.text);
+  assert.equal(named.text.includes('gamma · sans workspace'), true, named.text);
+  assert.equal(named.text.includes('Lot SIGKEPTPLAN'), false, named.text);
+  assert.equal(named.text.includes('Lot SIGDELTARUN'), false, named.text);
+  assert.equal(named.text.includes('Lot SIGEPSILONPLAN'), false, named.text);
+});
+
 test('sessions beyond the enrichment cap are marked partial', async (t) => {
   /**
    * @param {number} count
