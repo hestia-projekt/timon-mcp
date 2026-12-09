@@ -3,7 +3,9 @@
  * A missing checkout is an outage and does not call `gh`.
  * Lists are cached for five minutes. A read cut by the budget is not cached.
  * Comments are fetched only for branches the caller names, and only from
- * `chatgpt-codex-connector[bot]`. Several Timon projects may share one origin:
+ * `chatgpt-codex-connector[bot]`. The verdict cache key includes the pull head,
+ * so a pass for an older commit is not shown after the head moves.
+ * Several Timon projects may share one origin:
  * every slug is kept, and `gh` runs only for origins `fetchSlugs` names.
  */
 import { spawn } from 'node:child_process';
@@ -102,7 +104,8 @@ export function createViewGithub(now = Date.now, deps = {}) {
         const wanted = open.filter((pull) => pull.headRefName && branches.has(pull.headRefName)).slice(0, COMMENT_CAP);
         await mapLimit(wanted, parallel, async (pull) => {
           if (ac.signal.aborted || commentsRead >= COMMENT_CAP || !pull.repo) return;
-          const cached = comments.get(`${pull.repo}#${pull.number}`);
+          const key = `${pull.repo}#${pull.number}#${pull.headSha}`;
+          const cached = comments.get(key);
           if (cached && now() - cached.at < GITHUB_CACHE_MS) {
             pull.codex = cached.codex;
             return;
@@ -114,7 +117,7 @@ export function createViewGithub(now = Date.now, deps = {}) {
             return;
           }
           const codex = read.error ? 'inconnu' : codexFromComments(read.comments, pull.headSha);
-          comments.set(`${pull.repo}#${pull.number}`, { at: now(), codex });
+          comments.set(key, { at: now(), codex });
           pull.codex = codex;
           if (read.error) outage = true;
         });

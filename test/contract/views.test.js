@@ -341,6 +341,27 @@ test('json scrubs a path and a bearer value the way the text does', () => {
   assert.equal(blob.includes('Lot 3'), true);
 });
 
+test('a workspace name with a path and a bearer value is scrubbed in text and json', () => {
+  const dirty = 'Atelier /home/ubuntu/secret bearer abcdefghijklmnop';
+  const views = [buildRealise, buildEnCours, buildPlan].map((build) => {
+    const input = build === buildPlan ? planInput() : (build === buildEnCours ? enCoursInput() : realiseInput());
+    input.workspaces[0].name = dirty;
+    return build(input);
+  });
+  for (const view of views) {
+    const blob = JSON.stringify(viewResult(view, 'json').data);
+    assert.equal(view.text.includes('Atelier'), true);
+    assert.equal(view.text.includes('/home/ubuntu'), false);
+    assert.equal(view.text.includes('abcdefghijklmnop'), false);
+    assert.equal(view.text.includes('bearer'), false);
+    assert.equal(blob.includes('/home/ubuntu'), false);
+    assert.equal(blob.includes('abcdefghijklmnop'), false);
+    assert.equal(blob.includes('bearer'), false);
+    assert.equal(view.data.workspaces[0].name, 'Atelier');
+    assert.equal(view.data.workspaces[0].slug, 'workspace');
+  }
+});
+
 test('a pull on a shared origin follows its task, and an unmatched pull is listed once', () => {
   const input = realiseInput();
   input.workspaces = [{ slug: 'workspace', name: 'Workspace', projects: ['app', 'cocon'] }];
@@ -512,6 +533,60 @@ test('two projects on one origin keep both slugs and the pull follows the task',
     { slug: 'cocon', cwd: coconDir },
   ]);
   assert.deepEqual([...(snap.open[0].slugs || [])].sort(), ['app', 'cocon']);
+});
+
+test('a fresh codex cache is not reused when the pull head changes', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-gh-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let now = 1_000_000;
+  let head = SHA_A;
+  let commentReads = 0;
+  const github = createViewGithub(() => now, {
+    run(cmd, args) {
+      if (cmd === 'git') return Promise.resolve({ code: 0, out: 'https://github.com/acme/app.git\n', timedOut: false });
+      if (args[0] === 'pr' && args.includes('merged')) return Promise.resolve({ code: 0, out: '[]', timedOut: false });
+      if (args[0] === 'pr' && args.includes('open')) {
+        return Promise.resolve({
+          code: 0,
+          out: JSON.stringify([{
+            number: 12,
+            title: 'Lot',
+            isDraft: false,
+            headRefName: 'timon/task/lot',
+            headRefOid: head,
+            statusCheckRollup: [{ conclusion: 'SUCCESS' }],
+          }]),
+          timedOut: false,
+        });
+      }
+      commentReads += 1;
+      return Promise.resolve({
+        code: 0,
+        out: JSON.stringify([{
+          login: 'chatgpt-codex-connector[bot]',
+          body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: SHA_A, has_unresolved_findings: false, status: 'completed' } })} -->`,
+        }]),
+        timedOut: false,
+      });
+    },
+  });
+  const projects = [{ slug: 'alpha', cwd: dir }];
+  await github(projects, { branches: [] });
+  assert.equal(commentReads, 0);
+  now += GITHUB_CACHE_MS - 60_000;
+  const warm = await github(projects, { branches: ['timon/task/lot'] });
+  assert.equal(warm.open[0].headSha, SHA_A);
+  assert.equal(warm.open[0].codex, 'pass');
+  assert.equal(commentReads, 1);
+  const same = await github(projects, { branches: ['timon/task/lot'] });
+  assert.equal(same.open[0].codex, 'pass');
+  assert.equal(commentReads, 1);
+  now += 60_000 + 1;
+  head = SHA_B;
+  const moved = await github(projects, { branches: ['timon/task/lot'] });
+  assert.equal(moved.open[0].headSha, SHA_B);
+  assert.equal(moved.open[0].codex, 'périmé');
+  assert.equal(commentReads, 2);
 });
 
 test('github lists stay cached for five minutes and a budget cut is fetched again', async (t) => {
