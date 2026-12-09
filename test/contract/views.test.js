@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { matchDaemonRoute } from '../../host/daemon.js';
 import { publishedHostTools } from '../../host/mission-tools.js';
+import { GITHUB_CACHE_MS } from '../../host/report.js';
 import { createViewGithub, parseMergedPulls, parseOpenPulls } from '../../host/view-github.js';
+import { createViews } from '../../host/views.js';
 import { publishedPluginTools } from '../../lib/mcp/index.js';
 import {
   buildEnCours,
@@ -65,8 +67,19 @@ test('the Codex block is pass, findings, or stale against the pull head', () => 
   })} -->`;
   assert.equal(parseCodexState(body, SHA_A), 'pass');
   assert.equal(parseCodexState(body, `${'b'.repeat(40)}`), 'périmé');
+  assert.equal(parseCodexState(body, SHA_A.slice(0, 7)), 'périmé');
+  assert.equal(parseCodexState(body, 'a'), 'périmé');
   assert.equal(parseCodexState('no marker', SHA_A), null);
   const findings = body.replace('"has_unresolved_findings":false', '"has_unresolved_findings":true');
+  const stale = body.replace(SHA_A, `${'b'.repeat(40)}`);
+  assert.equal(codexFromComments([
+    { login: 'chatgpt-codex-connector[bot]', body },
+    { login: 'chatgpt-codex-connector[bot]', body: findings },
+  ], SHA_A), 'à traiter');
+  assert.equal(codexFromComments([
+    { login: 'chatgpt-codex-connector[bot]', body },
+    { login: 'chatgpt-codex-connector[bot]', body: stale },
+  ], SHA_A), 'périmé');
   assert.equal(codexFromComments([{ login: 'chatgpt-codex-connector[bot]', body: findings }], SHA_A), 'à traiter');
   assert.equal(codexFromComments([{ login: 'someone', body }], SHA_A), 'absent');
 });
@@ -241,6 +254,431 @@ test('en_cours and plan stay readable when GitHub and the spans are down', async
   assert.equal(planText.includes('/secret'), false);
   assert.equal(planText.includes('SECRET'), false);
 });
+
+test('the session loader keeps the newest step and the last action', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hour = NOW - 60 * 60 * 1000;
+  /** @type {object[]} */
+  const spans = [];
+  const details = new Map();
+  for (let index = 0; index < 12; index += 1) {
+    const id = `old-${index}`;
+    spans.push({ id, name: 'todo_write', ended_at: hour });
+    details.set(id, {
+      merge: false,
+      todos: [
+        { id: 'a', status: 'pending', content: 'Lire le code' },
+        { id: 'b', status: 'pending', content: 'Ecrire le test' },
+      ],
+    });
+  }
+  spans.push({ id: 'done-a', name: 'todo_write', ended_at: NOW - 2 * 60 * 1000 });
+  details.set('done-a', { merge: true, todos: [{ id: 'a', status: 'completed', content: 'Lire le code' }] });
+  spans.push({ id: 'edit-1', name: 'Edit', ended_at: NOW - 60 * 1000 });
+  const views = createViews({
+    client: fakeDaemon({
+      tasks: {
+        IN_PROGRESS: [{
+          id: 'task-lot',
+          title: 'Lot',
+          status: 'IN_PROGRESS',
+          project: 'alpha',
+          agent_name: 'alpha.coder',
+          priority: 1,
+          branch_name: 'timon/task/task-lot',
+        }],
+      },
+      projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha', cwd: dir }],
+      workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+      missions: [{ id: 'alpha01', status: 'running', agent_name: 'alpha.coder', task_id: 'task-lot', liveness: 'working' }],
+      spans: { alpha01: spans },
+      spanInput: { alpha01: details },
+      turns: { alpha01: 2 },
+    }),
+    env: { TIMON_MCP_FICHES_DIR: dir },
+    now: () => NOW,
+    github: async () => ({ open: [], merged: [], state: 'ok' }),
+  });
+  const built = await views.enCours({});
+  assert.equal(built.text.includes('étapes 1/2 · Ecrire le test · Edit · il y a 1 min'), true);
+  assert.equal(built.text.includes('étapes 0/2'), false);
+  assert.equal(built.text.includes('Lire le code'), false);
+  assert.equal(built.text.includes('todo_write'), false);
+  assert.equal(built.text.includes('il y a 1 h'), false);
+});
+
+test('a blocked task with no project leads en_cours and sits under sans projet', () => {
+  const input = enCoursInput();
+  input.tasks.push({
+    id: 'task-loose',
+    title: 'Secret à trier',
+    status: 'BLOCKED',
+    project: '',
+    priority: 0,
+    blocked_reason: 'attend un projet',
+  });
+  const built = buildEnCours(input);
+  const lines = built.text.split('\n');
+  assert.equal(lines[0], '⛔ Secret à trier · BLOCKED · attend un projet');
+  const at = lines.indexOf('(sans projet)');
+  assert.equal(lines[at + 1], '  ⛔ Secret à trier · BLOCKED · attend un projet');
+  assert.equal(buildEnCours({ ...input, projet: 'workspace-app' }).text.includes('Secret à trier'), false);
+  assert.equal(buildEnCours({ ...input, workspaceSlug: 'workspace' }).text.includes('Secret à trier'), false);
+});
+
+test('json scrubs a path and a bearer value the way the text does', () => {
+  const input = enCoursInput();
+  const lot = input.tasks.find((task) => task.id === 'task-lot3');
+  lot.title = 'Lot 3 /home/ubuntu/secret bearer abcdefghijklmnop';
+  const built = buildEnCours(input);
+  const blob = JSON.stringify(viewResult(built, 'json').data);
+  assert.equal(blob.includes('/home/ubuntu'), false);
+  assert.equal(blob.includes('abcdefghijklmnop'), false);
+  assert.equal(blob.includes('bearer'), false);
+  assert.equal(built.text.includes('/home/ubuntu'), false);
+  assert.equal(built.text.includes('abcdefghijklmnop'), false);
+  assert.equal(blob.includes('Lot 3'), true);
+});
+
+test('a pull on a shared origin follows its task, and an unmatched pull is listed once', () => {
+  const input = realiseInput();
+  input.workspaces = [{ slug: 'workspace', name: 'Workspace', projects: ['app', 'cocon'] }];
+  input.projects = [
+    { slug: 'app', name: 'App', workspace: 'Workspace' },
+    { slug: 'cocon', name: 'Cocon', workspace: 'Workspace' },
+  ];
+  input.fiches = [];
+  input.tasks = [{
+    id: 'task-a',
+    title: 'Lot A',
+    status: 'DONE',
+    project: 'app',
+    updated_at: Date.UTC(2026, 11, 9, 8, 0),
+    branch: 'feat/known',
+    merged_sha: '',
+  }];
+  input.mergedPulls = [
+    { slug: '', slugs: ['app', 'cocon'], number: 12, title: 'Lot A', mergedAt: '2026-12-09T08:00:00Z', sha: SHA_A, headRefName: 'feat/known' },
+    { slug: '', slugs: ['app', 'cocon'], number: 9, title: 'Note orpheline', mergedAt: '2026-12-08T10:00:00Z', sha: SHA_B, headRefName: 'docs/note' },
+  ];
+  const built = buildRealise(input);
+  assert.equal(built.text.includes('PR #12 fusionnée'), true);
+  assert.equal(built.text.includes('cocon'), false);
+  const split = built.text.split('PR sans tâche');
+  assert.equal(split.length, 2);
+  assert.equal(split[0].includes('Note orpheline'), false);
+  assert.equal(split[1].includes('Note orpheline'), true);
+  assert.equal(split[1].includes('PR #9'), true);
+  assert.equal(buildRealise({ ...input, projet: 'app' }).text.includes('Note orpheline'), false);
+  const across = buildRealise({
+    ...input,
+    tasks: [],
+    projects: [
+      { slug: 'app', name: 'App', workspace: 'One' },
+      { slug: 'hermes', name: 'Hermes', workspace: 'Two' },
+    ],
+    workspaces: [
+      { slug: 'one', name: 'One', projects: ['app'] },
+      { slug: 'two', name: 'Two', projects: ['hermes'] },
+    ],
+    mergedPulls: [{ slug: '', slugs: ['app', 'hermes'], number: 9, title: 'Note orpheline', mergedAt: '2026-12-08T10:00:00Z', sha: SHA_B, headRefName: 'docs/note' }],
+  });
+  assert.equal(across.text.includes('Note orpheline'), false);
+  assert.equal(across.text.includes('PR #9'), false);
+});
+
+test('en_cours attaches a shared pull by timon/task or by the recorded branch', () => {
+  const input = enCoursInput();
+  input.workspaces = [{ slug: 'workspace', name: 'Workspace', projects: ['app', 'cocon'] }];
+  input.projects = [
+    { slug: 'app', name: 'App', workspace: 'Workspace' },
+    { slug: 'cocon', name: 'Cocon', workspace: 'Workspace' },
+  ];
+  input.cards = [];
+  input.missions = [];
+  input.tasks = [
+    { id: 'task-a', title: 'Lot A', status: 'IN_PROGRESS', agent: 'app.coder', project: 'app', priority: 1, branch: 'feat/known' },
+    { id: 'task-c', title: 'Lot C', status: 'IN_PROGRESS', agent: 'app.coder', project: 'app', priority: 2, branch: '' },
+    { id: 'task-b', title: 'Lot B', status: 'IN_PROGRESS', agent: 'cocon.coder', project: 'cocon', priority: 3, branch: 'timon/task/task-b' },
+  ];
+  input.openPulls = [
+    { slug: '', slugs: ['app', 'cocon'], number: 12, title: 'Lot A', draft: false, headRefName: 'feat/known', headSha: SHA_A, ci: 'verte', codex: 'pass' },
+    { slug: '', slugs: ['app', 'cocon'], number: 13, title: 'Lot C', draft: true, headRefName: 'timon/task/task-c', headSha: SHA_B, ci: 'en cours', codex: 'absent' },
+  ];
+  const built = buildEnCours(input);
+  assert.equal(built.text.includes('◐ Lot A · app.coder · PR #12 prête · CI verte · Codex pass'), true);
+  assert.equal(built.text.includes('◐ Lot C · app.coder · PR #13 brouillon · CI en cours · Codex absent'), true);
+  assert.equal(built.text.includes('◐ Lot B · cocon.coder · PR absente'), true);
+});
+
+test('two projects on one origin keep both slugs and the pull follows the task', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'timon-mcp-gh-'));
+  const appDir = join(root, 'app');
+  const coconDir = join(root, 'cocon');
+  mkdirSync(appDir);
+  mkdirSync(coconDir);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  /** @type {string[][]} */
+  const ghArgs = [];
+  let openLists = 0;
+  const github = createViewGithub(() => NOW, {
+    run(cmd, args) {
+      if (cmd === 'git') return Promise.resolve({ code: 0, out: 'https://github.com/acme/app.git\n', timedOut: false });
+      ghArgs.push(args);
+      if (args[0] === 'pr' && args.includes('open')) {
+        openLists += 1;
+        return Promise.resolve({
+          code: 0,
+          out: JSON.stringify([{
+            number: 12,
+            title: 'Lot A',
+            isDraft: false,
+            headRefName: 'timon/task/task-a',
+            headRefOid: SHA_A,
+            statusCheckRollup: [{ conclusion: 'SUCCESS' }],
+          }]),
+          timedOut: false,
+        });
+      }
+      if (args[0] === 'pr' && args.includes('merged')) {
+        return Promise.resolve({
+          code: 0,
+          out: JSON.stringify([
+            { number: 8, title: 'Lot livre', mergedAt: '2026-12-09T08:00:00Z', mergeCommit: { oid: SHA_A }, headRefName: 'timon/task/task-done' },
+            { number: 9, title: 'Note orpheline', mergedAt: '2026-12-08T10:00:00Z', mergeCommit: { oid: SHA_B }, headRefName: 'docs/note' },
+          ]),
+          timedOut: false,
+        });
+      }
+      return Promise.resolve({
+        code: 0,
+        out: JSON.stringify([{
+          login: 'chatgpt-codex-connector[bot]',
+          body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: SHA_A, has_unresolved_findings: false, status: 'completed' } })} -->`,
+        }]),
+        timedOut: false,
+      });
+    },
+  });
+  const views = createViews({
+    client: fakeDaemon({
+      tasks: {
+        IN_PROGRESS: [{
+          id: 'task-a',
+          title: 'Lot A',
+          status: 'IN_PROGRESS',
+          project: 'app',
+          agent_name: 'app.coder',
+          priority: 1,
+          branch_name: 'timon/task/task-a',
+        }],
+        DONE: [{
+          id: 'task-done',
+          title: 'Lot livre',
+          status: 'DONE',
+          project: 'app',
+          agent_name: 'app.coder',
+          updated_at: NOW - 1000,
+          branch_name: 'timon/task/task-done',
+        }],
+      },
+      projects: [
+        { slug: 'app', name: 'App', workspace: 'Workspace', cwd: appDir },
+        { slug: 'cocon', name: 'Cocon', workspace: 'Workspace', cwd: coconDir },
+      ],
+      workspaces: [{ slug: 'workspace', name: 'Workspace', projects: ['app', 'cocon'] }],
+      missions: [],
+    }),
+    env: { TIMON_MCP_FICHES_DIR: root },
+    now: () => NOW,
+    github,
+  });
+  const current = await views.enCours({});
+  assert.equal(current.text.includes('◐ Lot A · app.coder · PR #12 prête · CI verte · Codex pass'), true);
+  assert.equal(current.text.includes('PR absente'), false);
+  assert.equal(current.text.includes('cocon'), false);
+  const done = await views.realise({});
+  assert.equal(openLists, 1);
+  assert.equal(done.text.includes('cocon'), false);
+  const parts = done.text.split('PR sans tâche');
+  assert.equal(parts.length, 2);
+  assert.equal(parts[0].includes('PR #8'), true);
+  assert.equal(parts[0].includes('Note orpheline'), false);
+  assert.equal(parts[1].includes('Note orpheline'), true);
+  assert.equal(ghArgs.some((args) => args[0] === 'api' && args.some((part) => String(part).includes('per_page=100'))), true);
+  const snap = await github([
+    { slug: 'app', cwd: appDir },
+    { slug: 'cocon', cwd: coconDir },
+  ]);
+  assert.deepEqual([...(snap.open[0].slugs || [])].sort(), ['app', 'cocon']);
+});
+
+test('github lists stay cached for five minutes and a budget cut is fetched again', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-gh-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let now = 1_000_000;
+  let ghCalls = 0;
+  const cached = createViewGithub(() => now, {
+    run(cmd) {
+      if (cmd === 'git') return Promise.resolve({ code: 0, out: 'https://github.com/acme/app.git\n', timedOut: false });
+      ghCalls += 1;
+      return Promise.resolve({ code: 0, out: '[]', timedOut: false });
+    },
+  });
+  await cached([{ slug: 'alpha', cwd: dir }]);
+  const first = ghCalls;
+  await cached([{ slug: 'alpha', cwd: dir }]);
+  assert.equal(ghCalls, first);
+  now += GITHUB_CACHE_MS;
+  await cached([{ slug: 'alpha', cwd: dir }]);
+  assert.equal(ghCalls, first + 2);
+
+  let cutCalls = 0;
+  const cut = createViewGithub(() => now, {
+    budgetMs: 40,
+    run(cmd, args, timeout, signal) {
+      if (cmd === 'git') return Promise.resolve({ code: 0, out: 'https://github.com/acme/app.git\n', timedOut: false });
+      cutCalls += 1;
+      return new Promise((resolve) => {
+        const giveUp = setTimeout(() => resolve({ code: -1, out: '', timedOut: true }), 500);
+        const finish = () => {
+          clearTimeout(giveUp);
+          resolve({ code: -1, out: '', timedOut: true });
+        };
+        if (signal?.aborted) {
+          finish();
+          return;
+        }
+        signal?.addEventListener('abort', finish, { once: true });
+      });
+    },
+  });
+  const failed = await cut([{ slug: 'alpha', cwd: dir }]);
+  assert.equal(failed.state, 'partiel');
+  const duringCut = cutCalls;
+  await cut([{ slug: 'alpha', cwd: dir }]);
+  assert.equal(cutCalls > duringCut, true);
+});
+
+test('a workspace filter skips other repositories and other sessions', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'timon-mcp-scope-'));
+  const alphaDir = join(root, 'alpha');
+  const betaDir = join(root, 'beta');
+  mkdirSync(alphaDir);
+  mkdirSync(betaDir);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  /** @type {string[]} */
+  const repos = [];
+  /** @type {string[]} */
+  const spanPaths = [];
+  const betaTasks = [];
+  const betaMissions = [];
+  for (let index = 0; index < 8; index += 1) {
+    const id = `beta${index}`;
+    betaTasks.push({
+      id: `task-${id}`,
+      title: `Lot ${id}`,
+      status: 'IN_PROGRESS',
+      project: 'beta',
+      agent_name: 'beta.coder',
+      priority: 3,
+      branch_name: `timon/task/task-${id}`,
+    });
+    betaMissions.push({ id, status: 'running', agent_name: 'beta.coder', task_id: `task-${id}`, liveness: 'working' });
+  }
+  const views = createViews({
+    client: fakeDaemon({
+      tasks: {
+        IN_PROGRESS: [
+          ...betaTasks,
+          {
+            id: 'task-alpha',
+            title: 'Lot alpha',
+            status: 'IN_PROGRESS',
+            project: 'alpha',
+            agent_name: 'alpha.coder',
+            priority: 1,
+            branch_name: 'timon/task/task-alpha',
+          },
+        ],
+      },
+      projects: [
+        { slug: 'alpha', name: 'Alpha', workspace: 'Alpha', cwd: alphaDir },
+        { slug: 'beta', name: 'Beta', workspace: 'Beta', cwd: betaDir },
+      ],
+      workspaces: [
+        { slug: 'alpha', name: 'Alpha', projects: ['alpha'] },
+        { slug: 'beta', name: 'Beta', projects: ['beta'] },
+      ],
+      missions: [
+        ...betaMissions,
+        { id: 'alpha1', status: 'running', agent_name: 'alpha.coder', task_id: 'task-alpha', liveness: 'working' },
+      ],
+      spans: { alpha1: [{ id: 'edit-1', name: 'Edit', ended_at: NOW - 60 * 1000 }] },
+      onSpan(path) { spanPaths.push(path); },
+    }),
+    env: { TIMON_MCP_FICHES_DIR: root },
+    now: () => NOW,
+    github: createViewGithub(() => NOW, {
+      run(cmd, args) {
+        if (cmd === 'git') {
+          const cwd = args[args.indexOf('-C') + 1];
+          const leaf = String(cwd).split(/[/\\]/).pop();
+          return Promise.resolve({ code: 0, out: `https://github.com/acme/${leaf}.git\n`, timedOut: false });
+        }
+        const at = args.indexOf('--repo');
+        if (at >= 0) repos.push(args[at + 1]);
+        return Promise.resolve({ code: 0, out: '[]', timedOut: false });
+      },
+    }),
+  });
+  const built = await views.enCours({ workspace: 'Alpha' });
+  assert.equal(built.text.includes('Lot alpha'), true);
+  assert.equal(built.text.includes('Lot beta'), false);
+  assert.equal(built.text.includes('Edit'), true);
+  assert.equal(spanPaths.some((path) => path.includes('alpha1')), true);
+  assert.equal(spanPaths.some((path) => path.includes('beta')), false);
+  assert.equal(repos.includes('acme/alpha'), true);
+  assert.equal(repos.includes('acme/beta'), false);
+});
+
+/**
+ * @param {object} spec
+ */
+function fakeDaemon(spec) {
+  const tasks = spec.tasks || {};
+  const spans = spec.spans || {};
+  const spanInput = spec.spanInput || {};
+  const turns = spec.turns || {};
+  return {
+    /**
+     * @param {string} method
+     * @param {string} path
+     * @param {unknown} body
+     * @param {Record<string, string>} [query]
+     */
+    async request(method, path, body, query = {}) {
+      if (path === '/api/tasks') return { status: 200, json: { tasks: tasks[query.status] || [] } };
+      if (path === '/api/projects') return { status: 200, json: { projects: spec.projects || [] } };
+      if (path === '/api/workspaces') return { status: 200, json: { workspaces: spec.workspaces || [] } };
+      if (path === '/api/missions') return { status: 200, json: { missions: spec.missions || [], has_more: false } };
+      if (path === '/api/permissions') return { status: 200, json: { pending: [] } };
+      const list = path.match(/^\/api\/missions\/([^/]+)\/spans$/);
+      if (list) {
+        if (spec.onSpan) spec.onSpan(path);
+        if (query.kind === 'turn') return { status: 200, json: { total: turns[list[1]] ?? null, spans: [] } };
+        return { status: 200, json: { spans: spans[list[1]] || [] } };
+      }
+      const one = path.match(/^\/api\/missions\/([^/]+)\/spans\/([^/]+)$/);
+      if (one) {
+        const input = spanInput[one[1]] && spanInput[one[1]].get(one[2]);
+        return { status: 200, json: { span: { input } } };
+      }
+      return { status: 404, json: null };
+    },
+  };
+}
 
 /**
  * @param {Awaited<ReturnType<typeof openStack>>} stack

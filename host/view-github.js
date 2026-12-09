@@ -1,8 +1,10 @@
 /**
  * Open and merged pull requests for the three views.
  * A missing checkout is an outage and does not call `gh`.
- * Lists are cached for five minutes. Comments are fetched only for branches
- * the caller names, and only from `chatgpt-codex-connector[bot]`.
+ * Lists are cached for five minutes. A read cut by the budget is not cached.
+ * Comments are fetched only for branches the caller names, and only from
+ * `chatgpt-codex-connector[bot]`. Several Timon projects may share one origin:
+ * every slug is kept, and `gh` runs only for origins `fetchSlugs` names.
  */
 import { spawn } from 'node:child_process';
 import { stat } from 'node:fs/promises';
@@ -28,16 +30,18 @@ export function createViewGithub(now = Date.now, deps = {}) {
 
   /**
    * @param {{ slug: string, cwd?: string }[]} projects
-   * @param {{ branches?: string[] }} [options]
+   * @param {{ branches?: string[], fetchSlugs?: string[] }} [options]
    */
   return async function snapshot(projects, options = {}) {
     const branches = new Set(Array.isArray(options.branches) ? options.branches.filter((item) => typeof item === 'string') : []);
+    const fetchSet = Array.isArray(options.fetchSlugs) ? new Set(options.fetchSlugs.filter((item) => typeof item === 'string')) : null;
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), budgetMs);
-    /** @type {Map<string, { slug: string, repo: string }>} */
+    /** @type {Map<string, { slugs: string[], repo: string }>} */
     const repos = new Map();
     let outage = false;
     let quiet = 0;
+    let scopedRepo = false;
     /** @type {object[]} */
     const open = [];
     /** @type {object[]} */
@@ -48,18 +52,26 @@ export function createViewGithub(now = Date.now, deps = {}) {
         const slug = project && typeof project.slug === 'string' ? project.slug : '';
         const cwd = project && typeof project.cwd === 'string' ? project.cwd : '';
         if (!slug) return;
+        const counted = !fetchSet || fetchSet.has(slug);
         const known = await originOf(cwd, origins, run, ac.signal, now);
         if (known.outage) {
-          outage = true;
+          if (counted) outage = true;
           return;
         }
         if (!known.repo) {
-          quiet += 1;
+          if (counted) quiet += 1;
           return;
         }
-        repos.set(known.repo, { slug, repo: known.repo });
+        let entry = repos.get(known.repo);
+        if (!entry) {
+          entry = { slugs: [], repo: known.repo };
+          repos.set(known.repo, entry);
+        }
+        if (!entry.slugs.includes(slug)) entry.slugs.push(slug);
+        if (counted) scopedRepo = true;
       });
-      await mapLimit([...repos.values()], parallel, async (item) => {
+      const toRead = [...repos.values()].filter((item) => !fetchSet || item.slugs.some((slug) => fetchSet.has(slug)));
+      await mapLimit(toRead, parallel, async (item) => {
         if (ac.signal.aborted) {
           outage = true;
           return;
@@ -70,32 +82,39 @@ export function createViewGithub(now = Date.now, deps = {}) {
           return;
         }
         const read = await readLists(item.repo, run, ac.signal);
+        if (ac.signal.aborted) {
+          outage = true;
+          return;
+        }
         lists.set(item.repo, { at: now(), ...read });
         if (read.error) outage = true;
       });
-      for (const item of repos.values()) {
+      for (const item of toRead) {
         const hit = lists.get(item.repo);
         if (!hit || hit.error) continue;
         if (hit.full) full = true;
-        for (const pull of hit.open) open.push({ ...pull, slug: item.slug });
-        for (const pull of hit.merged) merged.push({ ...pull, slug: item.slug });
+        const stamp = { slug: item.slugs.length === 1 ? item.slugs[0] : '', slugs: item.slugs.slice(), repo: item.repo };
+        for (const pull of hit.open) open.push({ ...pull, ...stamp });
+        for (const pull of hit.merged) merged.push({ ...pull, ...stamp });
       }
       let commentsRead = 0;
       if (!ac.signal.aborted) {
         const wanted = open.filter((pull) => pull.headRefName && branches.has(pull.headRefName)).slice(0, COMMENT_CAP);
         await mapLimit(wanted, parallel, async (pull) => {
-          if (ac.signal.aborted || commentsRead >= COMMENT_CAP) return;
-          const repo = [...repos.values()].find((item) => item.slug === pull.slug);
-          if (!repo) return;
-          const cached = comments.get(`${repo.repo}#${pull.number}`);
+          if (ac.signal.aborted || commentsRead >= COMMENT_CAP || !pull.repo) return;
+          const cached = comments.get(`${pull.repo}#${pull.number}`);
           if (cached && now() - cached.at < GITHUB_CACHE_MS) {
             pull.codex = cached.codex;
             return;
           }
           commentsRead += 1;
-          const read = await readComments(repo.repo, pull.number, run, ac.signal);
+          const read = await readComments(pull.repo, pull.number, run, ac.signal);
+          if (ac.signal.aborted) {
+            outage = true;
+            return;
+          }
           const codex = read.error ? 'inconnu' : codexFromComments(read.comments, pull.headSha);
-          comments.set(`${repo.repo}#${pull.number}`, { at: now(), codex });
+          comments.set(`${pull.repo}#${pull.number}`, { at: now(), codex });
           pull.codex = codex;
           if (read.error) outage = true;
         });
@@ -107,11 +126,10 @@ export function createViewGithub(now = Date.now, deps = {}) {
       if (!pull.codex) pull.codex = pull.headRefName && branches.has(pull.headRefName) ? 'inconnu' : 'absent';
     }
 
-    const sawRepo = repos.size > 0;
     let state = 'ok';
-    if (!sawRepo && outage) state = 'indisponible';
-    else if (outage || full || ac.signal.aborted) state = sawRepo ? 'partiel' : 'indisponible';
-    if (!sawRepo && !outage && quiet === 0 && (!projects || projects.length === 0)) state = 'ok';
+    if (!scopedRepo && outage) state = 'indisponible';
+    else if (outage || full || ac.signal.aborted) state = scopedRepo ? 'partiel' : 'indisponible';
+    if (!scopedRepo && !outage && quiet === 0 && (!projects || projects.length === 0)) state = 'ok';
     return { open, merged, state };
   };
 }
@@ -173,6 +191,7 @@ async function originOf(cwd, origins, run, signal, now) {
   const cached = origins.get(cwd);
   if (cached && now() - cached.at < GITHUB_CACHE_MS) return cached;
   const looked = await repoOf(cwd, run, signal);
+  if (signal.aborted) return { repo: null, outage: true };
   const known = { at: now(), repo: looked.repo, outage: looked.outage === true };
   origins.set(cwd, known);
   return known;
@@ -244,7 +263,7 @@ async function readLists(repo, run, signal) {
  */
 async function readComments(repo, number, run, signal) {
   const ran = await gh(run, signal, [
-    'api', `repos/${repo}/issues/${number}/comments`,
+    'api', `repos/${repo}/issues/${number}/comments?per_page=100`,
     '--jq', '[.[] | {login: .user.login, body: .body}]',
   ]);
   if (ran.error) return { comments: [], error: true };

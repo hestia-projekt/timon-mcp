@@ -45,24 +45,26 @@ export function createViews(options) {
      */
     async realise(args) {
       const window = parseDepuis(args.depuis, now());
-      const loaded = await load(client, env, github, true);
+      const loaded = await load(client, env);
       const scope = resolveScope(args, loaded.workspaces);
+      await attachGithub(github, loaded, scope);
       return viewResult(buildRealise(viewInput(loaded, scope, window, now())), args.format);
     },
     /**
      * @param {Record<string, unknown>} args
      */
     async enCours(args) {
-      const loaded = await load(client, env, github, true);
-      await enrichSessions(client, loaded);
+      const loaded = await load(client, env);
       const scope = resolveScope(args, loaded.workspaces);
+      await attachGithub(github, loaded, scope);
+      await enrichSessions(client, loaded, scope);
       return viewResult(buildEnCours(viewInput(loaded, scope, undefined, now())), args.format);
     },
     /**
      * @param {Record<string, unknown>} args
      */
     async plan(args) {
-      const loaded = await load(client, env, github, false);
+      const loaded = await load(client, env);
       const scope = resolveScope(args, loaded.workspaces);
       return viewResult(buildPlan(viewInput(loaded, scope, undefined, now())), args.format);
     },
@@ -72,10 +74,8 @@ export function createViews(options) {
 /**
  * @param {{ request: Function }} client
  * @param {NodeJS.ProcessEnv} env
- * @param {Function} github
- * @param {boolean} withGithub
  */
-async function load(client, env, github, withGithub) {
+async function load(client, env) {
   const [tasks, projects, workspaces, missions, cards] = await Promise.all([
     listTasks(client),
     listProjects(client),
@@ -89,35 +89,88 @@ async function load(client, env, github, withGithub) {
   if (!workspaces.ok) unread.push('workspaces illisibles');
   if (!missions.ok) unread.push('missions illisibles');
   if (!cards.ok) unread.push('cartes en attente illisibles');
-  const fiches = loadFiches(env);
-  let githubState = 'ok';
-  /** @type {object[]} */
-  let openPulls = [];
-  /** @type {object[]} */
-  let mergedPulls = [];
-  if (withGithub) {
-    const branches = tasks.rows.map((task) => task.branch).filter(Boolean);
-    try {
-      const snap = await github(projects.rows.map((project) => ({ slug: project.slug, cwd: project.cwd })), { branches });
-      openPulls = Array.isArray(snap.open) ? snap.open : [];
-      mergedPulls = Array.isArray(snap.merged) ? snap.merged : [];
-      githubState = snap.state === 'indisponible' || snap.state === 'partiel' ? snap.state : 'ok';
-    } catch {
-      githubState = 'indisponible';
-    }
-  }
   return {
     unread,
     tasks: tasks.rows,
+    sources: projects.rows,
     projects: projects.rows.map(({ slug, name, workspace }) => ({ slug, name, workspace })),
     workspaces: workspaces.rows,
     missions: missions.rows,
     cards: cards.rows,
-    fiches,
-    openPulls,
-    mergedPulls,
-    github: githubState,
+    fiches: loadFiches(env),
+    openPulls: [],
+    mergedPulls: [],
+    github: 'ok',
   };
+}
+
+/**
+ * GitHub is read after the scope, and only for repositories an in-scope project uses.
+ * Every project is still named on its origin, so a shared repository keeps every slug.
+ * @param {Function} github
+ * @param {object} loaded
+ * @param {{ slug: string | null, miss: boolean, projet: string | null }} scope
+ */
+async function attachGithub(github, loaded, scope) {
+  const fetchSlugs = sourcesInScope(loaded, scope).map((project) => project.slug);
+  if (scope.miss || fetchSlugs.length === 0) return;
+  const branches = loaded.tasks.filter((task) => task.branch && taskVisible(task, loaded, scope)).map((task) => task.branch);
+  try {
+    const snap = await github(
+      loaded.sources.map((project) => ({ slug: project.slug, cwd: project.cwd })),
+      { branches, fetchSlugs },
+    );
+    loaded.openPulls = Array.isArray(snap.open) ? snap.open : [];
+    loaded.mergedPulls = Array.isArray(snap.merged) ? snap.merged : [];
+    loaded.github = snap.state === 'indisponible' || snap.state === 'partiel' ? snap.state : 'ok';
+  } catch {
+    loaded.github = 'indisponible';
+  }
+}
+
+/**
+ * @param {object} loaded
+ * @param {{ slug: string | null, miss: boolean, projet: string | null }} scope
+ */
+function sourcesInScope(loaded, scope) {
+  if (scope.miss) return [];
+  return loaded.sources.filter((project) => {
+    if (scope.projet && project.slug !== scope.projet) return false;
+    if (!scope.slug) return true;
+    return projectInWorkspace(project, scope.slug, loaded.workspaces);
+  });
+}
+
+/**
+ * @param {object} task
+ * @param {object} loaded
+ * @param {{ slug: string | null, miss: boolean, projet: string | null }} scope
+ */
+function taskVisible(task, loaded, scope) {
+  if (scope.miss) return false;
+  if (!task.project) return !scope.slug && !scope.projet;
+  if (scope.projet && task.project !== scope.projet) return false;
+  if (!scope.slug) return true;
+  const project = loaded.sources.find((item) => item.slug === task.project);
+  if (!project) return false;
+  return projectInWorkspace(project, scope.slug, loaded.workspaces);
+}
+
+/**
+ * @param {{ slug: string, workspace?: string }} project
+ * @param {string} workspaceSlug
+ * @param {{ slug: string, name?: string, projects?: string[] }[]} workspaces
+ */
+function projectInWorkspace(project, workspaceSlug, workspaces) {
+  const workspace = workspaces.find((item) => item.slug === workspaceSlug);
+  if (!workspace) return false;
+  const field = typeof project.workspace === 'string' ? project.workspace.trim().toLowerCase() : '';
+  if (field) {
+    const owner = workspaces.find((item) => item.slug.toLowerCase() === field
+      || (item.name && item.name.toLowerCase() === field));
+    if (owner) return owner.slug === workspaceSlug;
+  }
+  return Array.isArray(workspace.projects) && workspace.projects.includes(project.slug);
 }
 
 /**
@@ -327,14 +380,17 @@ function projectOfAgent(agent) {
 /**
  * @param {{ request: Function }} client
  * @param {{ missions: object[], tasks: object[] }} loaded
+ * @param {{ slug: string | null, miss: boolean, projet: string | null }} scope
  */
-async function enrichSessions(client, loaded) {
+async function enrichSessions(client, loaded, scope) {
+  if (scope.miss) return;
+  const visible = loaded.missions.filter((mission) => missionInScope(mission, loaded, scope));
   const wanted = [];
-  for (const mission of loaded.missions) {
+  for (const mission of visible) {
     const task = loaded.tasks.find((item) => item.id === mission.task_id);
     if (task && (task.status === 'IN_PROGRESS' || task.status === 'PENDING')) wanted.push(mission);
   }
-  for (const mission of loaded.missions) {
+  for (const mission of visible) {
     if (wanted.length >= SESSION_MAX) break;
     if (!wanted.includes(mission)) wanted.push(mission);
   }
@@ -348,6 +404,24 @@ async function enrichSessions(client, loaded) {
 }
 
 /**
+ * @param {object} mission
+ * @param {object} loaded
+ * @param {{ slug: string | null, miss: boolean, projet: string | null }} scope
+ */
+function missionInScope(mission, loaded, scope) {
+  const task = loaded.tasks.find((item) => item.id === mission.task_id);
+  if (task) return taskVisible(task, loaded, scope);
+  const projectSlug = mission.project || '';
+  if (!projectSlug) return !scope.slug && !scope.projet;
+  if (scope.projet && projectSlug !== scope.projet) return false;
+  if (!scope.slug) return true;
+  const project = loaded.sources.find((item) => item.slug === projectSlug);
+  if (!project) return false;
+  return projectInWorkspace(project, scope.slug, loaded.workspaces);
+}
+
+/**
+ * The daemon returns the newest span page in ascending order: the tail is the latest.
  * @param {{ request: Function }} client
  * @param {string} id
  */
@@ -359,22 +433,26 @@ async function readSession(client, id) {
   const tools = await readJson(client, 'GET', `/api/missions/${id}/spans`, { kind: 'tool', limit: '100' });
   if (!tools.ok || !Array.isArray(tools.json.spans)) return out;
   const spans = tools.json.spans.filter((span) => span && typeof span === 'object');
-  const last = spans.find((span) => typeof span.name === 'string' && /^[A-Za-z0-9_.:-]{1,40}$/.test(span.name));
-  if (last) {
-    out.lastAction = last.name;
-    out.lastAt = stamp(last.ended_at) || stamp(last.started_at);
+  for (let index = spans.length - 1; index >= 0; index -= 1) {
+    const span = spans[index];
+    if (typeof span.name === 'string' && /^[A-Za-z0-9_.:-]{1,40}$/.test(span.name)) {
+      out.lastAction = span.name;
+      out.lastAt = stamp(span.ended_at) || stamp(span.started_at);
+      break;
+    }
   }
   /** @type {string[]} */
   const ids = [];
-  for (const span of spans) {
+  for (let index = spans.length - 1; index >= 0 && ids.length < TODO_MAX; index -= 1) {
+    const span = spans[index];
     if (span.name !== 'todo_write' || typeof span.id !== 'string' || !SPAN_ID.test(span.id) || span.id.includes('..')) continue;
     if (ids.includes(span.id)) continue;
     ids.push(span.id);
-    if (ids.length >= TODO_MAX) break;
   }
+  ids.reverse();
   /** @type {{ merge?: boolean, todos?: object[] }[]} */
   const events = [];
-  for (const spanId of ids.reverse()) {
+  for (const spanId of ids) {
     const detail = await readJson(client, 'GET', `/api/missions/${id}/spans/${spanId}`);
     if (!detail.ok) continue;
     const body = detail.json.span && typeof detail.json.span === 'object' ? detail.json.span : detail.json;
