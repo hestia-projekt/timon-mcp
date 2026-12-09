@@ -14,7 +14,7 @@ test('every published tool sets the three MCP hints', async (t) => {
   const stack = await openStack(t);
   const listed = await call(stack, null, null, 'tools/list');
   const tools = listed.body.result.tools;
-  assert.equal(tools.length, 70);
+  assert.equal(tools.length, 73);
   for (const tool of tools) {
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
     assert.equal(typeof tool.annotations.readOnlyHint, 'boolean', tool.name);

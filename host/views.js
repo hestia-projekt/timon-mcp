@@ -1,0 +1,547 @@
+/**
+ * Loads the three doctrine views from the daemon, the fiches, and GitHub.
+ * One failed source adds a line and does not drop the view. Paths, prompts,
+ * and tokens are not copied into the text.
+ */
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { PROJECT_NAME, isMissionId, shownAgent } from './names.js';
+import { projectListedCard } from './permissions.js';
+import { createViewGithub } from './view-github.js';
+import {
+  buildEnCours,
+  buildPlan,
+  buildRealise,
+  parseDepuis,
+  parseFiche,
+  replayTodos,
+  viewResult,
+} from '../lib/mcp/views.js';
+
+const FICHE_MAX = 200_000;
+const FICHES_ENV = 'TIMON_MCP_FICHES_DIR';
+const SESSION_MAX = 8;
+const TODO_MAX = 12;
+const SPAN_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
+const TASK_STATUSES = ['DONE', 'IN_PROGRESS', 'PENDING', 'BLOCKED'];
+
+/**
+ * @param {object} options
+ * @param {{ request: Function }} options.client
+ * @param {NodeJS.ProcessEnv} [options.env]
+ * @param {() => number} [options.now]
+ * @param {Function} [options.github]
+ */
+export function createViews(options) {
+  const now = options.now ?? Date.now;
+  const env = options.env ?? process.env;
+  const client = options.client;
+  const github = options.github ?? createViewGithub(now);
+
+  return {
+    /**
+     * @param {Record<string, unknown>} args
+     */
+    async realise(args) {
+      const window = parseDepuis(args.depuis, now());
+      const loaded = await load(client, env, github, true);
+      const scope = resolveScope(args, loaded.workspaces);
+      return viewResult(buildRealise(viewInput(loaded, scope, window, now())), args.format);
+    },
+    /**
+     * @param {Record<string, unknown>} args
+     */
+    async enCours(args) {
+      const loaded = await load(client, env, github, true);
+      await enrichSessions(client, loaded);
+      const scope = resolveScope(args, loaded.workspaces);
+      return viewResult(buildEnCours(viewInput(loaded, scope, undefined, now())), args.format);
+    },
+    /**
+     * @param {Record<string, unknown>} args
+     */
+    async plan(args) {
+      const loaded = await load(client, env, github, false);
+      const scope = resolveScope(args, loaded.workspaces);
+      return viewResult(buildPlan(viewInput(loaded, scope, undefined, now())), args.format);
+    },
+  };
+}
+
+/**
+ * @param {{ request: Function }} client
+ * @param {NodeJS.ProcessEnv} env
+ * @param {Function} github
+ * @param {boolean} withGithub
+ */
+async function load(client, env, github, withGithub) {
+  const [tasks, projects, workspaces, missions, cards] = await Promise.all([
+    listTasks(client),
+    listProjects(client),
+    listWorkspaces(client),
+    listRunning(client),
+    listCards(client),
+  ]);
+  /** @type {string[]} */
+  const unread = [...tasks.unread];
+  if (!projects.ok) unread.push('projets illisibles');
+  if (!workspaces.ok) unread.push('workspaces illisibles');
+  if (!missions.ok) unread.push('missions illisibles');
+  if (!cards.ok) unread.push('cartes en attente illisibles');
+  const fiches = loadFiches(env);
+  let githubState = 'ok';
+  /** @type {object[]} */
+  let openPulls = [];
+  /** @type {object[]} */
+  let mergedPulls = [];
+  if (withGithub) {
+    const branches = tasks.rows.map((task) => task.branch).filter(Boolean);
+    try {
+      const snap = await github(projects.rows.map((project) => ({ slug: project.slug, cwd: project.cwd })), { branches });
+      openPulls = Array.isArray(snap.open) ? snap.open : [];
+      mergedPulls = Array.isArray(snap.merged) ? snap.merged : [];
+      githubState = snap.state === 'indisponible' || snap.state === 'partiel' ? snap.state : 'ok';
+    } catch {
+      githubState = 'indisponible';
+    }
+  }
+  return {
+    unread,
+    tasks: tasks.rows,
+    projects: projects.rows.map(({ slug, name, workspace }) => ({ slug, name, workspace })),
+    workspaces: workspaces.rows,
+    missions: missions.rows,
+    cards: cards.rows,
+    fiches,
+    openPulls,
+    mergedPulls,
+    github: githubState,
+  };
+}
+
+/**
+ * @param {object} loaded
+ * @param {{ slug: string | null, miss: boolean }} scope
+ * @param {object | undefined} window
+ * @param {number} now
+ */
+function viewInput(loaded, scope, window, now) {
+  return {
+    now,
+    window,
+    workspaceSlug: scope.slug,
+    workspaceMiss: scope.miss,
+    projet: scope.projet,
+    github: loaded.github,
+    unread: loaded.unread,
+    workspaces: loaded.workspaces,
+    projects: loaded.projects,
+    tasks: loaded.tasks,
+    missions: loaded.missions,
+    cards: loaded.cards,
+    fiches: loaded.fiches,
+    openPulls: loaded.openPulls,
+    mergedPulls: loaded.mergedPulls,
+  };
+}
+
+/**
+ * @param {Record<string, unknown>} args
+ * @param {{ slug: string, name?: string }[]} workspaces
+ */
+function resolveScope(args, workspaces) {
+  const projet = typeof args.projet === 'string' ? args.projet : null;
+  if (typeof args.workspace !== 'string') return { slug: null, miss: false, projet };
+  const text = args.workspace.trim().toLowerCase();
+  const hit = workspaces.find((workspace) => workspace.slug.toLowerCase() === text
+    || (workspace.name && workspace.name.toLowerCase() === text));
+  if (!hit) return { slug: null, miss: true, projet };
+  return { slug: hit.slug, miss: false, projet };
+}
+
+/**
+ * @param {{ request: Function }} client
+ */
+async function listTasks(client) {
+  /** @type {object[]} */
+  const rows = [];
+  /** @type {string[]} */
+  const unread = [];
+  for (const status of TASK_STATUSES) {
+    const read = await readJson(client, 'GET', '/api/tasks', { status });
+    if (!read.ok || !Array.isArray(read.json.tasks)) {
+      unread.push(`tâches ${status} illisibles`);
+      continue;
+    }
+    for (const row of read.json.tasks) {
+      const task = projectTask(row);
+      if (task) rows.push(task);
+    }
+  }
+  return { rows, unread };
+}
+
+/**
+ * @param {unknown} row
+ */
+function projectTask(row) {
+  if (!row || typeof row !== 'object') return null;
+  const record = /** @type {Record<string, unknown>} */ (row);
+  if (typeof record.id !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(record.id)) return null;
+  const status = typeof record.status === 'string' && TASK_STATUSES.includes(record.status) ? record.status : '';
+  if (!status) return null;
+  const project = typeof record.project === 'string' && PROJECT_NAME.test(record.project) ? record.project : '';
+  return {
+    id: record.id,
+    title: clip(record.title, 120),
+    status,
+    agent: shownAgent(record.agent_name ?? record.agent) || '',
+    project,
+    priority: Number.isInteger(record.priority) ? record.priority : null,
+    updated_at: stamp(record.updated_at),
+    created_at: stamp(record.created_at),
+    merged_sha: sha40(record.merged_commit_sha),
+    branch: safeBranch(record.branch_name),
+    blocked_reason: clip(record.blocked_reason, 80),
+    type: typeof record.type === 'string' ? record.type.slice(0, 20) : '',
+  };
+}
+
+/**
+ * @param {{ request: Function }} client
+ */
+async function listProjects(client) {
+  const read = await readJson(client, 'GET', '/api/projects');
+  if (!read.ok || !Array.isArray(read.json.projects)) return { ok: false, rows: [] };
+  /** @type {object[]} */
+  const rows = [];
+  for (const row of read.json.projects) {
+    const project = projectRow(row);
+    if (project) rows.push(project);
+  }
+  return { ok: true, rows };
+}
+
+/**
+ * @param {unknown} row
+ */
+function projectRow(row) {
+  if (!row || typeof row !== 'object') return null;
+  const record = /** @type {Record<string, unknown>} */ (row);
+  if (typeof record.slug !== 'string' || !PROJECT_NAME.test(record.slug)) return null;
+  return {
+    slug: record.slug,
+    name: clip(record.name, 80) || record.slug,
+    workspace: safeWorkspace(record.workspace),
+    cwd: safeCwd(record.cwd),
+  };
+}
+
+/**
+ * @param {{ request: Function }} client
+ */
+async function listWorkspaces(client) {
+  const read = await readJson(client, 'GET', '/api/workspaces');
+  if (!read.ok || !Array.isArray(read.json.workspaces)) return { ok: false, rows: [] };
+  /** @type {object[]} */
+  const rows = [];
+  for (const row of read.json.workspaces) {
+    const workspace = workspaceRow(row);
+    if (workspace) rows.push(workspace);
+  }
+  return { ok: true, rows };
+}
+
+/**
+ * @param {unknown} row
+ */
+function workspaceRow(row) {
+  if (!row || typeof row !== 'object') return null;
+  const record = /** @type {Record<string, unknown>} */ (row);
+  if (typeof record.slug !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(record.slug)) return null;
+  const name = safeWorkspace(record.name) || record.slug;
+  const projects = Array.isArray(record.projects)
+    ? record.projects.filter((item) => typeof item === 'string' && PROJECT_NAME.test(item)).slice(0, 100)
+    : [];
+  return { slug: record.slug, name, projects };
+}
+
+/**
+ * @param {{ request: Function }} client
+ */
+async function listRunning(client) {
+  /** @type {object[]} */
+  const rows = [];
+  let before = '';
+  for (let page = 0; page < 5; page += 1) {
+    /** @type {Record<string, string>} */
+    const query = { status: 'running', limit: '100' };
+    if (before) query.before = before;
+    const read = await readJson(client, 'GET', '/api/missions', query);
+    if (!read.ok || !Array.isArray(read.json.missions)) return { ok: false, rows };
+    for (const row of read.json.missions) {
+      const mission = projectMission(row);
+      if (mission) rows.push(mission);
+    }
+    if (read.json.has_more !== true) return { ok: true, rows };
+    const next = typeof read.json.next_before === 'string' ? read.json.next_before : '';
+    if (!next || next === before || !/^(?:[A-Za-z0-9_-]{1,200}|[1-9][0-9]{0,14})$/.test(next)) return { ok: true, rows };
+    before = next;
+  }
+  return { ok: true, rows };
+}
+
+/**
+ * @param {unknown} row
+ */
+function projectMission(row) {
+  if (!row || typeof row !== 'object') return null;
+  const record = /** @type {Record<string, unknown>} */ (row);
+  if (!isMissionId(record.id) || record.status !== 'running') return null;
+  const agent = shownAgent(record.agent_name ?? record.agent);
+  if (!agent) return null;
+  const taskId = typeof record.task_id === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(record.task_id) ? record.task_id : '';
+  return {
+    id: record.id,
+    agent,
+    task_id: taskId,
+    project: projectOfAgent(agent),
+    liveness: typeof record.liveness === 'string' && /^[A-Za-z0-9_-]{1,20}$/.test(record.liveness) ? record.liveness : '',
+    tour: null,
+    steps: null,
+    lastAction: '',
+    lastAt: stamp(record.last_event_at) || stamp(record.turn_since),
+  };
+}
+
+/**
+ * @param {string} agent
+ */
+function projectOfAgent(agent) {
+  if (!agent.includes('.')) return '';
+  const slug = agent.slice(0, agent.indexOf('.'));
+  return PROJECT_NAME.test(slug) ? slug : '';
+}
+
+/**
+ * @param {{ request: Function }} client
+ * @param {{ missions: object[], tasks: object[] }} loaded
+ */
+async function enrichSessions(client, loaded) {
+  const wanted = [];
+  for (const mission of loaded.missions) {
+    const task = loaded.tasks.find((item) => item.id === mission.task_id);
+    if (task && (task.status === 'IN_PROGRESS' || task.status === 'PENDING')) wanted.push(mission);
+  }
+  for (const mission of loaded.missions) {
+    if (wanted.length >= SESSION_MAX) break;
+    if (!wanted.includes(mission)) wanted.push(mission);
+  }
+  for (const mission of wanted.slice(0, SESSION_MAX)) {
+    const extra = await readSession(client, mission.id);
+    if (Number.isInteger(extra.tour)) mission.tour = extra.tour;
+    if (extra.steps) mission.steps = extra.steps;
+    if (extra.lastAction) mission.lastAction = extra.lastAction;
+    if (typeof extra.lastAt === 'number') mission.lastAt = extra.lastAt;
+  }
+}
+
+/**
+ * @param {{ request: Function }} client
+ * @param {string} id
+ */
+async function readSession(client, id) {
+  /** @type {{ tour: number | null, steps: object | null, lastAction: string, lastAt: number | null }} */
+  const out = { tour: null, steps: null, lastAction: '', lastAt: null };
+  const turns = await readJson(client, 'GET', `/api/missions/${id}/spans`, { kind: 'turn', limit: '1' });
+  if (turns.ok && Number.isInteger(turns.json.total)) out.tour = turns.json.total;
+  const tools = await readJson(client, 'GET', `/api/missions/${id}/spans`, { kind: 'tool', limit: '100' });
+  if (!tools.ok || !Array.isArray(tools.json.spans)) return out;
+  const spans = tools.json.spans.filter((span) => span && typeof span === 'object');
+  const last = spans.find((span) => typeof span.name === 'string' && /^[A-Za-z0-9_.:-]{1,40}$/.test(span.name));
+  if (last) {
+    out.lastAction = last.name;
+    out.lastAt = stamp(last.ended_at) || stamp(last.started_at);
+  }
+  /** @type {string[]} */
+  const ids = [];
+  for (const span of spans) {
+    if (span.name !== 'todo_write' || typeof span.id !== 'string' || !SPAN_ID.test(span.id) || span.id.includes('..')) continue;
+    if (ids.includes(span.id)) continue;
+    ids.push(span.id);
+    if (ids.length >= TODO_MAX) break;
+  }
+  /** @type {{ merge?: boolean, todos?: object[] }[]} */
+  const events = [];
+  for (const spanId of ids.reverse()) {
+    const detail = await readJson(client, 'GET', `/api/missions/${id}/spans/${spanId}`);
+    if (!detail.ok) continue;
+    const body = detail.json.span && typeof detail.json.span === 'object' ? detail.json.span : detail.json;
+    const parsed = todosFromInput(body.input);
+    if (parsed) events.push(parsed);
+  }
+  if (events.length) out.steps = replayTodos(events);
+  return out;
+}
+
+/**
+ * @param {unknown} input
+ */
+function todosFromInput(input) {
+  let value = input;
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  if (!value || typeof value !== 'object') return null;
+  const record = /** @type {Record<string, unknown>} */ (value);
+  if (!Array.isArray(record.todos)) return null;
+  return { merge: record.merge === false ? false : true, todos: record.todos };
+}
+
+/**
+ * @param {{ request: Function }} client
+ */
+async function listCards(client) {
+  const read = await readJson(client, 'GET', '/api/permissions');
+  if (!read.ok || !Array.isArray(read.json.pending)) return { ok: false, rows: [] };
+  /** @type {object[]} */
+  const rows = [];
+  for (const raw of read.json.pending) {
+    const card = projectListedCard(raw);
+    if (!card || typeof card.type !== 'string') continue;
+    const subject = cardSubject(card);
+    rows.push({
+      kind: card.type,
+      agent: typeof card.agent === 'string' ? card.agent : '',
+      project: projectOfAgent(typeof card.agent === 'string' ? card.agent : ''),
+      subject,
+    });
+  }
+  return { ok: true, rows };
+}
+
+/**
+ * @param {Record<string, unknown>} card
+ */
+function cardSubject(card) {
+  if (card.type === 'question' && Array.isArray(card.questions) && card.questions[0] && typeof card.questions[0].question === 'string') {
+    return clip(card.questions[0].question, 80);
+  }
+  if (card.type === 'series_plan' && card.plan && typeof card.plan === 'object' && typeof card.plan.title === 'string') {
+    return clip(card.plan.title, 80);
+  }
+  if (card.type === 'approval') {
+    const command = typeof card.command === 'string' ? card.command : '';
+    if (!command || /[/\\]/.test(command)) return typeof card.tool_name === 'string' ? card.tool_name : 'approbation';
+    return clip(command, 60);
+  }
+  return '';
+}
+
+/**
+ * @param {NodeJS.ProcessEnv} env
+ */
+function loadFiches(env) {
+  const configured = typeof env[FICHES_ENV] === 'string' ? env[FICHES_ENV].trim() : '';
+  const dir = configured || join(homedir(), '.agents', 'var', 'timon', 'fiches');
+  let names;
+  try {
+    if (!statSync(dir).isDirectory()) return [];
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  /** @type {{ stem: string, fiche: object }[]} */
+  const out = [];
+  for (const name of names) {
+    if (!name.endsWith('.md') || name === 'GABARIT.md') continue;
+    if (name.includes('..') || name.includes('/') || name.includes('\\')) continue;
+    try {
+      const file = join(dir, name);
+      const info = statSync(file);
+      if (!info.isFile() || info.size > FICHE_MAX) continue;
+      const text = readFileSync(file, 'utf8');
+      if (text.length > FICHE_MAX) continue;
+      const fiche = parseFiche(text);
+      if (!fiche) continue;
+      out.push({ stem: name.slice(0, -3), fiche });
+    } catch {
+      /* one fiche must not drop the view */
+    }
+  }
+  return out;
+}
+
+/**
+ * @param {{ request: Function }} client
+ * @param {string} method
+ * @param {string} path
+ * @param {Record<string, string>} [query]
+ */
+async function readJson(client, method, path, query) {
+  try {
+    const result = await client.request(method, path, undefined, query);
+    if (!result || result.status !== 200 || !result.json || typeof result.json !== 'object') return { ok: false, json: null };
+    return { ok: true, json: result.json };
+  } catch {
+    return { ok: false, json: null };
+  }
+}
+
+/**
+ * @param {unknown} value
+ */
+function safeCwd(value) {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.includes('\0') || value.includes('..')) return '';
+  return value;
+}
+
+/**
+ * @param {unknown} value
+ */
+function safeWorkspace(value) {
+  if (typeof value !== 'string') return '';
+  const text = value.trim();
+  if (!text || text.length > 80 || text.startsWith('/') || text.includes('..') || text.includes('\\')) return '';
+  return text;
+}
+
+/**
+ * @param {unknown} value
+ */
+function safeBranch(value) {
+  if (typeof value !== 'string') return '';
+  const text = value.trim();
+  if (!text || text.length > 160 || text.startsWith('/') || text.includes('..') || text.includes('\\')) return '';
+  if (!/^[A-Za-z0-9._/-]+$/.test(text)) return '';
+  return text;
+}
+
+/**
+ * @param {unknown} value
+ */
+function sha40(value) {
+  return typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value) ? value.toLowerCase() : '';
+}
+
+/**
+ * @param {unknown} value
+ */
+function stamp(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * @param {unknown} value
+ * @param {number} max
+ */
+function clip(value, max) {
+  if (typeof value !== 'string') return '';
+  const text = value.replace(/\s+/g, ' ').trim();
+  return text.length > max ? text.slice(0, max) : text;
+}

@@ -9,6 +9,8 @@ const ROUTES = [
   'GET /api/missions',
   'GET /api/missions/search',
   'GET /api/missions/:id',
+  'GET /api/missions/:id/spans',
+  'GET /api/missions/:id/spans/:spanId',
   'GET /api/missions/:id/messages/:eventId',
   'POST /api/agents/:id/send',
   'POST /api/missions/:id/steer',
@@ -57,7 +59,7 @@ const ROUTES = [
   'POST /api/triggers/:auto/test',
 ];
 
-test('the closed list is the fifty daemon routes, including the pilot reads and writes', () => {
+test('the closed list is the fifty-two daemon routes, including the pilot reads and writes', () => {
   assert.deepEqual(
     DAEMON_ROUTES.map((route) => `${route.method} ${route.path}`),
     ROUTES,
@@ -284,6 +286,22 @@ test('overrides, bad ids, and fields outside the list never reach the daemon', a
   );
   await assert.rejects(
     () => client.request('DELETE', '/api/missions/foreignmission01', { force: true }),
+    (err) => err.code === 'route_denied',
+  );
+  await assert.rejects(
+    () => client.request('POST', '/api/missions/foreignmission01/spans'),
+    (err) => err.code === 'route_denied',
+  );
+  await assert.rejects(
+    () => client.request('GET', '/api/missions/foreignmission01/spans', undefined, { kind: 'llm' }),
+    (err) => err.code === 'route_denied',
+  );
+  await assert.rejects(
+    () => client.request('GET', '/api/missions/foreignmission01/spans', undefined, { before: '1' }),
+    (err) => err.code === 'route_denied',
+  );
+  await assert.rejects(
+    () => client.request('GET', '/api/missions/foreignmission01/spans/../secret'),
     (err) => err.code === 'route_denied',
   );
   assert.equal(stack.daemon.requests.length, 0);

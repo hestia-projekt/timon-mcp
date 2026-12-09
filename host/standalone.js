@@ -19,6 +19,7 @@ import { MISSION_TOOLS, mountMissionTools } from './mission-tools.js';
 import { createPilotFacade } from './pilot.js';
 import { createPendingWatcher } from './pending.js';
 import { createVocalReport } from './report.js';
+import { createViews } from './views.js';
 import { createResponse, createRouter } from './router.js';
 import { readWatchInterval } from '../lib/mcp/watch.js';
 import { readWatchWebhookEvents, resolveTelegramConfig } from '../lib/mcp/watch-deliver.js';
@@ -140,6 +141,13 @@ export async function startStandalone(options = {}) {
   const retained = { bytes: 0 };
   let closed = false;
 
+  const views = createViews({
+    client,
+    env,
+    now,
+    github: options.viewGithub,
+  });
+
   const ctx = {
     id: PLUGIN_ID,
     user() { return undefined; },
@@ -189,6 +197,26 @@ export async function startStandalone(options = {}) {
        */
       list(args) {
         return decisions.list(args);
+      },
+    },
+    views: {
+      /**
+       * @param {Record<string, unknown>} args
+       */
+      realise(args) {
+        return views.realise(args);
+      },
+      /**
+       * @param {Record<string, unknown>} args
+       */
+      enCours(args) {
+        return views.enCours(args);
+      },
+      /**
+       * @param {Record<string, unknown>} args
+       */
+      plan(args) {
+        return views.plan(args);
       },
     },
     report: {

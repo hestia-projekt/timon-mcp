@@ -41,6 +41,7 @@ test('initialize, tools/list and ask_main stay on the closed daemon routes', asy
     'list_triggers', 'create_trigger', 'test_trigger',
     'create_routine', 'update_routine',
     'list_workspaces',
+    'realise', 'en_cours', 'plan',
   ]);
 
   const asked = await rpc(stack, 'tools/call', {

@@ -1,0 +1,414 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { matchDaemonRoute } from '../../host/daemon.js';
+import { publishedHostTools } from '../../host/mission-tools.js';
+import { createViewGithub, parseMergedPulls, parseOpenPulls } from '../../host/view-github.js';
+import { publishedPluginTools } from '../../lib/mcp/index.js';
+import {
+  buildEnCours,
+  buildPlan,
+  buildRealise,
+  classifyChecks,
+  codexFromComments,
+  parseCodexState,
+  parseDepuis,
+  parseFiche,
+  replayTodos,
+  viewResult,
+} from '../../lib/mcp/views.js';
+import { openStack } from '../helpers/standalone.js';
+
+const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
+const SHA_A = 'aa3cd42ea3f4cff8f2122daa382cf6591fae055d';
+const SHA_B = `1234567${'a'.repeat(33)}`;
+const SHA_C = `${'c'.repeat(7)}${'d'.repeat(33)}`;
+
+test('depuis defaults to seven days and rejects a calendar date that does not exist', () => {
+  const parsed = parseDepuis(undefined, NOW);
+  assert.equal(parsed.empty, 'rien sur les 7 derniers jours');
+  assert.equal(parsed.sinceMs, NOW - 7 * 86_400_000);
+  assert.equal(parseDepuis('2d', NOW).empty, 'rien sur les 2 derniers jours');
+  assert.equal(parseDepuis('2026-12-02', NOW).sinceMs, Date.UTC(2026, 11, 2));
+  assert.throws(() => parseDepuis('2026-02-31', NOW), (err) => err.name === 'ViewInputError' && err.message === 'depuis invalide');
+});
+
+test('a fiche names permanent levels, ephemeral goals, the scale, and what waits', () => {
+  const fiche = parseFiche([
+    '# Fiche du workspace Workspace · acteur workspace-app.main',
+    '## Projets permanents (niveau à tenir)',
+    '| Projet | Fonction maintenue | Niveau à tenir | État constaté |',
+    '| --- | --- | --- | --- |',
+    '| Entretien | correctifs | CI verte | écart connu |',
+    '## Projets éphémères (fini quand)',
+    '| Projet | Né de | Malaise | Fini quand | Avancement | Issues / PR |',
+    '| --- | --- | --- | --- | --- | --- |',
+    '| Ontologie du cocon | Ontologies | dispersion | v1 validée | atteint le 09/12 | #682 |',
+    '## Échelle de préférences proposée',
+    '1. **Ontologie du cocon** (#682). Décision déjà prise.',
+    'Ressources : quota Grok, attention de Guillaume.',
+    '## Ce qui attend Guillaume (⛔)',
+    '- ⛔ Valider la v1',
+  ].join('\n'));
+  assert.equal(fiche.name, 'Workspace');
+  assert.equal(fiche.permanent[0].niveau, 'CI verte');
+  assert.equal(fiche.ephemeral[0].finiQuand, 'v1 validée');
+  assert.equal(fiche.scale[0].resources, 'quota Grok, attention de Guillaume');
+  assert.deepEqual(fiche.waiting, ['Valider la v1']);
+});
+
+test('the Codex block is pass, findings, or stale against the pull head', () => {
+  const body = `<!-- codex-review-state:v1 ${JSON.stringify({
+    code_review: { commit_sha: SHA_A, has_unresolved_findings: false, status: 'completed' },
+  })} -->`;
+  assert.equal(parseCodexState(body, SHA_A), 'pass');
+  assert.equal(parseCodexState(body, `${'b'.repeat(40)}`), 'périmé');
+  assert.equal(parseCodexState('no marker', SHA_A), null);
+  const findings = body.replace('"has_unresolved_findings":false', '"has_unresolved_findings":true');
+  assert.equal(codexFromComments([{ login: 'chatgpt-codex-connector[bot]', body: findings }], SHA_A), 'à traiter');
+  assert.equal(codexFromComments([{ login: 'someone', body }], SHA_A), 'absent');
+});
+
+test('checks and a merged pull page keep only the fields the view prints', () => {
+  assert.equal(classifyChecks([]), 'inconnue');
+  assert.equal(classifyChecks([{ conclusion: 'SUCCESS' }, { conclusion: 'SKIPPED' }]), 'verte');
+  assert.equal(classifyChecks([{ conclusion: 'SUCCESS' }, { state: 'FAILURE' }]), 'rouge');
+  assert.equal(classifyChecks([{ conclusion: 'PENDING' }]), 'en cours');
+  const merged = parseMergedPulls(JSON.stringify([
+    { number: 41, title: 'Doctrine', mergedAt: '2026-12-09T08:15:56Z', mergeCommit: { oid: SHA_A }, headRefName: 'timon/task/doctrine' },
+  ]));
+  assert.equal(merged.error, false);
+  assert.equal(merged.pulls[0].sha, SHA_A);
+  assert.equal(merged.pulls[0].headRefName, 'timon/task/doctrine');
+  const opened = parseOpenPulls(JSON.stringify([
+    { number: 693, title: 'Lot 3', isDraft: false, headRefName: 'timon/task/lot3', headRefOid: SHA_A, statusCheckRollup: [{ conclusion: 'SUCCESS' }] },
+  ]));
+  assert.equal(opened.pulls[0].draft, false);
+  assert.equal(opened.pulls[0].ci, 'verte');
+});
+
+test('todo writes replay from oldest to newest and keep a step name', () => {
+  const steps = replayTodos([
+    { merge: false, todos: [{ id: '1', status: 'completed', content: 'Lire' }, { id: '2', status: 'pending', content: 'Écrire' }] },
+    { merge: true, todos: [{ id: '2', status: 'in_progress' }] },
+  ]);
+  assert.deepEqual(steps, { done: 1, total: 2, current: 'Écrire' });
+});
+
+test('realise lists delivered lots, merged pulls, and the gap', () => {
+  const built = buildRealise(realiseInput());
+  assert.equal(built.text, [
+    'Workspace',
+    '  workspace-app',
+    '    ✓ Doctrine dans le client · DONE · 09/12 UTC · aa3cd42 · PR #41 fusionnée · 09/12 UTC',
+    '    ✓ PR #40 fusionnée · 08/12 UTC · 1234567 · Ancienne note',
+    '  ✓ fin Ontologie du cocon atteinte · écart lots 1 et 2 fusionnés',
+    '(sans projet)',
+    '  ✓ Tâche orpheline · DONE · 08/12 UTC · ccccccc',
+  ].join('\n'));
+  assert.equal(built.data.workspaces[0].projects[0].lots[0].pr, 41);
+  assert.equal(built.text.includes('Vieux lot'), false);
+  const filtered = buildRealise({ ...realiseInput(), projet: 'cocon-semantique' });
+  assert.equal(filtered.text.includes('Doctrine'), false);
+  assert.equal(filtered.text.includes('(sans projet)'), false);
+  assert.equal(filtered.text.includes('Ontologie du cocon'), true);
+  assert.equal(viewResult(built, 'text').data, undefined);
+  assert.equal(viewResult(built, 'json').data.view, 'realise');
+});
+
+test('en_cours puts what waits first and drops what is finished', () => {
+  const built = buildEnCours(enCoursInput());
+  assert.equal(built.text, [
+    '⛔ Décision de fusion · BLOCKED · attend Guillaume',
+    '⛔ question · workspace-app.main · Valider la v1',
+    '⛔ approbation · workspace-app.coder · shell',
+    'Workspace',
+    '  cocon-semantique',
+    '    ◐ Lot 3 · workspace-app.coder · PR #693 prête · CI verte · Codex pass',
+    '      ◐ 7ed86bdd · tour 4 · étapes 6/8 · Attendre le verdict CI · todo_write · il y a 4 min',
+  ].join('\n'));
+  assert.equal(built.text.includes('Lot 4'), false);
+  assert.equal(built.text.includes('Déjà livré'), false);
+  assert.equal(built.text.startsWith('⛔'), true);
+});
+
+test('plan ranks lots by priority and keeps the unfinished ends', () => {
+  const built = buildPlan(planInput());
+  assert.equal(built.text, [
+    '⛔ Décision de fusion · BLOCKED · attend Guillaume',
+    '⛔ question · workspace-app.main · Valider la v1',
+    '⛔ approbation · workspace-app.coder · shell',
+    '⛔ Fusionner la branche d\'ontologie',
+    'Workspace',
+    '  workspace-app',
+    '    ○ Relancer CI · priorité 1',
+    '    ○ Tri des PR · priorité 5',
+    '  cocon-semantique',
+    '    ◐ Lot 3 · priorité 3',
+    '    ○ Lot 4 · priorité 4',
+    '  fins',
+    '    2. SEO/GEO Audit Suite · fini quand pilote bout en bout · ressources tenant jetable',
+    '    3. Migration · fiche à écrire',
+    '    Entretien · niveau CI verte sur main',
+  ].join('\n'));
+  assert.equal(built.text.includes('Ontologie du cocon'), false);
+  assert.equal(built.text.includes('Déjà livré'), false);
+});
+
+test('a missing checkout does not call gh', async () => {
+  let calls = 0;
+  const github = createViewGithub(() => NOW, {
+    run() {
+      calls += 1;
+      return Promise.resolve({ code: 0, out: '[]', timedOut: false });
+    },
+  });
+  const snap = await github([{ slug: 'alpha', cwd: join(tmpdir(), 'timon-mcp-no-such-checkout') }]);
+  assert.equal(calls, 0);
+  assert.equal(snap.state, 'indisponible');
+});
+
+test('span reads are on the closed daemon list and a dotted span id is one segment', () => {
+  assert.equal(matchDaemonRoute('GET', '/api/missions/abc/spans').name, 'missions.spans');
+  assert.equal(matchDaemonRoute('GET', '/api/missions/abc/spans/178178.117529').name, 'missions.span');
+  assert.equal(matchDaemonRoute('GET', '/api/missions/abc/spans/..'), null);
+});
+
+test('the three views are host tools and stay off the daemon list', () => {
+  const plugin = new Set(publishedPluginTools().map((tool) => tool.name));
+  const host = new Set(publishedHostTools().map((tool) => tool.name));
+  for (const name of ['realise', 'en_cours', 'plan']) {
+    assert.equal(plugin.has(name), false, name);
+    assert.equal(host.has(name), true, name);
+  }
+  assert.equal(plugin.size, 15);
+  assert.equal(host.size, 73);
+});
+
+test('the host tools render frozen daemon rows and drop secrets', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const stack = await openStack(t, { env: { TIMON_MCP_FICHES_DIR: dir }, now: () => NOW });
+  stack.daemon.setTaskList((status) => {
+    if (status !== 'DONE') return { tasks: [] };
+    return {
+      tasks: [{
+        id: 'task-doctrine',
+        title: 'Doctrine client',
+        status: 'DONE',
+        project: 'alpha',
+        agent_name: 'alpha.coder',
+        updated_at: NOW - 1000,
+        merged_commit_sha: SHA_A,
+        description: 'SECRET DESCRIPTION',
+        worktree_path: '/secret/wt',
+        branch_name: 'timon/task/doctrine',
+      }],
+    };
+  });
+  const done = await call(stack, 'realise', { format: 'json' });
+  assert.equal(done.body.result.isError, false);
+  assert.equal(done.body.result.structuredContent.data.workspaces[0].projects[0].lots[0].sha, 'aa3cd42');
+  assert.equal(done.body.result.structuredContent.text.includes('Doctrine client'), true);
+  assert.equal(done.body.result.structuredContent.text.includes('SECRET'), false);
+  assert.equal(done.body.result.structuredContent.text.includes('/secret'), false);
+  const plain = await call(stack, 'realise', {});
+  assert.equal(Object.hasOwn(plain.body.result.structuredContent, 'data'), false);
+  const bad = await call(stack, 'realise', { depuis: '2026-02-31' });
+  assert.equal(bad.body.error.code, -32602);
+  assert.equal(bad.body.error.message, 'depuis invalide');
+});
+
+test('en_cours and plan stay readable when GitHub and the spans are down', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const stack = await openStack(t, { env: { TIMON_MCP_FICHES_DIR: dir }, now: () => NOW });
+  const current = await call(stack, 'en_cours', {});
+  assert.equal(current.body.result.isError, false);
+  const text = current.body.result.structuredContent.text;
+  assert.equal(text.includes('GitHub indisponible'), true);
+  assert.equal(text.includes('FULL PROMPT'), false);
+  assert.equal(text.includes('/secret'), false);
+  assert.equal(text.includes('hidden-backend'), false);
+  assert.equal(text.includes('hidden-owner'), false);
+  const plan = await call(stack, 'plan', { workspace: 'Alpha' });
+  assert.equal(plan.body.result.isError, false);
+  const planText = plan.body.result.structuredContent.text;
+  assert.equal(planText.includes('Ephemeral task'), true);
+  assert.equal(planText.includes('fiche à écrire'), true);
+  assert.equal(planText.includes('/secret'), false);
+  assert.equal(planText.includes('SECRET'), false);
+});
+
+/**
+ * @param {Awaited<ReturnType<typeof openStack>>} stack
+ * @param {string} name
+ * @param {Record<string, unknown>} args
+ */
+async function call(stack, name, args) {
+  const response = await fetch(`${stack.host.baseUrl}/api/plugins/timon-mcp/mcp`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${stack.bearer}`,
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    }),
+  });
+  const text = await response.text();
+  return { httpStatus: response.status, text, body: JSON.parse(text) };
+}
+
+function realiseInput() {
+  return {
+    now: NOW,
+    window: parseDepuis(undefined, NOW),
+    workspaceSlug: null,
+    workspaceMiss: false,
+    projet: null,
+    github: 'ok',
+    unread: [],
+    workspaces: [{ slug: 'workspace', name: 'Workspace', projects: ['workspace-app', 'cocon-semantique'] }],
+    projects: [
+      { slug: 'workspace-app', name: 'Workspace', workspace: 'Workspace' },
+      { slug: 'cocon-semantique', name: 'Cocon', workspace: 'Workspace' },
+    ],
+    tasks: [
+      {
+        id: 'task-doctrine',
+        title: 'Doctrine dans le client',
+        status: 'DONE',
+        agent: 'timon-mcp.coder',
+        project: 'workspace-app',
+        updated_at: Date.UTC(2026, 11, 9, 8, 15),
+        merged_sha: SHA_A,
+        branch: 'timon/task/doctrine',
+      },
+      {
+        id: 'task-old',
+        title: 'Vieux lot',
+        status: 'DONE',
+        project: 'workspace-app',
+        updated_at: Date.UTC(2026, 10, 1),
+        merged_sha: SHA_B,
+        branch: 'timon/task/old',
+      },
+      {
+        id: 'task-orphan',
+        title: 'Tâche orpheline',
+        status: 'DONE',
+        project: '',
+        updated_at: Date.UTC(2026, 11, 8, 10),
+        merged_sha: SHA_C,
+        branch: '',
+      },
+    ],
+    missions: [],
+    cards: [],
+    fiches: [{
+      stem: 'workspace',
+      fiche: {
+        name: 'Workspace',
+        permanent: [],
+        ephemeral: [{
+          name: 'Ontologie du cocon',
+          finiQuand: 'v1 validée',
+          avancement: 'atteint le 09/12',
+          constat: 'lots 1 et 2 fusionnés',
+        }],
+        scale: [],
+        waiting: [],
+      },
+    }],
+    openPulls: [],
+    mergedPulls: [
+      { slug: 'workspace-app', number: 41, title: 'doctrine', mergedAt: '2026-12-09T08:15:56Z', sha: SHA_A, headRefName: 'timon/task/doctrine' },
+      { slug: 'workspace-app', number: 40, title: 'Ancienne note', mergedAt: '2026-12-08T10:00:00Z', sha: SHA_B, headRefName: 'docs/note' },
+    ],
+  };
+}
+
+function enCoursInput() {
+  return {
+    now: NOW,
+    workspaceSlug: null,
+    workspaceMiss: false,
+    projet: null,
+    github: 'ok',
+    unread: [],
+    workspaces: [{ slug: 'workspace', name: 'Workspace', projects: ['workspace-app', 'cocon-semantique'] }],
+    projects: [
+      { slug: 'workspace-app', name: 'Workspace', workspace: 'Workspace' },
+      { slug: 'cocon-semantique', name: 'Cocon', workspace: 'Workspace' },
+    ],
+    tasks: [
+      { id: 'task-block', title: 'Décision de fusion', status: 'BLOCKED', agent: 'timon-mcp.merger', project: 'workspace-app', priority: 1, blocked_reason: 'attend Guillaume' },
+      { id: 'task-lot3', title: 'Lot 3', status: 'IN_PROGRESS', agent: 'workspace-app.coder', project: 'cocon-semantique', priority: 3, branch: 'timon/task/lot3' },
+      { id: 'task-lot4', title: 'Lot 4', status: 'PENDING', agent: 'workspace-app.coder', project: 'cocon-semantique', priority: 4, branch: '' },
+      { id: 'task-done', title: 'Déjà livré', status: 'DONE', agent: 'workspace-app.coder', project: 'cocon-semantique', priority: 2, updated_at: NOW },
+    ],
+    missions: [{
+      id: '7ed86bdd-180c-46cd-85ce-34eeba936b82',
+      task_id: 'task-lot3',
+      agent: 'workspace-app.coder',
+      project: 'cocon-semantique',
+      tour: 4,
+      steps: { done: 6, total: 8, current: 'Attendre le verdict CI' },
+      lastAction: 'todo_write',
+      lastAt: NOW - 4 * 60_000,
+    }],
+    cards: [
+      { kind: 'question', agent: 'workspace-app.main', project: 'workspace-app', subject: 'Valider la v1' },
+      { kind: 'approval', agent: 'workspace-app.coder', project: 'workspace-app', subject: 'shell' },
+    ],
+    fiches: [],
+    openPulls: [{
+      slug: 'cocon-semantique',
+      number: 693,
+      title: 'Lot 3',
+      draft: false,
+      headRefName: 'timon/task/lot3',
+      headSha: SHA_A,
+      ci: 'verte',
+      codex: 'pass',
+    }],
+    mergedPulls: [],
+  };
+}
+
+function planInput() {
+  return {
+    ...enCoursInput(),
+    github: 'ok',
+    tasks: [
+      ...enCoursInput().tasks,
+      { id: 'task-ci', title: 'Relancer CI', status: 'PENDING', project: 'workspace-app', priority: 1 },
+      { id: 'task-tri', title: 'Tri des PR', status: 'PENDING', project: 'workspace-app', priority: 5 },
+    ],
+    fiches: [{
+      stem: 'workspace',
+      fiche: {
+        name: 'Workspace',
+        permanent: [{ name: 'Entretien', niveau: 'CI verte sur main', etat: '' }],
+        ephemeral: [
+          { name: 'Ontologie du cocon', finiQuand: 'v1 validée', avancement: 'atteint', constat: '' },
+          { name: 'SEO/GEO Audit Suite', finiQuand: 'pilote bout en bout', avancement: 'ouvert', constat: '' },
+          { name: 'Migration', finiQuand: '', avancement: 'PR en brouillon', constat: '' },
+        ],
+        scale: [
+          { rank: 1, name: 'Ontologie du cocon', resources: 'quota Grok' },
+          { rank: 2, name: 'SEO/GEO Audit Suite', resources: 'tenant jetable' },
+          { rank: 3, name: 'Migration', resources: '' },
+        ],
+        waiting: ['Fusionner la branche d\'ontologie'],
+      },
+    }],
+  };
+}

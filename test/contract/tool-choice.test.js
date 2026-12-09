@@ -8,6 +8,7 @@ import { MISSION_TOOLS } from '../../host/mission-tools.js';
 import { PENDING_TOOLS } from '../../host/pending-tools.js';
 import { PILOT_TOOLS } from '../../host/pilot-tools.js';
 import { REPORT_TOOLS } from '../../host/report-tools.js';
+import { VIEW_TOOLS } from '../../host/view-tools.js';
 import { publishedHostTools } from '../../host/mission-tools.js';
 import { publishedTool } from '../../lib/mcp/annotations.js';
 import { DOCTRINE_RULE, DOCTRINE_SUMMARY } from '../../lib/mcp/doctrine.js';
@@ -24,6 +25,7 @@ const ALL = [
   ...DECISION_TOOLS,
   ...REPORT_TOOLS,
   ...PILOT_TOOLS,
+  ...VIEW_TOOLS,
 ];
 
 const READ_ONLY = new Set([
@@ -40,6 +42,7 @@ const READ_ONLY = new Set([
   'search_missions', 'get_mission_trace',
   'list_project_todos', 'search_memory', 'list_memory_rules',
   'list_triggers', 'list_workspaces',
+  'realise', 'en_cours', 'plan',
 ]);
 
 const DESTRUCTIVE = new Set([
@@ -51,7 +54,7 @@ const DESTRUCTIVE = new Set([
 test('every tool tells a model when to use it and whether it writes', () => {
   const names = ALL.map((tool) => tool.name);
   assert.equal(new Set(names).size, names.length);
-  assert.equal(names.length, 70);
+  assert.equal(names.length, 73);
   for (const tool of ALL) {
     assert.equal(typeof tool.description, 'string');
     assert.equal(tool.description.length > 40, true, tool.name);
@@ -113,7 +116,7 @@ test('a description names only a tool that same mode publishes', () => {
   ];
   const known = new Set(modes.flatMap(([, tools]) => tools.map((tool) => tool.name)));
   assert.equal(modes[0][1].length, 15);
-  assert.equal(modes[1][1].length, 70);
+  assert.equal(modes[1][1].length, 73);
   for (const [mode, tools] of modes) {
     const published = new Set(tools.map((tool) => tool.name));
     for (const tool of tools) {
