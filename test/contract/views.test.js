@@ -458,6 +458,62 @@ test('a path glued to a colon is scrubbed in text and json', () => {
   }
 });
 
+test('path scrubbing is the union of the listed roots and the general rule', () => {
+  const roots = ['/home/', '/Users/', '/root/'];
+  /** @type {{ text: string, absent?: string[], keep?: boolean }[]} */
+  const rows = [
+    { text: 'ENOENT:/home/ubuntu/.timon/agents/x', absent: ['/home/ubuntu', '.timon/agents'] },
+    { text: 'scp vps:/home/ubuntu/.config/secrets/a.env', absent: ['/home/ubuntu', '.config/secrets'] },
+    { text: 'voir file:///home/ubuntu/x/y', absent: ['file://', '/home/ubuntu'] },
+    { text: 'C:/Users/bob/x', absent: ['Users/bob'] },
+    { text: 'cwd:~/secrets/k', absent: ['~/', 'secrets/k'] },
+    { text: '/srv/x', absent: ['/srv/'] },
+    { text: '/mnt/y', absent: ['/mnt/'] },
+    { text: 'raison bearer abcdefghijklmnop', absent: ['bearer', 'abcdefghijklmnop'] },
+    { text: 'git -C/home/ubuntu/harness status', absent: ['/home/ubuntu', 'harness'] },
+    { text: 'gcc -I/home/ubuntu/inc', absent: ['/home/ubuntu', 'ubuntu/inc'] },
+    { text: '//home/ubuntu/.config/secrets/a.env', absent: ['/home/ubuntu', '.config/secrets'] },
+    { text: '/srv//home/ubuntu/x', absent: ['/home/ubuntu', '/srv/'] },
+    { text: 'ssh://vps/home/ubuntu/x', absent: ['/home/ubuntu'] },
+    { text: 'x_/home/ubuntu/x', absent: ['/home/ubuntu'] },
+    { text: 'a_/etc/passwd', absent: ['/etc/'] },
+    { text: 'a_/opt/app', absent: ['/opt/'] },
+    { text: 'a_/tmp/x', absent: ['/tmp/'] },
+    { text: 'a_/var/log', absent: ['/var/'] },
+    { text: 'a_/usr/bin', absent: ['/usr/'] },
+    { text: 'a_/root/secret', absent: ['/root/'] },
+    { text: 'a_/Users/ada', absent: ['/Users/'] },
+    { text: 'réalisé/prévu', keep: true },
+    { text: 'validé/refusé', keep: true },
+    { text: 'santé/sécurité', keep: true },
+    { text: 'https://github.com/a/b/pull/43', keep: true },
+    { text: '6/8', keep: true },
+    { text: '09/12', keep: true },
+    { text: '1/2', keep: true },
+    { text: 'CI/CD', keep: true },
+    { text: 'et/ou', keep: true },
+  ];
+  for (const row of rows) {
+    const input = enCoursInput();
+    const lot = input.tasks.find((task) => task.status === 'BLOCKED');
+    lot.blocked_reason = row.text;
+    const built = buildEnCours(input);
+    const json = JSON.stringify(viewResult(built, 'json').data);
+    for (const surface of [built.text, json]) {
+      for (const root of roots) {
+        assert.equal(surface.includes(root), false, `${row.text} leaked ${root}`);
+      }
+      if (row.keep) {
+        assert.equal(surface.includes(`BLOCKED · ${row.text}`), true, row.text);
+      } else {
+        for (const leak of row.absent) {
+          assert.equal(surface.includes(leak), false, `${row.text} leaked ${leak}`);
+        }
+      }
+    }
+  }
+});
+
 test('a negated finish stays open for plan and out of realise', () => {
   for (const phrase of [
     'pas atteint', 'non atteint', 'pas encore atteint', 'Pas Encore Atteint', "n'est pas atteint", 'pas clos', 'non clôturé', 'pas abandonné',
@@ -563,6 +619,142 @@ test('a project listed in two workspaces is listed once under sans projet', () =
   const scoped = buildEnCours({ ...base, workspaceSlug: 'wsa' });
   assert.equal(scoped.text.includes('SIGDUAL'), false, scoped.text);
   assert.equal(scoped.text.includes(note), false, scoped.text);
+});
+
+test('a project with no resolved workspace stays visible under sans projet', async () => {
+  const input = {
+    now: NOW,
+    window: parseDepuis(undefined, NOW),
+    workspaceSlug: null,
+    workspaceMiss: false,
+    projet: null,
+    github: 'ok',
+    unread: [],
+    workspaces: [{ slug: 'wsa', name: 'WsAlpha', projects: ['alpha'] }],
+    projects: [
+      { slug: 'alpha', name: 'Alpha', workspace: 'wsa' },
+      { slug: 'gamma', name: 'Gamma' },
+    ],
+    tasks: [
+      { id: 'g-done', title: 'Lot SIGGAMMA livre', status: 'DONE', project: 'gamma', updated_at: NOW - 1000, merged_sha: 'e'.repeat(40) },
+      { id: 'g-go', title: 'Lot SIGGAMMA cours', status: 'IN_PROGRESS', agent: 'gamma.coder', project: 'gamma', priority: 2 },
+      { id: 'g-plan', title: 'Lot SIGGAMMA plan', status: 'PENDING', project: 'gamma', priority: 1 },
+    ],
+    missions: [],
+    cards: [],
+    fiches: [],
+    openPulls: [],
+    mergedPulls: [],
+  };
+  const note = 'gamma · sans workspace';
+  for (const build of [buildRealise, buildEnCours, buildPlan]) {
+    const view = build(input);
+    const parts = view.text.split('(sans projet)');
+    assert.equal(parts.length, 2, view.text);
+    assert.equal(parts[0].includes('SIGGAMMA'), false, view.text);
+    assert.equal(parts[1].includes('SIGGAMMA'), true, view.text);
+    assert.equal(parts[1].includes(note), true, view.text);
+    assert.equal(view.data.workspaces.some((ws) => ws.projects.some((project) => project.slug === 'gamma')), false);
+    assert.equal(view.data.unassigned.some((lot) => String(lot.title).includes('SIGGAMMA')), true);
+  }
+  const filtered = buildPlan({ ...input, projet: 'gamma' });
+  assert.equal(filtered.text.includes('WsAlpha'), false, filtered.text);
+  assert.equal(filtered.text.includes(note), true, filtered.text);
+  assert.equal(filtered.text.includes('Lot SIGGAMMA plan'), true, filtered.text);
+  const hidden = buildEnCours({ ...input, workspaceSlug: 'wsa' });
+  assert.equal(hidden.text.includes('SIGGAMMA'), false, hidden.text);
+  const unreadList = buildRealise({ ...input, workspaces: [] });
+  assert.equal(unreadList.text.includes('Lot SIGGAMMA livre'), true, unreadList.text);
+  assert.equal(unreadList.text.includes(note), true, unreadList.text);
+  const views = createViews({
+    client: fakeDaemon({
+      workspacesStatus: 500,
+      tasks: {
+        IN_PROGRESS: [{
+          id: 'task-gamma',
+          title: 'Lot SIGGAMMA cours',
+          status: 'IN_PROGRESS',
+          project: 'gamma',
+          agent_name: 'gamma.coder',
+          priority: 1,
+        }],
+      },
+      projects: [{ slug: 'gamma', name: 'Gamma', workspace: 'gamma' }],
+    }),
+    env: { TIMON_MCP_FICHES_DIR: '/tmp/timon-mcp-no-fiches' },
+    now: () => NOW,
+    github: async () => ({ open: [], merged: [], state: 'ok' }),
+  });
+  const hosted = await views.enCours({ format: 'json' });
+  assert.equal(hosted.text.includes('workspaces illisibles'), true, hosted.text);
+  assert.equal(hosted.text.includes('Lot SIGGAMMA cours'), true, hosted.text);
+  assert.equal(hosted.text.includes(note), true, hosted.text);
+});
+
+test('a capped running-mission list is marked partial', async () => {
+  const quiet = { TIMON_MCP_FICHES_DIR: '/tmp/timon-mcp-no-fiches' };
+  const github = async () => ({ open: [], merged: [], state: 'ok' });
+  const project = {
+    projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
+    workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+  };
+
+  /**
+   * @param {number} fetched
+   * @param {boolean} moreAfter
+   */
+  function pages(fetched, moreAfter) {
+    /** @type {string[]} */
+    const calls = [];
+    const total = fetched + (moreAfter ? 1 : 0);
+    const client = fakeDaemon({
+      ...project,
+      tasks: {
+        PENDING: Array.from({ length: total }, (_, index) => {
+          const id = `m${String(index + 1).padStart(3, '0')}`;
+          return {
+            id: `task-${id}`,
+            title: `Lot ${id}`,
+            status: 'PENDING',
+            project: 'alpha',
+            agent_name: 'alpha.coder',
+            priority: 1,
+          };
+        }),
+      },
+      missionsPage(query) {
+        const before = query.before || '';
+        calls.push(before);
+        const index = before === '' ? 0 : Number(before.slice(1));
+        const id = `m${String(index + 1).padStart(3, '0')}`;
+        const last = index + 1 >= fetched;
+        const hasMore = moreAfter || !last;
+        return {
+          missions: [{ id, status: 'running', agent_name: 'alpha.coder', task_id: `task-${id}`, liveness: 'working' }],
+          has_more: hasMore && index + 1 < total,
+          next_before: hasMore && index + 1 < total ? id : null,
+        };
+      },
+    });
+    return { client, calls };
+  }
+
+  const capped = pages(5, true);
+  const views = createViews({ client: capped.client, env: quiet, now: () => NOW, github });
+  const built = await views.enCours({ format: 'json' });
+  assert.equal(capped.calls.length, 5, capped.calls.join(','));
+  assert.equal(built.text.includes('missions partielles'), true, built.text);
+  assert.equal(built.data.unread.includes('missions partielles'), true);
+  assert.equal(built.text.includes('Lot m001'), true, built.text);
+  assert.equal(built.text.includes('Lot m006'), false, built.text);
+
+  const complete = pages(5, false);
+  const done = createViews({ client: complete.client, env: quiet, now: () => NOW, github });
+  const full = await done.enCours({ format: 'json' });
+  assert.equal(complete.calls.length, 5, complete.calls.join(','));
+  assert.equal(full.text.includes('missions partielles'), false, full.text);
+  assert.equal(full.text.includes('Lot m001'), true, full.text);
+  assert.equal(full.text.includes('Lot m005'), true, full.text);
 });
 
 test('a pull on a shared origin follows its task, and an unmatched pull is listed once', () => {
@@ -980,8 +1172,14 @@ function fakeDaemon(spec) {
     async request(method, path, body, query = {}) {
       if (path === '/api/tasks') return { status: 200, json: { tasks: tasks[query.status] || [] } };
       if (path === '/api/projects') return { status: 200, json: { projects: spec.projects || [] } };
-      if (path === '/api/workspaces') return { status: 200, json: { workspaces: spec.workspaces || [] } };
-      if (path === '/api/missions') return { status: 200, json: { missions: spec.missions || [], has_more: false } };
+      if (path === '/api/workspaces') {
+        if (spec.workspacesStatus && spec.workspacesStatus !== 200) return { status: spec.workspacesStatus, json: null };
+        return { status: 200, json: { workspaces: spec.workspaces || [] } };
+      }
+      if (path === '/api/missions') {
+        if (spec.missionsPage) return { status: 200, json: spec.missionsPage(query) };
+        return { status: 200, json: { missions: spec.missions || [], has_more: false } };
+      }
       if (path === '/api/permissions') return { status: 200, json: { pending: [] } };
       const list = path.match(/^\/api\/missions\/([^/]+)\/spans$/);
       if (list) {

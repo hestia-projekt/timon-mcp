@@ -88,6 +88,7 @@ async function load(client, env) {
   if (!projects.ok) unread.push('projets illisibles');
   if (!workspaces.ok) unread.push('workspaces illisibles');
   if (!missions.ok) unread.push('missions illisibles');
+  else if (missions.partial === true) unread.push('missions partielles');
   if (!cards.ok) unread.push('cartes en attente illisibles');
   return {
     unread,
@@ -342,7 +343,9 @@ async function listRunning(client) {
     if (!next || next === before || !/^(?:[A-Za-z0-9_-]{1,200}|[1-9][0-9]{0,14})$/.test(next)) return { ok: true, rows };
     before = next;
   }
-  return { ok: true, rows };
+  // Five pages is the budget. Stopping while a page still says there is more
+  // is a partial read: the rows stay, and the view says the list is incomplete.
+  return { ok: true, partial: true, rows };
 }
 
 /**
