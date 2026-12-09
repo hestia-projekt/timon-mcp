@@ -1756,6 +1756,139 @@ test('a fiche present on disk but not read is not offered as a fiche to write', 
   assert.deepEqual(listedFins(read, 'alpha'), ['fiche à écrire']);
 });
 
+test('a fiche failure whose name has no slug blocks every ending without a fiche', () => {
+  const workspaces = [
+    { slug: 'alpha', name: 'Alpha', projects: ['alpha'] },
+    { slug: 'beta', name: 'Beta', projects: ['beta'] },
+  ];
+  const projects = [
+    { slug: 'alpha', name: 'Alpha', workspace: 'alpha' },
+    { slug: 'beta', name: 'Beta', workspace: 'beta' },
+  ];
+  const tasks = [
+    { id: 'task-alpha', title: 'Lot SIGALPHA', status: 'PENDING', project: 'alpha', priority: 1 },
+    { id: 'task-beta', title: 'Lot SIGBETA', status: 'PENDING', project: 'beta', priority: 2 },
+  ];
+  /**
+   * @param {string[]} failures
+   * @param {object[]} fiches
+   * @param {string[]} unread
+   */
+  function plan(failures, fiches, unread) {
+    return buildPlan({
+      now: NOW,
+      workspaceSlug: null,
+      workspaceMiss: false,
+      projet: null,
+      github: 'ok',
+      unread,
+      fichesUnreadable: false,
+      ficheFailures: failures,
+      workspaces,
+      projects,
+      tasks,
+      missions: [],
+      cards: [],
+      fiches,
+      openPulls: [],
+      mergedPulls: [],
+    });
+  }
+  for (const name of ['Работа', '日本', '___', '—']) {
+    const blocked = plan([name], [], []);
+    assert.equal(blocked.text.includes('fiche à écrire'), false, `${name}\n${blocked.text}`);
+    assert.equal(blocked.data.unread.includes('fiches illisibles'), true, name);
+    assert.deepEqual(listedFins(blocked, 'alpha'), ['fiches illisibles'], name);
+    assert.deepEqual(listedFins(blocked, 'beta'), ['fiches illisibles'], name);
+  }
+  const noted = plan(['Работа'], [], ['fiches illisibles']);
+  assert.equal(noted.text.includes('fiche à écrire'), false, noted.text);
+  assert.deepEqual(listedFins(noted, 'alpha'), ['fiches illisibles']);
+  assert.deepEqual(noted.data.unread, ['fiches illisibles']);
+  const kept = plan(['Работа'], [{
+    stem: 'beta',
+    fiche: {
+      name: 'Beta',
+      permanent: [{ name: 'SIGBETA', niveau: 'tenue', etat: 'ok' }],
+      ephemeral: [],
+      scale: [],
+      waiting: [],
+    },
+  }], []);
+  assert.deepEqual(listedFins(kept, 'alpha'), ['fiches illisibles']);
+  assert.deepEqual(listedFins(kept, 'beta'), ['SIGBETA · niveau tenue']);
+  assert.equal(kept.data.unread.includes('fiches illisibles'), true);
+});
+
+test('a non-latin irregular fiche file is not offered as a fiche to write', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'timon-mcp-fiches-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'Работа.md'));
+  const views = createViews({
+    client: fakeDaemon({
+      tasks: {
+        PENDING: [{ id: 'task-alpha', title: 'Lot SIGALPHA', status: 'PENDING', project: 'alpha', priority: 1 }],
+      },
+      projects: [{ slug: 'alpha', name: 'Alpha', workspace: 'alpha' }],
+      workspaces: [{ slug: 'alpha', name: 'Alpha', projects: ['alpha'] }],
+    }),
+    env: { TIMON_MCP_FICHES_DIR: dir },
+    now: () => NOW,
+    github: async () => ({ open: [], merged: [], state: 'ok' }),
+  });
+  for (const name of ['realise', 'enCours', 'plan']) {
+    const view = await views[name]({ format: 'json' });
+    const blob = `${view.text}\n${JSON.stringify(view.data)}`;
+    assert.equal(view.data.unread.includes('fiches illisibles'), true, `${name}\n${view.text}`);
+    assert.equal(blob.includes('fiche à écrire'), false, `${name}\n${blob}`);
+  }
+  const planned = await views.plan({ format: 'json' });
+  assert.equal(planned.text.includes('Lot SIGALPHA'), true, planned.text);
+  assert.deepEqual(listedFins(planned, 'alpha'), ['fiches illisibles']);
+});
+
+test('a read fiche with no ending is not unread because another file failed', () => {
+  const plan = buildPlan({
+    now: NOW,
+    workspaceSlug: null,
+    workspaceMiss: false,
+    projet: null,
+    github: 'ok',
+    unread: [],
+    fichesUnreadable: false,
+    ficheFailures: ['fiche-alpha'],
+    workspaces: [
+      { slug: 'alpha', name: 'Alpha', projects: ['alpha'] },
+      { slug: 'beta', name: 'Beta', projects: ['beta'] },
+    ],
+    projects: [
+      { slug: 'alpha', name: 'Alpha', workspace: 'alpha' },
+      { slug: 'beta', name: 'Beta', workspace: 'beta' },
+    ],
+    tasks: [
+      { id: 'task-alpha', title: 'Lot SIGALPHA', status: 'PENDING', project: 'alpha', priority: 1 },
+      { id: 'task-beta', title: 'Lot SIGBETA', status: 'PENDING', project: 'beta', priority: 2 },
+    ],
+    missions: [],
+    cards: [],
+    fiches: [{
+      stem: 'alpha',
+      fiche: { name: 'Alpha', permanent: [], ephemeral: [], scale: [], waiting: [] },
+    }],
+    openPulls: [],
+    mergedPulls: [],
+  });
+  assert.deepEqual(listedFins(plan, 'alpha'), ['fiche à écrire']);
+  assert.deepEqual(listedFins(plan, 'beta'), ['fiches illisibles']);
+  assert.equal(plan.data.unread.includes('fiches illisibles'), true);
+  const alphaAt = plan.text.indexOf('Alpha');
+  const betaAt = plan.text.indexOf('Beta');
+  assert.equal(alphaAt >= 0 && betaAt > alphaAt, true, plan.text);
+  const alphaSection = plan.text.slice(alphaAt, betaAt);
+  assert.equal(alphaSection.includes('fiches illisibles'), false, plan.text);
+  assert.equal(alphaSection.includes('fiche à écrire'), true, plan.text);
+});
+
 test('en_cours json includes stray sessions already shown in the text', () => {
   const input = {
     now: NOW,
